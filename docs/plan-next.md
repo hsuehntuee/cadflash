@@ -1,286 +1,297 @@
-# M2 plan: beyond the generator
+# M3 plan: the same forty files, done properly
 
-Date: 2026-12-09. Lead decisions behind this plan: `docs/decisions/0018` to `0022`.
-Base: the M1 tree (`docs/results/m1-report.md`). Status: planned, not started.
+Date: 2026-12-10. Lead decisions behind this plan: `docs/decisions/0035-m2-review.md`.
+Base: the M2 tree (`docs/results/m2-report.md`, `docs/results/m2-numbers.md`).
+Status: planned, not started. (The earlier text of this file, a first M2 draft superseded by
+`docs/plan-m2.md`, is in the history at commit `1f6367f`.)
 
 ## 1. Goal
 
-After M2, this is true and measured:
+After M3, this is true and measured:
 
-> Give cadflash a mechanical mesh of a shape it was not developed on (coarse or dense
-> tessellation, noisy, with missing faces, in any pose) and it returns the program a person
-> would write: exact dimensions, fillets, chamfers, counterbores, countersinks and turned
-> features as such, crossing holes as single holes, equal holes sharing one parameter. Where it
-> cannot express something it says so and shows where. One cold command finishes in about a
-> second.
+> Give cadflash an STL from the web, with one body or several. Within a few seconds, and never
+> more than a stated limit, it comes back as a short feature list for the whole file. When the
+> tool says `converged`, the list is also clean: no extra bodies, no faces that almost coincide.
+> Chamfers, countersinks, counterbores and turned shapes come back as such where the forty
+> files need them. What is left over is shown with its volume and its kind.
 
-The learned policy is not part of M2 and the remote GPU is not used (decision 0019). M2 produces
-the evidence that decides whether a model is worth training.
+Not goals of M3: a learned model (decision 0035, items 4 and 5), Track B changes, a public
+launch before the gate of decision 0034 is met.
 
-## 2. Where M1 stands (measured 2026-12-09, merged tree, reference laptop)
+## 2. Where we stand (lead's runs, 2026-12-10, idle reference laptop)
 
-From `docs/results/m1-report.md`; JSON files under `cadflash_out/bench/`.
+| Measure | M1 code | M2 |
+|---|---|---|
+| `real_v0` all 40: success / clean success | 8/40 / not measured | 20/40 / 12/40 |
+| `real_v0` dev, default settings: success / clean success | 7/23 / 3/23 | 11/23 / 7/23 |
+| `real_v0` test: success / clean success | 1/17 / not measured | 9/17 / 5/17 |
+| real, all 40: median exact IoU; median operations; at `max_steps` | 0.938; 12; 3 | 0.970; 8.5; 0 |
+| real failures by exact IoU: 0.95 to 0.97 / 0.90 to 0.95 / below 0.90 | | 9 / 6 / 5 |
+| real: tool's own IoU off by more than 0.02 (M2: by more than 0.002); `converged` below 0.97 | 30/40; 5 | 0/40; 0 |
+| real, all 40: in-process median / p90 / max, STEP excluded | 307 / 1,029 / 2,023 ms | 5,097 / 11,685 / 89,255 ms |
+| real stage medians: loop / finish stages (snap, export, acceptance, report) / clean-up | | 1,979 / 1,032 / 190 ms |
+| `a_mesh_v2` success, 336 parts | 328 | 288 (`multi` 0/48, every other variant 48/48) |
+| `a_mesh_v2` clean: exact (IoU 0.999 and all features) / feature recall | 29/48 / 0.72 | 36/48 / 0.86 |
+| `a_mesh_v2` clean / noisy / dense: median time | 192 / 494 / 986 ms | 544 / 4,835 / 5,895 ms |
+| `a_mesh_v2` clean: loop stage median | | 321 ms |
+| cold `convert --no-step`, 12 generated parts: median (range) | 3,459 ms | 1,245 ms (810 to 2,257) |
+| out-of-family held-out set, inside the operation set: success / IoU 0.999 | not run | 30/30 / 24/30 |
+| out-of-family held-out set, outside the operation set: success | not run | 7/14 |
+| mesh2cad 0.40.0 on the 23 dev files: success / median IoU / scripts / median time | | 22/23 / 0.9971 / 5/23 / 33 s |
+| viewer preview round trip, 12 operations, median | | 60.7 ms |
+| full suite | 472 tests, 186 s | 1050 tests, 421 s idle (9 to 15 min under load) |
 
-| Measure | M1 |
-|---|---|
-| `a_mesh_v1` clean / rotated: success (IoU >= 0.97) | 48/48, 48/48 |
-| `a_mesh_v1` clean / rotated: IoU >= 0.999 | 36/48, 36/48 |
-| `a_mesh_v1` noisy: success against the input / against the noise-free truth | 33/48, 40/48 |
-| In-process end-to-end median: clean / rotated / noisy (p90) | 239 / 233 / 585 ms (noisy p90 1,854 ms) |
-| Stage medians, clean: load / align / voxelise / hints / loop / export | 16.8 / 3.6 / 17.0 / 9.6 / 112.4 / 59.0 ms |
-| Stage medians, noisy (18,880 triangles): align / hints / loop | 66.3 / 104.1 / 256.5 ms |
-| One cold `mesh2cad` command, wall | 3.2 to 3.5 s (pipeline 0.17 s; trimesh import 1.49 s, networkx 0.73 s of it) |
-| Out-of-family probe, shapes inside the DSL: success, IoU >= 0.999 (clean / rotated) | 16/16; 5/8, 3/8 |
-| Out-of-family probe, shapes outside the DSL: success | 8/12 |
-| Probe: crossing holes (ideal 4 operations) | 8 operations |
-| Probe: enclosure, clean versus rotated IoU | 1.0000 versus 0.9777 |
-| Filleted plate with rounded slot (`plate_slot_rounded` seed 1) | polygon and square slot, IoU 0.9906, no fillet recovered |
-| Track B F1 at levels 0 / 1 / 2 / 3 (verifier's run) | 1.000 / 1.000 / 0.967 / 0.940 |
-| Track B arcs within 3% of the true radius at level 3 (builder) | 76% |
-| Track B level-1 median total (verifier's run) | 125.8 ms |
-| Tests | 472 passed, 1 skipped, 186 s |
-
-Never run: `model.py` under CadQuery, a STEP file, `model.scad` in OpenSCAD, a wheel build, a
-real downloaded STL, a real photo, an external baseline (decision 0022).
+What this says:
+1. The tool now tells the truth about single bodies and is wrong about files with two.
+2. It is several times slower than M1, and one file can take a minute and a half.
+3. Half the real files fail; nearly half of those miss by less than 0.02.
+4. Successes are dirty in two specific ways (extra bodies, near-coincident faces).
+5. The competitor copies surfaces almost perfectly and rarely gives a feature list. Our case
+   rests on the feature list being short, clean and right, so that is where M3 goes.
 
 ## 3. Targets
 
-Hard targets are done-criteria. "Phase 0" means the baseline does not exist yet and is measured
-on the M1 code by package E before the other packages start; the target is then fixed as written.
+Hard targets are done-criteria, measured by the lead on the merged tree, one job at a time on
+an idle machine. "Phase 0" = measured by package A on the M2 tree before the others start.
 
-| Area | Metric | M1 | Hard target | Stretch |
+| Area | Metric | M2 | Hard target | Stretch |
 |---|---|---|---|---|
-| Regression | `a_mesh_v1` clean and rotated success | 96/96 | 96/96 | |
-| Exactness | `a_mesh_v1` clean parts with IoU >= 0.999 | 36/48 | >= 45/48 | 48/48 |
-| Exactness | `a_mesh_v2` exact rate (IoU >= 0.999 and all features matched), clean and rotated | phase 0 | >= 0.85 | >= 0.95 |
-| Exactness | fillet recall on `plate_slot_rounded` and `l_bracket`, clean | phase 0 (expected near 0) | >= 0.9 | |
-| Noise | `noisy` parts with IoU >= 0.97 against the truth | 40/48 | >= 46/48 | 48/48 |
-| Noise | `noisy` in-process median (p90) | 585 ms (1,854) | <= 350 ms (<= 900) | <= 250 ms |
-| Tessellation | success on `coarse`, `dense`, `holes`, `multi` variants | phase 0 | >= 0.9 each | |
-| Speed | clean in-process median | 239 ms | <= 180 ms | <= 150 ms |
-| Speed | one cold `mesh2cad` command, median wall | 3.2 to 3.5 s | <= 1.0 s | <= 0.7 s |
-| Pose | probe parts inside the DSL: clean versus rotated IoU difference, every part | up to 0.022 | <= 0.002 | 0 |
-| Programs | crossing-holes probe part, operations | 8 | <= 5 | 4 |
-| Programs | mean operations / ground-truth operations on `a_mesh_v2` clean | phase 0 | <= 1.05 | |
-| Programs | bolt circles and equal holes share one parameter in `model.py` (flange family) | no | 8/8 seeds | |
-| Coverage | probe parts `countersunk_plate`, `chamfered_block`, `tapered_knob`, `gear_blank`: IoU >= 0.999 with the right operation kinds | 0/4 | >= 3/4, clean and rotated | 4/4 |
-| Honesty | probe parts `rounded_block_3d`, `angled_hole_block`: `unexplained` volume reported and not counted exact | not reported | reported | |
-| Held-out | out-of-family `test` parts (at least 20, unseen by packages A to D, F): success and exact rate | does not exist | reported, no target | success >= 0.8 |
-| Track B | F1 at levels 2 / 3 | 0.967 / 0.940 | >= 0.98 / >= 0.96 | |
-| Track B | arcs within 3% of the true radius at level 3 | 76% | >= 90% | |
-| Track B | level-1 median total | 125.8 ms | <= 90 ms | <= 70 ms |
-| Viewer | every step shown as a smooth exact mesh | final frame only | all steps | |
-| Viewer | frame rate on the laptop's GPU at 64^3 | unknown (5 to 7 fps in software) | measured and reported | >= 50 fps |
-| Suite | full test suite | 186 s | passes, <= 300 s | |
+| Honesty | `a_mesh_v2` `multi`: success; `converged` while bodies are missing | 0/48; 48 | >= 44/48; 0 | 48/48 |
+| Honesty | tool's own IoU within 0.002 of the benchmark, every part of every benchmark | all but `multi` | all | |
+| Real | `real_v0` dev success, default settings | 11/23 | >= 15/23 | >= 17/23 |
+| Real | `real_v0` all 40 success (test run once by the lead) | 20/40 | >= 26/40 | >= 30/40 |
+| Real | median exact IoU, all 40 | 0.970 | >= 0.975 | >= 0.98 |
+| Clean | real, all 40: successes that are not clean | 8 of 20 | at most 2 | 0 |
+| Clean | real dev: extra bodies and near-coincident pairs, summed | phase 0 | at most a quarter of phase 0 | 0 |
+| Speed | real, all 40: in-process median / p90 / max, STEP excluded | 5.1 / 11.7 / 89 s | <= 2.0 / <= 6.0 / <= 20 s | <= 1.2 s median |
+| Speed | `a_mesh_v2` clean / noisy / dense: median | 544 / 4,835 / 5,895 ms | <= 260 / <= 1,500 / <= 1,500 ms | <= 180 ms clean |
+| Speed | cold `convert --no-step`: median of 12 parts; slowest family | 1,245 ms; 2.2 s | <= 1.0 s; <= 1.5 s | |
+| Speed | a run over its time budget stops, says so, and still writes its outputs | no budget | always | |
+| Memory | peak memory of one `convert` on any of the 40 files and any `dense` part | not measured (1.5 to 2.6 GB seen) | measured; <= 1.2 GB | <= 600 MB |
+| Vocabulary | operation kinds added, each by the count rule of decision 0035 item 10 | none | every kind that passes the rule, at most 3 | |
+| Vocabulary | held-out out-of-family parts outside the M2 operation set: success with the right kind | 7/14 by approximation | reported per kind; >= 10/14 success | |
+| Vocabulary | `unexplained` carries a kind per region; share of dev residual volume left as `unknown` | no kinds | <= 30% | |
+| Regression | `a_mesh_v1` clean and rotated; `a_mesh_v2` clean+rotated clean success; noisy against the truth | 96/96; 96/96; 48/48 | unchanged | |
+| Regression | out-of-family held-out, inside the operation set | 30/30 | 30/30 | |
+| Export | STEP and OpenSCAD against the kernel on every real dev result and every new operation kind | generated parts only | within 0.1% / 0.5%, one valid solid per body | |
+| Baseline | mesh2cad on all 40 real files, same table | 23 dev | all 40 | |
+| Search | a ranker in the K7 hook cannot change the result | changed 3 of 48 noisy parts | identical programs on `a_mesh_v2` clean and noisy with a reversed ranker | |
+| Release | CI green on Windows and Linux; `ruff` clean | never run | green | badge in the README |
+| Release | hero GIF with the edit scene and `examples/` regenerated from M3 code | M1 recordings | done | |
+| Suite | default `pytest -q` on the idle machine; everything in CI | 421 s | <= 300 s default, everything in CI | |
+
+The launch gate (decision 0034, amended by 0035): held-out real success at least 8/17 with
+every success clean, STEP verified on real results, README from JSON, CI green.
 
 ## 4. Work packages
 
-Phase 0 is package E alone. Then A, B, C, D, F and G run in parallel on disjoint files. Nobody
-edits `src/cadflash/core/`, `src/cadflash/model/`, `tests/core/`, `tests/model/`, `README.md`,
-`SPEC.md`, `LICENSE`, `.gitignore` or `docs/decisions/`. Each package writes
-`docs/results/m2-<id>.md`.
+Phase 0 is package A alone (one session). Then B to F run in parallel on disjoint files. Nobody
+edits `src/cadflash/core/`, `src/cadflash/track_b/`, `src/cadflash/model/`, `tests/core/`,
+`tests/track_b/`, `tests/model/`, `README.md`, `SPEC.md`, `LICENSE`, `docs/decisions/` or
+`docs/plan-*.md`. Each package writes `docs/results/m3-<id>.md`.
 
 | Id | Title | Owns |
 |---|---|---|
-| E-bench (phase 0) | Benchmark v2, held-out out-of-family set, tessellation variants, results table generator | `bench/bench_mesh.py`, `bench/bench_ood.py`, new `bench/ood_parts_dev.py`, `bench/ood_parts_test.py`, `bench/bench_cold.py`, `track_a/meshgen.py`, `track_a/metrics.py`, new `track_a/featurematch.py`, `tests/track_a/test_meshgen.py`, `test_bench_ood.py`, new `test_featurematch.py`, new `tools/make_results.py` |
-| A-search | Noise-robust hints, fillet recovery, exact polygon corners, single holes through crossings, `unexplained`, oracle study | `track_a/search_policy.py`, `track_a/mesh_hints.py`, `track_a/fitting.py`, `bench/bench_a.py`, new `tools/oracle_study.py`, `tests/track_a/test_search_m1.py`, `test_mesh_hints.py`, `test_end_to_end.py`, `meshparts.py`, new `test_search_m2.py` |
-| B-frontend | Cold start, own STL reader, canonical pose, dense and multi-body meshes, batch mode, two-level resolution | `track_a/align.py`, `track_a/voxelize.py`, `track_a/env.py`, `track_a/cli.py`, new `track_a/stl_io.py`, `tests/track_a/test_align.py`, `test_voxelize.py`, `test_cli.py`, `test_frontend_m1.py`, `mesh_fixtures_b.py`, new `test_frontend_m2.py` |
-| C-ops | New operations end to end (executor, kernel, three exports, candidate generators), polygon limit 64, `corner_r` as opening, new generator families | `track_a/ops.py`, `track_a/executor.py`, `track_a/profiles.py`, `track_a/mesh_kernel.py`, `track_a/codegen_cq.py`, `track_a/codegen_scad.py`, `track_a/export.py`, `track_a/generator.py`, new `track_a/proposers_m2.py`, `tests/track_a/test_executor.py`, `test_profiles.py`, `test_mesh_kernel.py`, `test_export_m1.py`, `test_generator_codegen.py`, new `test_ops_m2.py`, `test_generator_hashes.py` |
-| F-cleanup | Program clean-up and design-intent annotations | new `track_a/simplify.py`, `track_a/annotate.py`, new `tests/track_a/test_simplify.py`, `test_annotate.py` |
-| D-viewer | Exact-mesh steps, unexplained regions, Track A poster, gallery, CI file, GPU frame rate | `src/cadflash/ui/**`, `src/cadflash/cli.py`, `pyproject.toml`, `tests/ui/**`, `tools/record_hero.py`, `tools/measure_viewer.py`, `docs/media/**`, `examples/**`, new `.github/workflows/ci.yml` (written, never run) |
-| G-trackb | Arc accuracy, levels 2 and 3, speed, SVG export | `src/cadflash/track_b/**`, `tests/track_b/**`, `requirements-track-b.txt`, `bench/bench_b.py` |
+| A-measure (phase 0, then continues) | Residual kinds, time and memory profile, STEP column, multi-body scoring, sampling rule for the larger set | `bench/**`, `src/cadflash/track_a/{cleanliness,featurematch,metrics,meshgen}.py`, new `src/cadflash/track_a/residual_kinds.py`, `tools/make_results.py`, their tests, `tests/data/**`, `NOTICE` |
+| B-search | Faster exact judging, near misses, no extra bodies, faces on existing faces, proposals for new kinds, K7 made safe | `src/cadflash/track_a/{search_policy,mesh_hints,fitting,labels}.py`, `tests/track_a/{test_search_m1,test_search_m2,test_search_m3,test_mesh_hints,test_labels,test_end_to_end,meshparts}.py` |
+| C-frontend | Whole-file conversion, status `partial`, time budget, cheaper finish stages, memory, dense meshes | `src/cadflash/track_a/{align,voxelize,env,cli,stl_io}.py`, `tests/track_a/{test_align,test_voxelize,test_cli,test_frontend_m1,test_frontend_m2,test_frontend_m3,mesh_fixtures_b}.py` |
+| D-ops | New operation kinds end to end: executor, kernel, CadQuery, OpenSCAD, STEP, generator families | `src/cadflash/track_a/{ops,executor,profiles,mesh_kernel,codegen_cq,codegen_scad,export,generator}.py`, their tests, new `tests/track_a/test_ops_m3.py` |
+| E-cleanup | Extra bodies and near-coincident faces on real results, parameters for new kinds | `src/cadflash/track_a/{simplify,annotate,params,edit_cli}.py`, their tests |
+| F-release | CI to green, lint, suite time, viewer: residual kinds, body list, time-budget notice; recordings and examples | `src/cadflash/ui/**`, `src/cadflash/cli.py`, `src/cadflash/__init__.py`, `pyproject.toml`, `.github/**`, `tools/record_hero.py`, `tools/measure_viewer.py`, `docs/media/**`, `examples/**`, `tests/ui/**`, `tests/conftest.py` |
 
-### E-bench (phase 0, before everything else)
-1. `a_mesh_v2` as decided in 0020: success and exact tiers, feature match (`featurematch.py`),
-   `noisy` scored against the truth, surface distance in the tables, variants `coarse`, `dense`,
-   `holes`, `multi`, cold-command timing on a sample (`bench_cold.py`).
-2. Out-of-family set: move the 14 probe parts to `ood_parts_dev.py`, add at least 6 dev parts
-   and at least 20 `test` parts in `ood_parts_test.py`, each with its ground-truth feature list
-   written by hand next to the builder. Test parts cover: brackets, housings, plates with slots,
-   turned parts, parts with counterbores and countersinks, chamfered parts, and at least 4 parts
-   the M2 DSL still cannot express. A test checks every part is watertight.
-3. Run v1 and v2 on the M1 code and write `docs/results/m2-E-bench.md` with the phase-0
-   baselines. Only then do the other packages start.
-4. `tools/make_results.py` writes the README's numbers table from the JSON files, so no number
-   in the README is typed by hand.
-Done when: both benchmarks run on the M1 code inside 20 minutes each; every phase-0 cell of
-section 3 has a number; the test parts' results exist in a JSON the other packages do not read.
+`src/cadflash/model/` is frozen: the profile stays, the ranker stays an experiment
+(decision 0035 item 4). Its tests must keep passing; whoever breaks `record.py`'s hooks tells
+the lead.
 
-### A-search
-1. Hints on noisy meshes: estimate the normal noise once (as `align.py` does) and widen plane
-   and cylinder tolerances with it; fit planes and cylinders by area-weighted least squares on
-   the grouped faces. Hints cost at most 40 ms on 18,880 triangles (104 ms now).
-2. Fillet recovery: a convex partial cylinder whose axis is the extrude direction and which is
-   tangent to two hint planes proposes a `fillet` (and a fully rounded slot) directly.
-3. Planes parallel to one principal axis but not axis-aligned become line hints in that
-   sketch plane; polygon vertices snap to intersections of line hints (the hexagon goes from
-   0.9894 to exact).
-4. One hole per cylinder hint: when a cylinder hint spans a crossing, propose the hole over the
-   hint's full extent before any piecewise candidate.
-5. Call the proposers of package C through contract C2.
-6. `unexplained`: after the loop, report the residual volume (missing, extra, as fractions and
-   as up to 8 boxes in mm) in `info` so the environment can write it to `summary.json`.
-7. Oracle study (`tools/oracle_study.py`): from benchmark traces, the share of loop time spent
-   verifying candidates that were not chosen, and the end-to-end time if the chosen candidate
-   had been ranked first. Writes `cadflash_out/bench/oracle_m2.json` and a paragraph in the
-   results file. This is the evidence for decision 0019's gate.
-Done when: the noise, exactness and fillet targets of section 3 hold on seeds 0 to 7 with
-tuning on seeds 100 and above; synthetic `bench_a` stays within its M1 targets.
+### A-measure
+Phase 0, before anyone else starts:
+1. `residual_kinds.py`: `classify_residual(program, target_mesh, hints) -> list of {"kind",
+   "volume_mm3", "frac", "min", "max"}` with kinds `chamfer`, `countersink`, `counterbore`,
+   `revolved`, `edge_round`, `small_features`, `thin_wall`, `extra_body`, `unknown`. Rules are
+   geometric and written down (for example: a missing region bounded by a hint plane at 30 to
+   60 degrees to two principal planes is a chamfer; a region whose target faces lie on a cone or
+   sphere about a principal axis is revolved). Tested on the out-of-family dev parts, whose
+   kinds are known by construction.
+2. `bench/bench_real.py` gains: residual kinds per file and summed; peak memory of the worker;
+   a STEP and an OpenSCAD check of each written result against the kernel (in a second
+   process, outside the timed path); per-stage times in the table.
+3. Run it on the dev split of the M2 tree and write the phase-0 table: residual volume by kind
+   and by file, and for each kind the number of dev files where it is the largest residual and
+   where removing it would lift the file above 0.97. The lead applies the rule of decision 0035
+   item 10 to this table and tells package D and B which kinds are in.
+4. A time profile of the loop and of the finish stages on the five slowest dev files and on
+   one part per generated family (where the milliseconds go, by function), for B and C.
+After phase 0:
+5. `a_mesh_v2` `multi` keeps scoring against the whole file; add a three-body variant row to
+   the out-of-family dev set.
+6. `bench/select_real.py`: the written sampling rule for the larger real set (licence in an
+   allowed list, one body or a few, triangle count range, bounding-box aspect, share of area on
+   planes and cylinders above a threshold, no manual choice), runnable on a Thingi10K metadata
+   table. It downloads nothing; it is run by the lead if the owner approves the download.
+7. New generated families or out-of-family dev parts for each accepted kind, with feature lists.
+Done when: the phase-0 table exists with its command; all new columns appear in
+`tools/make_results.py` output; `python bench/bench_real.py --split dev` still reproduces the
+M2 dev numbers on the M2 tree within 0.002 per file.
 
-### B-frontend
-1. Cold start: `stl_io.py` reads binary and ASCII STL with numpy only; trimesh, scipy
-   submodules and everything else heavy are imported where first used. `python -X importtime`
-   output before and after goes into the results file. Other formats still load through trimesh.
-2. Canonical pose after alignment: order the axes by extent and fix the signs by a rule that
-   depends only on the geometry, so a rotated input gives the same program as the aligned one.
-   `frame.json` keeps the full rotation.
-3. Dense meshes (about 200,000 triangles): the whole front end within 400 ms; hints may work on
-   a decimated or face-merged copy if the plane and cylinder values stay within 0.01 mm.
-4. Multi-body files: split into bodies; `--body largest|all` (default largest, with a line
-   saying how many bodies were found); `all` writes one program per body.
-5. Batch mode: `cadflash mesh2cad DIR -o OUT` runs every mesh in a folder in one process and
-   writes one summary table.
-6. Two-level resolution: when two parallel hint planes are closer than 2 voxels, run at
-   `res 128` for that part (`--res auto`, the new default); report how often it triggers.
-7. Write `unexplained` (contract C4) and call the clean-up pass (contract C3) in `finish`.
-8. `trace.jsonl` and `summary.json` store input and output paths relative to the output
-   directory (today an absolute input path is written into the trace; `cadflash share` already
-   strips it, a posted `trace.jsonl` would not).
-Done when: cold-command, pose and tessellation targets hold; all M1 front-end tests pass.
+### B-search
+1. Time. The exact judge is the largest cost (median 1.5 s per real part in package G's study).
+   Judge fewer candidates: bound each candidate's exact gain from its voxel gain and skip those
+   that cannot win; judge on the residual's bounding region where the solid allows; reuse
+   prefix solids; stop judging runners-up once the leader's margin exceeds the bound. Targets of
+   section 3; the chosen programs on `a_mesh_v2` clean must not change except where the change
+   is an improvement that is shown.
+2. A time budget from the caller (`deadline` keyword, seconds): the loop checks it per decision
+   and stops with status `stopped` and `info["budget_exhausted"] = True`.
+3. Near misses (9 real files between 0.95 and 0.97): for each dev file in that band, say in the
+   results file what the last 0.02 is, then fix the general cause. No branching on file names.
+4. No extra bodies: an `add` that would create a body not connected to the part is proposed
+   only when the target has a body there. Faces on faces: a candidate face within `min_feature`
+   of an existing face or hint plane lands on it.
+5. Proposals for the accepted kinds (from D's operations): chamfers from hint planes at an
+   angle along an edge, countersinks and counterbores from coaxial cylinder and cone hints,
+   revolved profiles from faces on cones, spheres and tori about a principal axis.
+6. K7: the choice must not depend on verification order. Either verify every candidate whose
+   prior bound can beat the leader, or remove the early stop. Test: reversed ranker gives
+   identical programs on generated clean and noisy seeds 0 to 7.
+7. Noisy and dense inputs: loop and hints within the targets of section 3 (noisy 4.8 s now).
+Done when: the Real, Speed and Search rows of section 3 hold on dev with tuning on dev and on
+generated seeds 100 and above; regression rows hold.
 
-### C-ops
-1. `hole`: optional `cbore_d`, `cbore_depth`, `csink_d`, `csink_angle` (counterbore and
-   countersink on the entry side).
-2. `chamfer {step, d}`: cuts the profile corners of an earlier extrude by `d` (2D, like `fillet`).
-3. `revolve {axis: X|Y|Z, cu, cv, points: [[r, n], ...], mode}`: closed profile of 3 to 32
-   points in (radius, position along the axis), full turn only.
-4. Polygon limit 64 points (same validation otherwise). `corner_r` as the true opening
-   (decision 0021), with the cross-implementation area test.
-5. Each of these in the voxel executor, the manifold3d kernel, the CadQuery and OpenSCAD
-   generators, with the M1 agreement test (kernel versus executor IoU >= 0.99 in two frames).
-6. `proposers_m2.py`: candidates for the new operations from hints and residual (contract C2):
-   cone hints for countersinks and tapers, coaxial cylinder pairs for counterbores, 45-degree
-   line hints at profile corners for chamfers, a stack of coaxial cylinders and cones for
-   revolve.
-7. Three new generator families (`countersunk_plate`, `turned_shaft`, `chamfered_block`) added
-   without changing the output of the six existing ones (hash test on seeds 0 to 31).
-8. Export: `model.stl` and the kernel within 25 ms median on the clean benchmark (59 ms now).
-Done when: the coverage targets hold; `a_mesh_v1` numbers are unchanged or better.
+### C-frontend
+1. Whole-file conversion (decision 0035 item 8): `--body all` semantics become the default for
+   files with up to 8 bodies: every body is converted (each in its own aligned run, sharing
+   one frame), the programs are concatenated into one `program.json` with a `body` tag per
+   operation, and exact acceptance is against the whole file. `--body largest` remains; a run
+   that leaves bodies out has `status: "partial"`, `bodies: {"n", "converted"}` and an IoU
+   against the whole file next to the IoU of the converted body. More than 8 bodies: the
+   largest 8, `partial`.
+2. Time budget: `--time-budget SECONDS` (default 20; 0 = none) passed to the loop as a
+   deadline and respected by passes (no further pass when the remaining budget is under the
+   last pass's time) and by the finish stages. `summary.json` gains `budget: {"seconds",
+   "exhausted", "stage"}`.
+3. Finish stages: measure and cut the snap (8.7 s on one file), the cleanliness report inside
+   the run (14.6 s on one file), the read-back acceptance and the repeat of all of them per
+   pass. Finish stages run once, on the pass that is kept, unless a later pass needs them to
+   be compared.
+4. Pass policy of `--res auto`: report how often each pass was kept; drop a pass that the M2
+   data shows never helps; choose the first resolution so that one pass is the usual case.
+5. Memory: find what holds 1.5 to 2.6 GB (dense grids, caches of prefix solids, trimesh
+   objects) and bring a run under the target. Dense meshes: load 1.5 s and hints 0.36 s now.
+6. Cold start per family (target in section 3).
+Done when: the Honesty and Speed rows hold; `summary.json` changes are listed as contract
+additions in the results file; every M2 test of the package still passes or its change is
+explained.
 
-### F-cleanup
-1. `simplify.cleanup_program(program, env_like) -> (program, log)`: merge coaxial holes and
-   split extrudes, drop operations whose removal does not change the exact kernel solid, order
-   additions before cuts where that is equivalent. A change is kept only if the exact volume IoU
-   against the target mesh does not drop by more than 1e-4.
-2. `annotate.annotate(program) -> dict`: groups of equal radii, bolt circles (centre, radius,
-   count, start angle), linear rows, mirror-symmetric pairs, each with its members and the
-   shared values (contract C5).
-3. Rounding: values within 0.02 mm of a multiple of 0.5 mm (or of a hint) are rounded, under
-   the same IoU guard.
-Done when: the program targets of section 3 hold; the clean-up pass costs at most 30 ms median
-per part; no benchmark part loses IoU through it.
+### D-ops
+1. For each kind the lead accepts after phase 0 (expected candidates: `chamfer` on prism edges,
+   holes with `countersink` / `counterbore` attributes, `revolve` of a profile about a
+   principal axis): the operation in `ops.py` with validation, the voxel executor, the exact
+   kernel, CadQuery and OpenSCAD code generation, parameter-table hooks, and a generator family
+   or variant that produces it with ground truth.
+2. Every new kind passes the STEP and OpenSCAD checks of decision 0031 on generated parts.
+3. Golden hashes of the existing generator seeds and M1 scripts stay unchanged; programs
+   without new kinds produce byte-identical scripts to M2.
+4. `export.separate_touching` (added in the M2 fix round): a test on every real dev program
+   that the written STL read back equals the program's solid within 0.002 IoU.
+5. `ExactJudge`: expose the bounded and windowed evaluation B needs, if B asks for it.
+Done when: each accepted kind round-trips executor, kernel, three exports and the parameter
+table in tests; a kind the lead did not accept is not added.
 
-### D-viewer
-1. Smooth exact mesh for every step: the server and `cadflash share` build the kernel mesh of
-   each program prefix and inject it (`step_meshes`), skipped above a size limit; voxels remain
-   the fallback.
-2. Show `unexplained` boxes in the rebuild pane and list them in the result card.
-3. Annotations in the program panel (shared parameters, patterns); editing a shared value
-   re-runs the exact kernel through `/api/execute`.
-4. Poster frame and the first half of the hero GIF are Track A on a mesh input.
-5. `cadflash gallery DIR -o site/`: a static index page over replay files, ready for a static
-   host; nothing is published.
-6. `.github/workflows/ci.yml` for Windows and Linux (pytest, the offline grep). It is committed
-   and stays unused until the owner approves a repository.
-7. Frame rate measured in headed Chrome on the laptop's GPU and reported.
-Done when: UI tests pass unskipped; replay files open from `file://`; a 12-step replay with
-step meshes is at most 1.5 MB.
+### E-cleanup
+1. Extra bodies: a stage that removes or joins bodies the target does not have, under the
+   exact guard. Near-coincident faces: the unify stage with a budget that scales with program
+   length (thingi_145331 went from 32 to 9 in 6.5 s without a limit), on a faster guard.
+2. Target: at most 2 real successes that are not clean; clean-up median on real dev <= 200 ms
+   (338 ms now, under load), never past the run's deadline.
+3. Parameter names and sharing for the new kinds (one chamfer size shared by equal chamfers;
+   countersink angle as one parameter). `cadflash edit` on multi-body programs.
+4. Parameter tables are long on real results (76 parameters for 12 operations on
+   `thingi_65004`, mostly polygon points). Report the count per dev file and cut it: points on a
+   shared level become one parameter; derived values are refs, not parameters.
+5. The pass must not crash the process: the access violation seen inside manifold3d at
+   `simplify.py` (`(s ^ target).volume()`) is reproduced or bounded (inputs checked before the
+   boolean), with a test.
+Done when: the Clean rows of section 3 hold on dev; the guard never loses more than its budget.
 
-### G-trackb
-1. Arc radius accuracy at level 3: fit arcs on the de-wobbled centreline with a robust
-   (geometric, not algebraic) fit; enforce tangency where a line meets an arc within 3 degrees.
-2. Levels 2 and 3 F1; closed-loop rate 1.00 at every level.
-3. Speed: observe is 31 of 50 ms in the demo loop; target level-1 median total 90 ms.
-4. `sketch2dxf --svg` writes an SVG of the same entities; a test parses it back and compares.
-Done when: the Track B targets hold on seeds 0 to 7 with tuning on seeds 100 and above.
+### F-release
+1. CI: after the first push, read the failures and fix them (Linux paths, missing OpenSCAD and
+   CadQuery in the base job, timing tests). Timing tests get the `slow` marker or a load-aware
+   bound. `ruff` configuration that the tree passes.
+2. Suite time: markers so that plain `pytest -q` runs in 5 minutes on the idle machine and CI
+   runs everything.
+3. Viewer: residual regions coloured and labelled by kind; body list for multi-body results;
+   a notice when the time budget stopped the run; `unlink` for a shared parameter.
+4. Recordings: hero GIF with the edit scene, `examples/` regenerated from M3 code, one example
+   from a CC0 real file.
+5. Preview round trip stays <= 150 ms median (60.7 ms now) with new kinds.
+Done when: CI is green on both systems; the README badge may be added by the lead.
 
-## 5. Contracts between packages
+## 5. Contracts
 
-**C1. Benchmark fields** (E provides). Every row of `a_mesh_v2` has `success`, `exact`,
-`feature_recall`, `feature_precision`, `volume_iou`, `volume_iou_vs_clean`, `surface_dist_mm`,
-`wall_ms`, `program_ops`, `gt_ops`, `unexplained_frac`. Ground-truth features come from the
-program (generator families) or from the hand-written list (out-of-family parts).
+M2 contracts K1 to K14 stay, with these changes:
 
-**C2. Proposers** (C provides, A calls). `proposers_m2.propose(hints, residual, state) ->
-list[Action]`, at most 16 candidates, each valid under `ops.py`. A imports it inside
-`try/except ImportError` and verifies the candidates with the voxel executor like its own.
-C tests the proposers alone on kernel meshes. Cone hints are added to the hints dict by C
-under the key `cones` (`{axis, cu, cv, r0, r1, n0, n1, concave}`), computed by
-`proposers_m2.extract_cones(mesh)`; B calls it next to `extract_hints`, guarded the same way.
-
-**C3. Clean-up** (F provides, B calls). `simplify.cleanup_program(program, target_mesh,
-origin, pitch, shape) -> (program, log)`; called in `finish` before export, guarded by
-`try/except ImportError`; `--no-cleanup` skips it. `log` goes into the trace as a `log` event.
-
-**C4. Unexplained** (A provides, B writes, D shows). `info["unexplained"] = {"missing_frac",
-"extra_frac", "boxes": [{"kind", "min": [x, y, z], "max": [x, y, z], "volume_mm3"}]}` on the
-final step; B copies it into `summary.json` and `run.end.data.unexplained`.
-
-**C5. Annotations** (F provides, C and D consume). `annotate(program) -> {"groups": [{"kind":
-"equal_radius"|"bolt_circle"|"row"|"mirror", "members": [step indices], "values": {...}}]}`.
-`export_program(..., annotations=None)` gains this optional keyword; generators emit one named
-parameter per group and fall back to M1 output when it is None. B passes it from `finish`.
-
-**C6. Kept from M1**: contracts C1 to C9 of `docs/plan-m1.md` (hints dict, `make_policy`,
-frame, export keys, mesh payload, entry points, kernel API). New hint keys are additions.
-
-**C7. DSL.** New operation names and parameters exactly as in package C's brief above; `ops.py`
-validation is the single definition. Programs without the new operations are unchanged.
+- **K14 (status)** gains `partial`: the exact IoU against the whole file is below 0.97 only
+  because bodies were left out, or bodies were left out at all. `converged` requires every body
+  of the file (up to the limit) and exact IoU >= 0.97 against the whole file.
+- **K9 (run outputs)** adds `bodies: {"n", "converted"}`, `exact_iou_file`, `budget`, and
+  `unexplained.regions[].kind` (K15). Operations may carry `"body": int`.
+- **K15 Residual kinds** (A provides; C writes; F shows; B may read).
+  `cadflash.track_a.residual_kinds.classify_residual(program, target_mesh, hints=None) -> list`
+  as in A-measure item 1. Consumers import it guarded.
+- **K16 Deadline** (B provides; C passes). `GreedyResidualPolicy(..., deadline=None)`:
+  an absolute `time.perf_counter()` value; `make_policy("search", deadline=...)` forwards it.
+- **K17 New operations** (D provides; B, E, F consume). Names, fields and validation are fixed
+  by the lead in a short note after phase 0, before D and B start.
+- **K7** is restricted: a ranker may change time only.
 
 ## 6. Rules for every package
 
-Unchanged from M1: work only inside the repository with `.venv/Scripts/python`; no downloads,
-no `pip install`, no git commit or push, no remote machines; outputs under `cadflash_out/`;
-edit only owned files; the full suite passes; tune on seeds 100 and above, report on seeds
-0 to 7; no branching on a seed, family or part name; every number comes from a quoted command;
-estimates are marked `[E]`; things that did not work are listed.
+Unchanged from M2 (`docs/plan-m2.md` section 6): work only inside the repository; no
+downloads, no `pip install`, no commit or push, no remote machine; outputs under
+`cadflash_out/`; edit only owned files; tune on dev files and seeds 100 and above, report on
+seeds 0 to 7; no branching on a seed, family, part or file name; every number from a quoted
+command; estimates marked `[E]`; no local path, user name or host name in any committed file;
+only the lead runs test files.
 
-New in M2:
-- Packages A to D and F do not run, read or look at `bench/ood_parts_test.py` or its results.
-  The lead runs the test set once, after the merge.
-- Time one benchmark at a time on an otherwise idle machine, or say that the figure is under
-  load. A timing target that passes only on a cool machine is reported as such.
-- A criterion that turns out to be wrongly worded is raised with the lead, not restated by the
-  package.
+New in M3:
+- **Timing.** Counts may be reported from a shared machine. A timing may be reported only with
+  the machine's load stated; targets are judged on the lead's idle runs (decision 0035
+  item 13). Where possible a package reports work counts next to time (exact booleans per part,
+  candidates judged), which do not depend on load.
+- **Memory.** A benchmark that starts workers runs at most two at a time.
+- **Test files are published per file** in `docs/results/m2-numbers.md`. Reading that table
+  is allowed; changing code because of a test file's row is not.
 
 ## 7. After the packages (lead)
 
-1. Merge; full suite; `a_mesh_v1`, `a_mesh_v2`, the out-of-family dev set, then the test set once.
-2. `docs/results/m2-report.md` with the triple (success, exact, time), the held-out numbers and
-   the oracle study.
-3. Decide the learned policy from the oracle study and the remaining failures (decision 0019).
-4. README numbers regenerated with `tools/make_results.py`; hero GIF re-recorded.
+1. Merge; suite; `a_mesh_v1`, `a_mesh_v2`, out-of-family dev, `real_v0` dev; then out-of-family
+   test and `real_v0` test once; mesh2cad on the 17 test files.
+2. `docs/results/m3-report.md` and the README from `tools/make_results.py`.
+3. Decisions: launch gate; whether the residual that remains justifies a learned proposer
+   (decision 0024's question, asked again with the kinds table); the larger real set as the
+   benchmark of record if it has arrived.
 
-## 8. If the owner approves items of decision 0022
-
-Each is a small task that can be added to M2 at any time, in this order:
-1. CadQuery: un-skip the execution test, run `model.py` for every benchmark part, compare the
-   STEP solid's volume with the kernel's (target: within 0.1%), fix what breaks.
-2. Real STLs: run them unmodified, record success by eye and by IoU, add failures to the dev
-   set and write `docs/results/real-stl-v0.md`. This is the first number that may be quoted
-   about real parts.
-3. hatchling: build the wheel, install it into a clean venv, run `cadflash demo a` and the UI
-   tests from the installed package.
-4. OpenSCAD: render `model.scad` for every benchmark part and compare volumes.
-5. Name check, repository and CI, baselines, photos, release: as listed in decision 0022.
-
-## 9. Risks
+## 8. Risks
 
 | Risk | What we do |
 |---|---|
-| New operations make the search slower or less reliable on the parts that work today | `a_mesh_v1` is a regression gate (96/96, time not worse than 10%); new proposers only add candidates and the voxel IoU still judges. |
-| Revolve overlaps with extrude (a cylinder is both) | Clean-up prefers the M1 operations; revolve is proposed only when coaxial cylinders or cones with different radii stack along one axis. |
-| The held-out set is still drawn by us | Said wherever the number appears; real STLs (decision 0022, row 2) are the fix. |
-| Feature matching is itself wrong | It is tested on programs against themselves and against hand-edited copies; mismatches found by eye during M2 are fixed in E's code, never per case. |
-| Seven packages meet only at merge | Contracts are plain dicts and guarded imports, as in M1; phase 0 fixes the benchmark first. |
-| Cold start cannot reach 1 s because numpy and scipy alone are too slow to import | Then the measured floor is reported with the import profile, and batch mode and the server are the documented fast paths. |
+| Speeding up the judge changes which candidate wins | Programs on `a_mesh_v2` clean are compared before and after; a change must be an improvement that is shown |
+| Whole-file conversion multiplies time on assemblies | The limit of 8 bodies and the time budget; small bodies below `min_feature` are listed, not converted |
+| New kinds lengthen the search and cause wrong kinds on prismatic parts | A kind is proposed only from its own mesh evidence (a cone, an angled plane); the regression rows guard the old parts |
+| The residual classifier is itself wrong | It is tested on parts whose kinds are known by construction; `unknown` is a legitimate answer and its share is a target |
+| Tuning on 23 dev files overfits | The test split is run once; the larger set (owner item 1) is the real answer |
+| The count at 0.97 moves with one file | Counts are published with the median IoU, the band counts and the per-file table |
+| CI cannot install CadQuery or OpenSCAD on a runner | Those tests are in the `cad` job and may be skipped there with the reason printed; the base jobs must be green |
+
+## 9. Items that need the owner
+
+None blocks M3. The same table is in decision 0035.
+
+| # | Item | Source | Size | Why |
+|---|---|---|---|---|
+| 1 | 200 mechanical meshes with clear licences, picked by a written rule | Thingi10K | 100 to 300 MB [E] | a benchmark large enough for percentages, and an unseen test set |
+| 2 | `ruff` | PyPI | about 15 MB [E] | run the lint job locally |
+| 3 | First CI run and a follow-up push for its fixes | GitHub Actions | none | the workflow has never run |
+| 4 | 100 to 200 photos of hand sketches | the owner's phone | under 500 MB [E] | Track B on real photos |
+| 5 | PyPI release, hosted gallery, posts | | none | not asked for: launch gate not met |
+| 6 | Remote RTX 5090 | | none | not requested |

@@ -8,11 +8,14 @@ from __future__ import annotations
 import json
 import shutil
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # paramparts (helpers shared with tools/)
 
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")

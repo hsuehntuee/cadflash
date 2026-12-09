@@ -22,8 +22,12 @@ identity), and scored against the input mesh:
   best ``volume_iou`` any answer without the noise can reach),
 - ``success``: ``volume_iou >= 0.97``. A crash or a failed run is not a success; the run goes on.
 
-Set ``CADFLASH_SRC`` to run the benchmark against another source tree (for example an exported
-older commit) while keeping this script and its output paths.
+Set ``CADFLASH_SRC`` (or pass ``--src DIR``) to run the benchmark against another source tree (for
+example an exported older commit) while keeping this script and its output paths.
+
+``--benchmark v2`` runs ``a_mesh_v2`` instead (decisions 0020 and 0025; ``bench/bench_mesh_v2.py``):
+the pipeline in a worker subprocess, scoring with the current tree, tessellation variants,
+feature recall, cleanliness and the ``exact`` tier. ``a_mesh_v1`` stays exactly as it was.
 
 The headline (decision 0004) is ``success rate X/Y (Z%), median end-to-end T ms`` per variant
 and overall. One untimed warm-up part runs first so that module imports are not charged to the
@@ -289,10 +293,33 @@ def print_tables(rows: list[dict], variants, families) -> None:
 
 
 def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--benchmark", default="v1", choices=["v1", "v2"])
+    pre.add_argument("--src", default=None)
+    pre.add_argument("--baseline", default=None)
+    known, _ = pre.parse_known_args(argv)
+    if known.baseline and known.benchmark == "v1":  # a_mesh_v1 is frozen; baselines belong to v2
+        print("note: --baseline runs on a_mesh_v2 (decision 0030); a_mesh_v1 is frozen. Running --benchmark v2.")
+        known.benchmark = "v2"
+    if known.benchmark == "v2":
+        from bench_mesh_v2 import main_v2
+
+        return main_v2(argv)
+    if known.src:  # the code under test, in this process (as CADFLASH_SRC)
+        src = str(Path(known.src).resolve())
+        if "cadflash" in sys.modules and not str(Path(sys.modules["cadflash"].__file__).resolve()).startswith(src):
+            raise SystemExit("--src must be given before cadflash is imported")
+        sys.path.insert(0, src)
+    from cadflash.track_a import meshgen
     from cadflash.track_a.generator import FAMILIES
-    from cadflash.track_a.meshgen import VARIANTS
+
+    VARIANTS = getattr(meshgen, "VARIANTS_V1", meshgen.VARIANTS)  # a_mesh_v1 is frozen to its three
 
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--benchmark", default="v1", choices=["v1", "v2"],
+                    help="v1: a_mesh_v1 (default, frozen); v2: a_mesh_v2 (bench/bench_mesh_v2.py)")
+    ap.add_argument("--src", default=None, help="source tree under test (default: CADFLASH_SRC or this repository)")
     ap.add_argument("--seeds", type=int, default=8, help="seeds per family (seed-start .. seed-start + N - 1)")
     ap.add_argument("--seed-start", type=int, default=0)
     ap.add_argument("--variants", nargs="+", default=list(VARIANTS), choices=list(VARIANTS))

@@ -326,3 +326,111 @@ def test_kernel_agrees_when_rounding_degenerates(pts, r):
     for off in (np.zeros(3), GENERIC_SHIFT):
         v, _, _ = _voxel_agreement(prog, shape, origin + off * pitch, pitch, mesh)
         assert v >= 0.99, (r, v)
+
+
+# ---------------------------------------------------------------- M2: exact judge (contract K2)
+
+def _plate(holes):
+    prog = [_ext("XY", {"type": "rect", "cx": 0, "cy": 0, "w": 80, "h": 50}, 0, 8)]
+    return prog + [Action("hole", {"plane": "XY", "cx": x, "cy": y, "r": 4.0}) for x, y in holes]
+
+
+def test_exact_judge_imports_and_matches_volume_iou_on_generator_samples():
+    from cadflash.track_a.mesh_kernel import ExactJudge, JudgeUnavailable  # noqa: F401
+
+    for family in FAMILIES:
+        for seed in (0, 1, 2):
+            smp = generate(seed, family)
+            target = program_to_trimesh(smp.program, segments=64)  # a different tessellation
+            judge = ExactJudge(target)
+            assert judge.ok and judge.target_volume == pytest.approx(target.volume, rel=1e-9)
+            progs = [smp.program, smp.program[:-1], smp.program[:1], smp.program[:-1] + [smp.program[-1]]]
+            for p in progs:
+                ref = volume_iou(program_to_manifold(p), mesh_to_manifold(target))
+                assert abs(judge.iou(p) - ref) <= 1e-9, (family, seed, len(p))
+            v = judge.volumes(smp.program)
+            assert set(v) == {"inter", "union", "result", "target"}
+            assert v["result"] == pytest.approx(program_to_manifold(smp.program).volume(), rel=1e-9)
+            assert v["union"] == pytest.approx(v["result"] + v["target"] - v["inter"], rel=1e-12)
+
+
+def test_exact_judge_prefix_cache_and_dicts():
+    from cadflash.track_a.mesh_kernel import ExactJudge
+
+    prog = _plate([(-30, -15), (30, -15), (-30, 15), (30, 15)])
+    judge = ExactJudge(program_to_trimesh(prog))
+    assert judge.iou(prog) == pytest.approx(1.0, abs=1e-9)
+    applied = judge.stats["ops_applied"]
+    variant = prog[:-1] + [Action("hole", {"plane": "XY", "cx": 30, "cy": 15, "r": 5.0})]
+    ref = volume_iou(program_to_manifold(variant), mesh_to_manifold(program_to_trimesh(prog)))
+    assert judge.iou(variant) == pytest.approx(ref, abs=1e-9)
+    assert judge.stats["ops_applied"] == applied + 1  # only the last operation was built
+    # dicts, a trailing stop and a fillet that rewrites an earlier extrude
+    dicts = [a.to_dict() for a in prog] + [{"op": "stop", "params": {}}]
+    assert judge.iou(dicts) == pytest.approx(judge.iou(prog), abs=1e-12)
+    fil = prog + [Action("fillet", {"step": 0, "r": 6.0})]
+    ref = volume_iou(program_to_manifold(fil), mesh_to_manifold(program_to_trimesh(prog)))
+    assert judge.iou(fil) == pytest.approx(ref, abs=1e-9) and judge.iou(fil) < 1.0
+    # empty program, a hole before any material, disjoint parts
+    assert judge.iou([]) == 0.0
+    assert judge.iou([Action("hole", {"plane": "XY", "cx": 0, "cy": 0, "r": 2})]) == 0.0
+    far = [_ext("XY", {"type": "rect", "cx": 500, "cy": 0, "w": 10, "h": 10}, 0, 8)]
+    assert judge.iou(far) == 0.0 and judge.volumes(far)["result"] == pytest.approx(800.0)
+
+
+def test_exact_judge_unavailable_for_open_mesh():
+    from cadflash.track_a.mesh_kernel import ExactJudge, JudgeUnavailable
+
+    box = trimesh.creation.box((10, 10, 10))
+    open_box = trimesh.Trimesh(box.vertices, box.faces[:-1], process=False)
+    judge = ExactJudge(open_box)
+    assert judge.ok is False and judge.reason
+    prog = [_ext("XY", {"type": "rect", "cx": 0, "cy": 0, "w": 10, "h": 10}, -5, 5)]
+    for call in (lambda: judge.iou(prog), lambda: judge.volumes(prog), lambda: judge.residual_boxes(prog),
+                 lambda: judge.solid(prog)):
+        with pytest.raises(JudgeUnavailable):
+            call()
+    assert issubclass(JudgeUnavailable, RuntimeError)
+    assert ExactJudge(_box_with_flipped_face()).ok is False
+    assert ExactJudge(box).ok is True
+
+
+def test_residual_boxes_finds_the_missing_hole():
+    from cadflash.track_a.mesh_kernel import ExactJudge
+
+    target = _plate([(-25, 0), (25, 0)])
+    judge = ExactJudge(program_to_trimesh(target))
+    res = judge.residual_boxes(target[:-1])  # the program lacks the hole at (25, 0)
+    assert [b["kind"] for b in res["boxes"]] == ["extra"]
+    b = res["boxes"][0]
+    assert b["volume_mm3"] == pytest.approx(program_to_manifold(_plate([])).volume()
+                                            - program_to_manifold(_plate([(25, 0)])).volume(), rel=1e-6)
+    assert b["min"][:2] == pytest.approx([21, -4], abs=1e-6) and b["max"][:2] == pytest.approx([29, 4], abs=1e-6)
+    assert b["min"][2] == pytest.approx(0, abs=1e-6) and b["max"][2] == pytest.approx(8, abs=1e-6)
+    assert res["missing_frac"] == pytest.approx(0, abs=1e-9)
+    assert res["extra_frac"] == pytest.approx(b["volume_mm3"] / judge.target_volume, rel=1e-9)
+    # a program with an extra hole: one 'missing' piece; boxes sorted by volume and capped
+    res = judge.residual_boxes(target + [Action("hole", {"plane": "XY", "cx": 0, "cy": 0, "r": 6.0})])
+    assert [b["kind"] for b in res["boxes"]] == ["missing"]
+    res = judge.residual_boxes(_plate([(-25, 0), (25, 0), (0, 0)])[:1], max_boxes=1)
+    assert len(res["boxes"]) == 1 and res["boxes"][0]["kind"] == "extra"
+    assert judge.residual_boxes(target)["boxes"] == []
+
+
+def test_exact_judge_speed_smoke():
+    """Last-operation variants cost much less than judging from scratch (timing is reported in
+    docs/results/m2-D-kernel.md; here only a loose bound so a loaded machine does not fail)."""
+    import time
+
+    from cadflash.track_a.mesh_kernel import ExactJudge
+
+    prog = _plate([(-30, -15), (30, -15), (-30, 15), (30, 15)])
+    judge = ExactJudge(program_to_trimesh(prog, segments=64))
+    judge.iou(prog)
+    ts = []
+    for k in range(9):
+        variant = prog[:-1] + [Action("hole", {"plane": "XY", "cx": 30.0, "cy": 15.0, "r": 3.0 + 0.2 * k})]
+        t = time.perf_counter()
+        judge.iou(variant)
+        ts.append(time.perf_counter() - t)
+    assert sorted(ts)[4] < 0.25

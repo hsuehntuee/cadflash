@@ -1,45 +1,65 @@
-"""GreedyResidualPolicy: the non-learned Track A search (SPEC section 3.2, M1).
+"""GreedyResidualPolicy: the non-learned Track A search (SPEC section 3.2; M1, extended in M2).
 
 Per decision:
 1. scan: for each axis and for the ``missing`` and ``extra`` residuals, group consecutive
    layers whose cross-sections match (2D IoU >= 0.95) into slabs. For ``missing`` the same is
    also done on hole-filled cross-sections, so a plate with holes is seen as one outline. Each
    slab also gets an *extended* range: the neighbouring layers that still cover >= 85% of its
-   cross-section and add < 5% outside it (an L-shaped body whose base is cut by holes is still
-   one extrude; a bore split where its surroundings change is still one hole).
-   Scans are cached per residual (content hash), components and fits per cross-section, and
-   components are fitted lazily in order of an upper bound of their prior, so a step only pays
-   for what can still reach the verified top ``k``.
+   cross-section and add < 5% outside it. Slab volumes and proposal priors count residual voxels
+   only (the enclosed holes of a filled cross-section are not residual), so a thin filled ring at
+   a fine resolution cannot crowd out the real features. Scans are cached per residual (content
+   hash), components and fits per cross-section, and components are fitted lazily in order of an
+   upper bound of their prior.
 2. detect: label the components of each slab's majority cross-section and fit a circle, an
-   axis-aligned rect, a PCA-rotated rect, a convex polygon and a concave contour polygon
-   (``track_a.fitting``). Fit score = 2D IoU of the rasterised fit vs the component.
+   axis-aligned rect (also with rounded corners), a PCA-rotated rect, a convex polygon and a
+   concave contour polygon (``track_a.fitting``). Fit score = 2D IoU of the rasterised fit.
 3. propose: missing -> extrude add; extra -> extrude cut, or a through hole when the fit is a
-   circle and the target has nothing in the circle's footprint outside the slab.
-   With mesh hints (decision 0008; ``hints=`` or ``obs.extra_info["mesh_hints"]``): every
-   proposal also gets a snapped twin (slab ends and rect/polygon edges moved to the nearest hint
-   plane within 1 pitch, circles replaced by a matching hint cylinder), and every hint cylinder
-   proposes itself (concave: through hole and cut over n0..n1; convex: add over n0..n1).
-4. verify: rank by fit score x slab volume, measure the exact IoU gain of the top ``k`` (8) plus
-   the snapped twins and all hint proposals (``GainEvaluator``: exact column counts with the
-   executor's geometry, prefix sums around the action being refined). Hints never bypass
-   verification; a snapped twin replaces its raw twin unless it loses more than a small slack.
-   Ordering rule: among candidates whose gain is at least 0.4 x the best gain, prefer adds before
-   cuts, then clean ones (>= 90% of the voxels they change move toward the target; voxels in
-   enclosed holes of the cross-section do not count against an add), then the gain discounted by
-   the share of wrong voxels; near-ties go to the simpler action (hole < circle < rect < polygon).
-5. refine: coordinate descent on the chosen action's numbers (rect edges, axis-parallel polygon
-   edges, other polygon vertices, circle, slab ends) with steps of 1, 1/2 and 1/4 pitch (faces
-   parallel to an axis only move by whole pitches: a fraction crosses no new sample plane). A move
-   must raise the IoU, may not add more than 1/1.5 wrong voxels per right one, and a value on a
-   hint only moves when the gain exceeds ``eps``; at the end the action lands on the hints when
-   that costs (almost) nothing.
-6. fillet: when no add/cut gains more than ``eps``, try r in {1,2,3,4,6} x pitch (and the radii
-   of partial convex hint cylinders) on every rect/polygon extrude without a fillet; a fillet is
-   scored by replaying the program only around the corners it changes.
-7. lookahead (``beam > 1``, decision 0017): the ``beam`` best verified candidates are each
-   rolled out ``depth`` steps with the greedy policy on copies of the state; the first action of
-   the sequence with the best ``IoU - 0.002 * length`` is returned. ``beam=1`` is greedy.
-8. otherwise stop.
+   circle and the target has nothing in the circle's footprint outside the slab. With mesh hints
+   (decision 0008; ``hints=`` or ``obs.extra_info["mesh_hints"]``) every proposal also gets a
+   snapped twin (slab ends and edges moved to the nearest hint plane, polygon edges to hint lines
+   with their vertices re-intersected, circles and corner radii to hint cylinders), and the hints
+   propose on their own: one hole per hint cylinder over its full extent first (a hole through a
+   crossing hole is one hole), per-band cuts, convex bosses, and thin plates, ribs and slots
+   between two opposite-facing hint planes closer than about two voxels (``walls``).
+   No candidate has a dimension below ``min_feature`` (decision 0026).
+4. verify: candidates are measured by their exact voxel IoU gain (``GainEvaluator``) in order of
+   prior (or of ``ranker`` scores, contract K7), a chunk at a time; verification stops after the
+   first chunk that holds an acceptable candidate, otherwise the rest are verified (and, if needed,
+   the components the prior bound skipped). Ordering rule: among candidates whose gain is at least
+   0.4 x the best gain, prefer adds before cuts, then clean ones, then the gain discounted by the
+   share of wrong voxels; near-ties go to the simpler action.
+5. refine: coordinate descent on the chosen action's numbers in steps of 1, 1/2 and 1/4 pitch.
+6. exact judge: when the target mesh is known (``obs.extra_info["mesh"]``, or the mesh the hints
+   were read from, ``mesh_hints.hint_source``) and manifold3d is installed, the best few
+   candidates and every hint candidate are re-scored by their exact volume IoU gain against the
+   mesh, each in its refined form and landed on the hints (``_Judge``: incremental booleans on
+   the solid of the current program). The exact gain decides the choice and the stop, so walls
+   thinner than a voxel and values between two voxel layers are judged on the real surface. A
+   choice must still not lower the voxel IoU (the loop's own check).
+7. lookahead: a filled add whose cross-section encloses a cavity (an open box) is compared with
+   the greedy choice by a two-step rollout (block then pocket, versus floor then walls). With
+   ``beam > 1`` the M1 lookahead over the ``beam`` best candidates applies (decision 0017).
+8. fillet: when no add/cut is acceptable, corner radii from hint cylinders (convex or concave
+   partial ones, tangent to two hint planes) and a few multiples of the reference length.
+9. stop when the best gain is below ``max(eps, min_feature^3 / part volume)`` (decision 0026),
+   multiplied by ``1 + (n - length_free) / length_free`` once the program has ``n > length_free``
+   (12) operations: a long program must keep earning, it does not chase residue to ``max_steps``.
+   Optional (``short_eps``, default off): while the exact IoU of the program is below
+   ``success_iou`` (0.97), ``eps`` is lowered to ``short_eps``, so smaller verified features still
+   count until the part is explained to the success level (exact judge only). Measured on the real
+   dev meshes at 128^3 with 0.001: one more part at 0.97 at the loop's output, median operations
+   10 -> 11, no gain after the rest of the pipeline (docs/results/m2-B-search.md).
+
+Resolution independence: tolerances, fillet radii, contour simplification and minimum areas are
+expressed through the reference length ``ref = largest part side / 64`` (mm) and the part's
+``min_feature`` (mm), not through voxel counts, so a part gives essentially the same program at
+64^3 and at 128^3.
+
+After each decision ``policy.last_info`` (also ``decision.info``) holds ``"unexplained"``
+(contract K6, computed on first access: the residual after the decision's action, as volume
+fractions of the target and up to 8 boxes in mm in the aligned frame), ``"min_feature"``,
+``"threshold"``, ``"exact"`` (whether the exact judge was used) and ``"ref_mm"``. A stop decision
+also carries ``meta["unexplained"]``. ``unexplained_regions`` computes the same from any grids.
 Parameter snapping to a 1.0/0.5/0.1 mm grid happens in ``MeshToCadEnv.finish``.
 """
 from __future__ import annotations
@@ -50,9 +70,9 @@ import math
 import time
 
 import numpy as np
-from scipy import ndimage
 
 from ..core.dsl import Action, jsonable
+from . import labels
 from ..core.policy import Candidate, Decision
 from .executor import resolve_fillets
 from .fitting import FitCache, to_mm
@@ -60,18 +80,20 @@ from .ops import NORMAL_TO_PLANE, PLANE_AXES, REGISTRY, action_label, polygon_is
 from .profiles import inside, profile_bounds
 
 __all__ = ["GreedyResidualPolicy", "GainEvaluator", "scan_slabs", "fill_holes_planar", "HintIndex",
-           "snap_action", "LOOKAHEAD_LAMBDA"]
+           "snap_action", "LOOKAHEAD_LAMBDA", "unexplained_regions", "action_dims", "default_min_feature"]
 
 LOOKAHEAD_LAMBDA = 0.002
 
 _PLANE_STRUCT = {}
-_STRUCT2 = ndimage.generate_binary_structure(2, 1)
+# connected components come from .labels: numpy on small grids, so a cold command on a small
+# part does not import scipy.ndimage (about 0.8 s)
+_STRUCT2 = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], bool)  # generate_binary_structure(2, 1)
 
 
 def _plane_struct(axis: int) -> np.ndarray:
     if axis not in _PLANE_STRUCT:
         s = np.zeros((3, 3, 3), bool)
-        s2 = ndimage.generate_binary_structure(2, 1)
+        s2 = _STRUCT2
         sl = [slice(None)] * 3
         sl[axis] = 1
         s[tuple(sl)] = s2
@@ -305,7 +327,7 @@ def fill_holes_planar(grid: np.ndarray, axis: int) -> np.ndarray:
     background, the crop border counts as outside). Same result as
     ``ndimage.binary_fill_holes(grid, structure=_plane_struct(axis))``, from one labelling pass."""
     bg = ~grid
-    lab, n = ndimage.label(bg, structure=_plane_struct(axis))
+    lab, n = labels.label(bg, axes=[a for a in range(3) if a != axis])
     if n == 0:
         return grid.copy()
     others = [a for a in range(3) if a != axis]
@@ -362,10 +384,13 @@ def _scan_source(full: np.ndarray, source: str, min_area: int, thr: float, ext_c
         # layer-major contiguous copies: every later reduction runs over contiguous memory
         Graw = np.ascontiguousarray(np.moveaxis(grid, axis, 0))
         Gfill = np.ascontiguousarray(np.moveaxis(variants[1][1], axis, 0)) if len(variants) > 1 else None
+        area_raw = np.count_nonzero(Graw.reshape(Graw.shape[0], -1), axis=1)
         for variant, G in (("raw", Graw),) + ((("filled", Gfill),) if Gfill is not None else ()):
-            area = np.count_nonzero(G.reshape(G.shape[0], -1), axis=1)
+            area = area_raw if G is Graw else np.count_nonzero(G.reshape(G.shape[0], -1), axis=1)
             for k0, k1 in _group_layers(G, min_area, thr, area):
-                ranges.append((int(area[k0:k1 + 1].sum()), axis, variant, k0, k1, G, area, Graw, Gfill, others))
+                # the slab's volume is the residual it holds: enclosed holes of a filled section
+                # are not residual
+                ranges.append((int(area_raw[k0:k1 + 1].sum()), axis, variant, k0, k1, G, area, Graw, Gfill, others))
     # cross-sections only for the largest slabs (scan_slabs keeps max_slabs of them anyway)
     ranges.sort(key=lambda r: -r[0])
     for volume, axis, variant, k0, k1, G, area, Graw, Gfill, others in ranges[:max_slabs]:
@@ -451,6 +476,28 @@ class HintIndex:
             v = planes.get(a, planes.get(str(a), []))
             self.planes[a] = np.asarray(sorted(float(x) for x in v), dtype=np.float64)
         self.cylinders = [dict(c) for c in (hints.get("cylinders") or [])]
+        self.lines = {a: [] for a in range(3)}
+        for ln in hints.get("lines") or []:
+            try:
+                self.lines[int(ln["axis"])].append((float(ln["nu"]), float(ln["nv"]), float(ln["d"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+        self.walls = [dict(w) for w in (hints.get("walls") or []) if isinstance(w, dict)]
+        b = hints.get("bounds")
+        self.bounds = np.asarray(b, dtype=np.float64).reshape(2, 3) if b is not None else None
+        # corner radii per axis: partial cylinders (fillets) tangent to a hint plane on both
+        # in-plane axes (or any partial cylinder when no plane is near), convex and concave
+        self.corner_r = {a: [] for a in range(3)}
+        for c in self.cylinders:
+            if c.get("area_frac", 1.0) >= 0.6:
+                continue
+            ax = int(c["axis"])
+            ua, va, _ = PLANE_AXES[NORMAL_TO_PLANE[ax]]
+            r = float(c["r"])
+            tol = max(2e-3, 0.02 * r)
+            tu = any(self.on_plane(ua, c["cu"] + s_ * r, tol) for s_ in (-1, 1))
+            tv = any(self.on_plane(va, c["cv"] + s_ * r, tol) for s_ in (-1, 1))
+            self.corner_r[ax].append((r, bool(c["concave"]), bool(tu and tv)))
 
     def snap(self, axis: int, x: float, tol: float) -> float:
         p = self.planes[axis]
@@ -475,6 +522,33 @@ class HintIndex:
 
     def on_cylinder(self, axis: int, cu: float, cv: float, r: float, eps: float = 2e-4) -> bool:
         return self.match_circle(axis, cu, cv, r, eps) is not None
+
+    def match_corner_r(self, axis: int, r: float, tol: float, concave=None):
+        """The hint corner radius nearest to ``r`` within ``tol`` (tangent ones first), or None."""
+        best, bd = None, math.inf
+        for rr, cc, tangent in self.corner_r.get(axis, ()):
+            if concave is not None and cc != concave:
+                continue
+            d = abs(rr - r) - (1e-6 if tangent else 0.0)
+            if abs(rr - r) <= tol and d < bd:
+                best, bd = rr, d
+        return best
+
+    def match_line(self, axis: int, nu: float, nv: float, mu: float, mv: float, tol: float, cos_tol: float):
+        """Hint line of ``axis`` about parallel to an edge with unit normal ``(nu, nv)`` (either
+        orientation) and passing within ``tol`` of the edge's midpoint ``(mu, mv)``, returned in
+        the edge's orientation as ``(nu, nv, d)``, or None."""
+        best, bd = None, math.inf
+        for hu, hv, hd in self.lines.get(axis, ()):
+            dot = hu * nu + hv * nv
+            if dot < 0:
+                hu, hv, hd, dot = -hu, -hv, -hd, -dot
+            if dot < cos_tol:
+                continue
+            d = abs(hu * mu + hv * mv - hd)
+            if d <= tol and d < bd:
+                best, bd = (hu, hv, hd), d
+        return best
 
 
 _INDEX_CACHE: dict = {}
@@ -514,9 +588,97 @@ def _clean_polygon(pts: list) -> list | None:
     return out if len(out) >= 3 else None
 
 
+def _snap_polygon(pts: list, H: HintIndex, ua: int, va: int, na: int, tol: float) -> list | None:
+    """Snap every polygon edge to a hint: axis-parallel edges to a hint plane, other edges to a
+    hint line (flat face parallel to the normal axis) of about the same direction; vertices are
+    the intersections of consecutive edge lines (an edge without a hint keeps its own line)."""
+    n = len(pts)
+    P = [(float(u), float(v)) for u, v in pts]
+    lines = []
+    moved = False
+    for i in range(n):
+        (u0, v0), (u1, v1) = P[i], P[(i + 1) % n]
+        du, dv = u1 - u0, v1 - v0
+        L = math.hypot(du, dv)
+        if L <= 1e-12:
+            return None
+        # a short edge fitted from voxels has an uncertain direction: tolerance tol / length
+        cos_tol = math.cos(min(math.radians(30.0), max(math.radians(4.0), math.atan2(tol, L))))
+        nu, nv = dv / L, -du / L  # outward normal of a CCW polygon
+        c = nu * u0 + nv * v0
+        vert = abs(du) <= 1e-9 * max(1.0, L)
+        horiz = abs(dv) <= 1e-9 * max(1.0, L)
+        if vert and H.snap(ua, u0, tol) != u0:  # vertical edge on a hint plane: u = const
+            x = H.snap(ua, u0, tol)
+            moved = True
+            lines.append((1.0 if nu >= 0 else -1.0, 0.0, x if nu >= 0 else -x))
+        elif horiz and H.snap(va, v0, tol) != v0:
+            y = H.snap(va, v0, tol)
+            moved = True
+            lines.append((0.0, 1.0 if nv >= 0 else -1.0, y if nv >= 0 else -y))
+        else:  # any other edge (or an axis-parallel one without a plane): a hint line
+            m = H.match_line(na, nu, nv, 0.5 * (u0 + u1), 0.5 * (v0 + v1), tol, cos_tol)
+            if m is not None:
+                moved = True
+                lines.append(m)
+            else:
+                lines.append((nu, nv, c))
+    if not moved:
+        return None
+    out = []
+    for i in range(n):
+        a1, b1, c1 = lines[i - 1]
+        a2, b2, c2 = lines[i]
+        det = a1 * b2 - a2 * b1
+        if abs(det) < 1e-6:
+            out.append(list(P[i]))
+            continue
+        out.append([(c1 * b2 - c2 * b1) / det, (a1 * c2 - a2 * c1) / det])
+    return _clean_polygon(out)
+
+
+def _snap_rounded_rect(prof: dict, H: HintIndex, na: int, tol: float) -> None:
+    """Move the edges of a rounded rect (in place) so that its corner arcs sit on hint cylinders
+    (partial ones: fillets, slot ends) of about the same radius; a fully rounded slot gets its
+    length from the two end cylinders."""
+    r = min(float(prof["corner_r"]), prof["w"] / 2, prof["h"] / 2)
+    u0, u1 = prof["cx"] - prof["w"] / 2, prof["cx"] + prof["w"] / 2
+    v0, v1 = prof["cy"] - prof["h"] / 2, prof["cy"] + prof["h"] / 2
+    imp = {"u0": [], "u1": [], "v0": [], "v1": []}
+    radii = []
+    for su in (0, 1):
+        for sv in (0, 1):
+            cu = u0 + r if su == 0 else u1 - r
+            cv = v0 + r if sv == 0 else v1 - r
+            best, bd = None, math.inf
+            for c in H.cylinders:
+                if int(c["axis"]) != na or c.get("area_frac", 1.0) >= 0.6:
+                    continue
+                d = math.hypot(c["cu"] - cu, c["cv"] - cv)
+                if d <= tol and abs(c["r"] - r) <= tol and d < bd:
+                    best, bd = c, d
+            if best is None:
+                continue
+            rr = float(best["r"])
+            radii.append(rr)
+            imp["u0" if su == 0 else "u1"].append(best["cu"] - rr if su == 0 else best["cu"] + rr)
+            imp["v0" if sv == 0 else "v1"].append(best["cv"] - rr if sv == 0 else best["cv"] + rr)
+    if not radii:
+        return
+    u0 = float(np.mean(imp["u0"])) if imp["u0"] else u0
+    u1 = float(np.mean(imp["u1"])) if imp["u1"] else u1
+    v0 = float(np.mean(imp["v0"])) if imp["v0"] else v0
+    v1 = float(np.mean(imp["v1"])) if imp["v1"] else v1
+    if u1 - u0 <= 0 or v1 - v0 <= 0:
+        return
+    prof.update(cx=(u0 + u1) / 2, cy=(v0 + v1) / 2, w=u1 - u0, h=v1 - v0,
+                corner_r=min(float(np.mean(radii)), (u1 - u0) / 2, (v1 - v0) / 2))
+
+
 def snap_action(a: Action, H: HintIndex, tol: float) -> Action | None:
     """Snapped twin of an extrude/hole (slab ends and axis-aligned edges to hint planes within
-    ``tol``, circles to a matching hint cylinder), or None when nothing moves or it is invalid."""
+    ``tol``, other polygon edges to hint lines, circles to a matching hint cylinder, corner radii
+    to hint corner radii), or None when nothing moves or it is invalid."""
     if a.op not in ("extrude", "hole"):
         return None
     p = a.params
@@ -538,10 +700,18 @@ def snap_action(a: Action, H: HintIndex, tol: float) -> Action | None:
             if c is not None:
                 prof.update(cx=c["cu"], cy=c["cv"], r=c["r"])
         elif t == "polygon":
-            pts = _clean_polygon([[H.snap(ua, u, tol), H.snap(va, v, tol)] for u, v in prof["points"]])
+            pts = _snap_polygon(prof["points"], H, ua, va, na, tol)
+            if pts is None:
+                pts = _clean_polygon([[H.snap(ua, u, tol), H.snap(va, v, tol)] for u, v in prof["points"]])
             if pts is None:
                 return None
             prof["points"] = pts
+        if t == "rect" and not prof.get("rot") and prof.get("corner_r"):
+            _snap_rounded_rect(prof, H, na, tol)
+        if t in ("rect", "polygon") and prof.get("corner_r"):
+            rr = H.match_corner_r(na, float(prof["corner_r"]), tol, concave=p.get("mode") == "cut")
+            if rr is not None:
+                prof["corner_r"] = rr
         q["profile"] = prof
     else:
         c = H.match_circle(na, p["cx"], p["cy"], p["r"], tol, concave=True)
@@ -612,6 +782,8 @@ def _numeric_paths(a: Action):
                 paths += [("profile", k) for k in ("cx", "cy", "w", "h")]
             else:  # move one edge at a time (an edge can sit on a hint plane on its own)
                 paths += [("edge", k) for k in ("u0", "u1", "v0", "v1")]
+            if prof.get("corner_r"):
+                paths.append(("profile", "corner_r"))
         elif prof["type"] == "circle":
             paths += [("profile", k) for k in ("cx", "cy", "r")]
         else:
@@ -690,6 +862,8 @@ def _bump(a: Action, path, d: float) -> Action | None:
             prof[path[1]] = float(prof[path[1]]) + d
             if path[1] in ("r", "w", "h") and prof[path[1]] <= 0:
                 return None
+            if path[1] == "corner_r" and (prof["corner_r"] <= 0 or prof["corner_r"] > min(prof["w"], prof["h"]) / 2):
+                return None
         params["profile"] = prof
         return Action(a.op, params)
     params[head] = float(params[head]) + d
@@ -737,10 +911,91 @@ def _locked(a: Action, path, H: HintIndex | None) -> bool:
             return H.on_plane(ua if path[3] == 0 else va, float(prof["points"][path[2]][path[3]]))
         if prof["type"] == "circle":
             return H.on_cylinder(na, prof["cx"], prof["cy"], prof["r"])
+        if path[1] == "corner_r":
+            return H.match_corner_r(na, float(prof["corner_r"]), 2e-4) is not None
         return False
     if head in ("cx", "cy", "r"):  # hole
         return H.on_cylinder(na, p["cx"], p["cy"], p["r"])
     return False
+
+
+def _polygon_min_width(pts) -> float:
+    """Smallest width of the convex hull of a polygon (rotating calipers over the hull edges)."""
+    from .fitting import convex_hull
+
+    H = convex_hull(np.asarray(pts, dtype=np.float64))
+    if len(H) < 3:
+        return 0.0
+    best = math.inf
+    for i in range(len(H)):
+        a, b = H[i], H[(i + 1) % len(H)]
+        d = b - a
+        L = math.hypot(d[0], d[1])
+        if L <= 0:
+            continue
+        w = np.abs((H[:, 0] - a[0]) * d[1] - (H[:, 1] - a[1]) * d[0]).max() / L
+        best = min(best, float(w))
+    return best if math.isfinite(best) else 0.0
+
+
+def action_dims(a: Action) -> list[float]:
+    """The dimensions of an action that ``min_feature`` applies to (decision 0025): extrude depth,
+    profile width (rect sides, circle diameter, polygon hull width), hole diameter and depth,
+    fillet radius. A corner radius is not listed: a corner radius below ``min_feature`` is dropped
+    from the profile instead (``_drop_small_corner``)."""
+    p = a.params
+    if a.op == "fillet":
+        return [float(p["r"])]
+    if a.op == "hole":
+        out = [2.0 * float(p["r"])]
+        if p.get("z0") is not None and p.get("z1") is not None:
+            out.append(float(p["z1"]) - float(p["z0"]))
+        return out
+    if a.op != "extrude":
+        return []
+    out = [float(p["z1"]) - float(p["z0"])]
+    prof = p["profile"]
+    t = prof["type"]
+    if t == "rect":
+        out += [float(prof["w"]), float(prof["h"])]
+    elif t == "circle":
+        out.append(2.0 * float(prof["r"]))
+    elif t == "polygon":
+        out.append(_polygon_min_width(prof["points"]))
+    return out
+
+
+def _too_small(a: Action, mf: float) -> bool:
+    return mf > 0 and any(d < mf for d in action_dims(a))
+
+
+def _too_small_fast(a: Action, mf: float) -> bool:
+    """``_too_small`` for refinement moves: a polygon's hull width is only computed when its
+    bounding box is narrow (one vertex moved by a fraction of a pitch cannot make a wide
+    polygon thin)."""
+    if mf <= 0:
+        return False
+    if a.op == "extrude" and a.params["profile"]["type"] == "polygon":
+        p = a.params
+        if float(p["z1"]) - float(p["z0"]) < mf:
+            return True
+        pts = np.asarray(p["profile"]["points"], dtype=np.float64)
+        ext = pts.max(0) - pts.min(0)
+        if float(ext.min()) >= 4.0 * mf:
+            return False
+    return _too_small(a, mf)
+
+
+def _drop_small_corner(a: Action, mf: float) -> Action:
+    """A corner radius below ``min_feature`` is a sliver fillet: return the action without it."""
+    if a.op != "extrude" or mf <= 0:
+        return a
+    prof = a.params["profile"]
+    if prof.get("corner_r") and float(prof["corner_r"]) < mf:
+        q = dict(a.params)
+        q["profile"] = {k: v for k, v in prof.items() if k != "corner_r"}
+        return Action(a.op, q)
+    return a
 
 
 def _value(c: Candidate) -> float:
@@ -748,6 +1003,13 @@ def _value(c: Candidate) -> float:
     holes of a filled cross-section are not counted as wrong): two candidates with the same gain
     differ in how much clean-up they leave for later steps."""
     return c.score * c.meta.get("net_precision", 1.0)
+
+
+def _shape_kind(a: Action) -> str:
+    if a.op != "extrude":
+        return a.op
+    prof = a.params["profile"]
+    return prof["type"] + ("_round" if prof.get("corner_r") else "") + ("_rot" if prof.get("rot") else "")
 
 
 def _is_add(a: Action) -> bool:
@@ -765,8 +1027,8 @@ def _complexity(a: Action) -> float:
     if t == "circle":
         return 1.0
     if t == "rect":
-        return 2.5 if prof.get("rot") else 2.0
-    return 3.0 + 0.1 * len(prof["points"])
+        return (2.5 if prof.get("rot") else 2.0) + (0.3 if prof.get("corner_r") else 0.0)
+    return 3.0 + 0.1 * len(prof["points"]) + (0.3 if prof.get("corner_r") else 0.0)
 
 
 def _path_value(a: Action, path):
@@ -800,6 +1062,52 @@ def _snap_path(a: Action, path, H: HintIndex, tol: float) -> Action | None:
     return _bump(a, path, y - x)
 
 
+def _path_alternatives(a: Action, path, H: HintIndex, tol: float, n: int = 2) -> list:
+    """Copies of ``a`` with the number at ``path`` moved onto one of the ``n`` nearest hint values
+    within ``tol`` (a plane for plane-like numbers; the whole circle onto a hint cylinder for
+    circle and hole numbers, offered once at the ``cx`` path; a hint corner radius)."""
+    p = a.params
+    ua, va, na = PLANE_AXES[p["plane"]]
+    out = []
+    pv = _path_value(a, path)
+    if pv is not None:
+        axis, x = pv
+        planes = H.planes[axis]
+        if len(planes):
+            d = np.abs(planes - x)
+            for i in np.argsort(d)[:n]:
+                if 1e-9 < d[i] <= tol:
+                    b = _bump(a, path, float(planes[i]) - x)
+                    if b is not None and _quick_valid(b, path):
+                        out.append(b)
+        return out
+    if path[-1] == "corner_r":
+        rr = H.match_corner_r(na, float(p["profile"]["corner_r"]), tol, concave=p.get("mode") == "cut")
+        if rr is not None and abs(rr - float(p["profile"]["corner_r"])) > 1e-9:
+            b = _bump(a, path, rr - float(p["profile"]["corner_r"]))
+            if b is not None:
+                out.append(b)
+        return out
+    if path[-1] != "cx":
+        return out
+    if a.op == "hole":
+        cx, cy, r, concave = float(p["cx"]), float(p["cy"]), float(p["r"]), True
+    elif p["profile"]["type"] == "circle":
+        pr = p["profile"]
+        cx, cy, r, concave = float(pr["cx"]), float(pr["cy"]), float(pr["r"]), None
+    else:
+        return out
+    c = H.match_circle(na, cx, cy, r, tol, concave=concave)
+    if c is not None and (abs(c["cu"] - cx) + abs(c["cv"] - cy) + abs(c["r"] - r)) > 1e-9:
+        q = dict(p)
+        if a.op == "hole":
+            q.update(cx=c["cu"], cy=c["cv"], r=c["r"])
+        else:
+            q["profile"] = dict(p["profile"], cx=c["cu"], cy=c["cv"], r=c["r"])
+        out.append(Action(a.op, q))
+    return out
+
+
 def _make_obs(obs, program: list, grid: np.ndarray):
     """Observation of a hypothetical state (for lookahead rollouts)."""
     from .env import Observation
@@ -814,9 +1122,284 @@ def _make_obs(obs, program: list, grid: np.ndarray):
     )
 
 
+# ---------------------------------------------------------------- exact judge
+
+class _Judge:
+    """Exact volume IoU gains against the target mesh (manifold3d), incremental: the solid of the
+    current program is kept (cached by program), so a candidate extrude or hole costs two small
+    booleans: the material it adds (``A - C``) or removes (``A & C``), and that piece intersected
+    with the target. A fillet rebuilds the program. Volumes are in mm^3."""
+
+    def __init__(self, mesh, segments: int = 64):
+        from .mesh_kernel import mesh_to_manifold
+
+        self.segments = int(segments)
+        self.T = mesh_to_manifold(mesh)
+        self.ok = self.T is not None
+        self.VT = float(self.T.volume()) if self.ok else 0.0
+        self._states: dict = {}
+        self._pending: dict = {}
+        self._memo: dict = {}
+        self.calls = 0
+        self.ms = 0.0
+
+    def _pkey(self, program) -> tuple:
+        memo = getattr(self, "_pk_memo", None)
+        if memo is not None and memo[0] is program and memo[1] == len(program):
+            return memo[2]
+        key = tuple(_key(_round_action(a)) for a in program)
+        self._pk_memo = (program, len(program), key)
+        return key
+
+    def _state(self, program):
+        """(solid, volume, volume of solid & target) of a program."""
+        from .mesh_kernel import action_to_manifold, program_to_manifold
+
+        key = self._pkey(program)
+        hit = self._states.get(key)
+        if hit is not None:
+            return hit
+        hit = self._pending.get(key)
+        if hit is not None:  # an evaluated candidate became the program: its numbers are known
+            self._states[key] = hit
+            return hit
+        if any(a.op == "fillet" for a in program):
+            solid = program_to_manifold(program, self.segments)
+        else:
+            k = len(program)
+            while k > 0 and key[:k] not in self._states:
+                k -= 1
+            if k:
+                solid = self._states[key[:k]][0]
+            else:
+                import manifold3d as m3
+
+                solid = m3.Manifold()
+            for a in program[k:]:
+                if a.op not in ("extrude", "hole"):
+                    continue
+                part = action_to_manifold(a, solid, self.segments)
+                if part is None:
+                    continue
+                if a.op == "extrude" and a.params["mode"] == "add":
+                    solid = solid + part
+                elif not solid.is_empty():
+                    solid = solid - part
+        st = (solid, float(solid.volume()), float((solid ^ self.T).volume()) if not solid.is_empty() else 0.0)
+        if len(self._states) > 64:
+            self._states.clear()
+        self._states[key] = st
+        return st
+
+    def new_decision(self) -> None:
+        """Forget candidate states older than the last decision (bounded memory)."""
+        if len(self._pending) > 128:
+            self._pending.clear()
+
+    def iou(self, program) -> float:
+        _, V, I = self._state(list(program))
+        U = V + self.VT - I
+        return I / U if U > 0 else 1.0
+
+    def detail(self, program, action: Action):
+        """(IoU after, precision, good mm^3, bad mm^3, IoU before) of appending ``action``."""
+        from .mesh_kernel import action_to_manifold
+
+        C, V, I = self._state(program)
+        pkey = self._pkey(program)
+        mkey = (pkey, _key(_round_action(action)))
+        hit = self._memo.get(mkey)
+        if hit is not None:
+            return hit
+        t0 = time.perf_counter()
+        self.calls += 1
+        U = V + self.VT - I
+        base = I / U if U > 0 else 1.0
+        try:
+            if action.op == "fillet":
+                _, V2, I2 = self._state(list(program) + [action])
+                dv, di = V2 - V, I2 - I
+                good, bad = max(0.0, -dv + di), max(0.0, -di)  # a fillet removes material
+            elif action.op in ("extrude", "hole"):
+                A = action_to_manifold(action, C, self.segments)
+                if A is None:
+                    return base, 0.0, 0.0, 0.0, base
+                if action.op == "extrude" and action.params["mode"] == "add":
+                    D = A - C
+                    dv = float(D.volume())
+                    di = float((D ^ self.T).volume()) if dv > 0 else 0.0
+                    good, bad = di, dv - di
+                else:
+                    if C.is_empty():
+                        return base, 0.0, 0.0, 0.0, base
+                    D = A ^ C
+                    rv = float(D.volume())
+                    ri = float((D ^ self.T).volume()) if rv > 0 else 0.0
+                    dv, di = -rv, -ri
+                    good, bad = rv - ri, ri
+            else:
+                return base, 0.0, 0.0, 0.0, base
+        finally:
+            self.ms += (time.perf_counter() - t0) * 1000.0
+        I2, V2 = I + di, V + dv
+        if action.op in ("extrude", "hole") and len(self._pending) < 256:
+            nxt = (C + A) if (action.op == "extrude" and action.params["mode"] == "add") else (C - A)
+            self._pending[pkey + (_key(_round_action(action)),)] = (nxt, V2, I2)
+        U2 = V2 + self.VT - I2
+        iou = I2 / U2 if U2 > 0 else 1.0
+        prec = good / (good + bad) if good + bad > 0 else 0.0
+        out = (iou, prec, good, bad, base)
+        if len(self._memo) > 512:
+            self._memo.clear()
+        self._memo[mkey] = out
+        return out
+
+
+_JUDGES: dict = {}
+
+
+def _judge_for(mesh, max_faces: int) -> _Judge | None:
+    if mesh is None:
+        return None
+    try:
+        nf = len(mesh.faces)
+    except (AttributeError, TypeError):
+        return None
+    if nf == 0 or nf > max_faces:
+        return None
+    hit = _JUDGES.get(id(mesh))
+    if hit is not None and hit[0] is mesh:
+        return hit[1] if hit[1].ok else None
+    try:
+        from .mesh_kernel import HAVE_MANIFOLD
+        if not HAVE_MANIFOLD:
+            return None
+        j = _Judge(mesh)
+    except Exception:  # the judge is optional: fall back to voxels
+        return None
+    if len(_JUDGES) > 8:
+        _JUDGES.clear()
+    _JUDGES[id(mesh)] = (mesh, j)
+    return j if j.ok else None
+
+
+# ---------------------------------------------------------------- unexplained (contract K6)
+
+def unexplained_regions(target, current, origin, pitch: float, max_boxes: int = 8) -> dict:
+    """What the program does not explain, from voxel grids (contract K6, voxel estimate):
+    ``{"missing_frac", "extra_frac", "boxes": [{"kind", "min", "max", "volume_mm3"}]}``.
+    Fractions are of the target's voxels; boxes are the largest connected residual regions (6-
+    connected), in mm in the grid's (aligned) frame."""
+    target = np.asarray(target, dtype=bool)
+    current = np.asarray(current, dtype=bool)
+    nt = max(int(np.count_nonzero(target)), 1)
+    missing = target & ~current
+    extra = current & ~target
+    out = {"missing_frac": float(np.count_nonzero(missing)) / nt,
+           "extra_frac": float(np.count_nonzero(extra)) / nt, "boxes": []}
+    o = np.asarray(origin, dtype=np.float64)
+    p = float(pitch)
+    p3 = p ** 3
+    boxes = []
+    for kind, g in (("missing", missing), ("extra", extra)):
+        if not g.any():
+            continue
+        nz = [np.flatnonzero(g.any(axis=tuple(b for b in range(3) if b != a))) for a in range(3)]
+        lo = [int(v[0]) for v in nz]
+        hi = [int(v[-1]) + 1 for v in nz]
+        crop = g[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+        lab, n = labels.label(crop)
+        if n == 0:
+            continue
+        sizes = np.bincount(lab.ravel(), minlength=n + 1)[1:]
+        objs = labels.find_objects(lab, n)
+        for ci in np.argsort(-sizes)[:max_boxes]:
+            sl = objs[ci]
+            mn = [float(o[a] + (lo[a] + sl[a].start) * p) for a in range(3)]
+            mx = [float(o[a] + (lo[a] + sl[a].stop) * p) for a in range(3)]
+            boxes.append({"kind": kind, "min": mn, "max": mx, "volume_mm3": float(sizes[ci]) * p3})
+    boxes.sort(key=lambda b: -b["volume_mm3"])
+    out["boxes"] = boxes[:max_boxes]
+    return out
+
+
+class _LazyInfo(dict):
+    """``last_info``: a dict whose ``"unexplained"`` entry is computed on first access."""
+
+    def __init__(self, data: dict, compute):
+        super().__init__(data)
+        self._compute = compute
+
+    def _fill(self):
+        if self._compute is not None:
+            f, self._compute = self._compute, None
+            try:
+                dict.__setitem__(self, "unexplained", f())
+            except Exception as e:  # never break the caller over a report
+                dict.__setitem__(self, "unexplained", {"missing_frac": None, "extra_frac": None, "boxes": [],
+                                                       "error": f"{type(e).__name__}: {e}"})
+
+    def __getitem__(self, k):
+        if k == "unexplained":
+            self._fill()
+        return dict.__getitem__(self, k)
+
+    def get(self, k, default=None):
+        if k == "unexplained":
+            self._fill()
+        return dict.get(self, k, default)
+
+    def __contains__(self, k):
+        return k == "unexplained" or dict.__contains__(self, k)
+
+    def keys(self):
+        self._fill()
+        return dict.keys(self)
+
+    def items(self):
+        self._fill()
+        return dict.items(self)
+
+    def values(self):
+        self._fill()
+        return dict.values(self)
+
+    def __iter__(self):
+        self._fill()
+        return dict.__iter__(self)
+
+    def __len__(self):
+        self._fill()
+        return dict.__len__(self)
+
+    def copy(self):
+        self._fill()
+        return dict(self)
+
+
 # ---------------------------------------------------------------- policy
 
+class _Ctx:
+    """Per-decision scale and helpers (resolution independence)."""
+    __slots__ = ("pitch", "ref", "scale", "mf", "thr", "vol", "diag", "H", "J", "min_area", "snap_tol",
+                 "land_tol", "union", "vox_tol")
+
+
+def default_min_feature(bounds) -> float:
+    """``max(0.4 mm, 0.4% of the bounding-box diagonal)`` (decision 0025; same rule as
+    ``cleanliness.default_min_feature``)."""
+    b = np.asarray(bounds, dtype=np.float64).reshape(2, 3)
+    return max(0.4, 0.004 * float(np.linalg.norm(b[1] - b[0])))
+
+
 class GreedyResidualPolicy:
+    """The search policy. M1 keywords keep their meaning; M2 adds ``min_feature`` (mm; None =
+    ``default_min_feature`` of the target's bounds, 0 = off), ``ranker`` and ``verify_chunk``
+    (contract K7), ``exact`` (``"auto"``: use the exact judge when the target mesh is known;
+    ``False``: voxels only), ``exact_top`` (how many voxel candidates the judge re-scores) and
+    ``cavity_lookahead`` (block + pocket versus floor + walls), ``length_free``, ``short_eps`` and
+    ``success_iou`` (stop rule, module docstring item 9)."""
+
     name = "search"
 
     def __init__(self, k: int = 8, eps: float = 0.002, min_area: int = 4, slab_iou: float = 0.95,
@@ -825,11 +1408,18 @@ class GreedyResidualPolicy:
                  ext_cov: float = 0.85, snap_tol: float = 1.0, hint_min_frac: float = 0.5,
                  lookahead_lambda: float = LOOKAHEAD_LAMBDA, contour: bool = True, tie_tol: float = 1e-4,
                  twin_slack: float = 0.1, refine_ratio: float = 1.5, max_slabs: int = 12,
-                 keep_factor: float = 1.5, polygon_passes: int = 3):
+                 keep_factor: float = 1.5, polygon_passes: int = 3, min_feature: float | None = None,
+                 ranker=None, verify_chunk: int = 4, exact="auto", exact_top: int = 3,
+                 exact_max_faces: int = 60_000, cavity_lookahead: bool = True, length_free: int = 12,
+                 short_eps: float | None = None, success_iou: float = 0.97):
         if int(beam) < 1:
             raise ValueError("beam must be >= 1")
         if int(depth) < 1:
             raise ValueError("depth must be >= 1")
+        if int(verify_chunk) < 1:
+            raise ValueError("verify_chunk must be >= 1")
+        if min_feature is not None and float(min_feature) < 0:
+            raise ValueError("min_feature must be >= 0")
         self.k = k
         self.eps = eps
         self.min_area = min_area
@@ -843,7 +1433,7 @@ class GreedyResidualPolicy:
         self.clean_prec = clean_prec
         self.hints = hints
         self.ext_cov = ext_cov
-        self.snap_tol = snap_tol  # in pitches
+        self.snap_tol = snap_tol  # in pitches (at least one reference length)
         self.hint_min_frac = hint_min_frac
         self.lookahead_lambda = lookahead_lambda
         self.contour = contour
@@ -853,21 +1443,107 @@ class GreedyResidualPolicy:
         self.polygon_passes = polygon_passes  # refinement passes for free polygon vertices
         self.keep_factor = keep_factor  # components are fitted until keep_factor * k proposals beat the rest
         self.twin_slack = twin_slack  # a snapped twin may lose this fraction of its raw twin's gain
+        self.min_feature = None if min_feature is None else float(min_feature)
+        self.ranker = ranker
+        self.verify_chunk = int(verify_chunk)
+        self.exact = exact
+        self.exact_top = int(exact_top)
+        self.exact_max_faces = int(exact_max_faces)
+        self.cavity_lookahead = bool(cavity_lookahead)
+        self.length_free = max(1, int(length_free))
+        self.short_eps = None if short_eps is None else float(short_eps)
+        self.success_iou = float(success_iou)
         self.last_stats: dict = {}
+        self.last_info: dict = {}
+        self._n_chunks = 0
         self._fit_cache = FitCache()
         self._scan_cache: dict = {}
         self._comp_cache: dict = {}
+        self._static: dict = {}
 
-    # -------------------------------------------------------- hints
+    # -------------------------------------------------------- hints and scale
     def _hints_for(self, obs) -> HintIndex | None:
         """Constructor hints win; ``hints=None`` reads ``obs.extra_info["mesh_hints"]``;
         ``hints=False`` switches hints off even when the observation carries them."""
+        return _hint_index(self._hint_dict(obs))
+
+    def _hint_dict(self, obs):
         h = self.hints
         if h is False:
             return None
         if h is None:
             h = (getattr(obs, "extra_info", None) or {}).get("mesh_hints")
-        return _hint_index(h)
+        return h
+
+    def _mesh_for(self, obs):
+        info = getattr(obs, "extra_info", None) or {}
+        for k in ("mesh", "target_mesh"):
+            m = info.get(k)
+            if m is not None and hasattr(m, "faces"):
+                return m
+        h = self._hint_dict(obs)
+        if h:
+            try:
+                from .mesh_hints import hint_source
+            except ImportError:
+                return None
+            return hint_source(h)
+        return None
+
+    def _context(self, obs) -> _Ctx:
+        """Per-decision scale: reference length, min_feature, stop threshold, exact judge."""
+        H = self._hints_for(obs)
+        tgt = obs.target
+        p = float(obs.pitch)
+        key = (id(tgt), tgt.shape, p, id(self._hint_dict(obs)))
+        st = self._static.get(key)
+        if st is None or st[0] is not tgt:
+            J = None
+            if self.exact not in (False, None, "off"):
+                J = _judge_for(self._mesh_for(obs), self.exact_max_faces)
+            if H is not None and H.bounds is not None:
+                b = H.bounds
+            else:
+                nz = [np.flatnonzero(tgt.any(axis=tuple(x for x in range(3) if x != a))) for a in range(3)]
+                if all(len(v) for v in nz):
+                    o = np.asarray(obs.origin, dtype=np.float64)
+                    b = np.array([[o[a] + nz[a][0] * p for a in range(3)],
+                                  [o[a] + (nz[a][-1] + 1) * p for a in range(3)]])
+                else:
+                    b = np.zeros((2, 3))
+            n_t = int(np.count_nonzero(tgt))
+            vol = J.VT if J is not None else n_t * p ** 3
+            st = (tgt, b, vol, J)
+            if len(self._static) > 8:
+                self._static.clear()
+            self._static[key] = st
+        _, b, vol, J = st
+        c = _Ctx()
+        c.pitch = p
+        side = float(np.max(b[1] - b[0])) if np.all(b[1] >= b[0]) else 0.0
+        c.diag = float(np.linalg.norm(b[1] - b[0]))
+        c.ref = max(p, side / 64.0)
+        c.scale = c.ref / p
+        c.mf = default_min_feature(b) if self.min_feature is None else self.min_feature
+        c.vol = max(vol, 1e-9)
+        # decision 0026's stop rule; past ``length_free`` operations every further one must earn
+        # proportionally more (a long program of small corrections is not a clean answer)
+        n = len(obs.program)
+        eps = self.eps
+        if J is not None and self.short_eps is not None and n and J.iou(obs.program) < self.success_iou:
+            # judged exactly and still short of the success bar: smaller verified features are
+            # still worth an operation (the length factor below keeps the program bounded)
+            eps = min(eps, self.short_eps)
+        c.thr = max(eps, c.mf ** 3 / c.vol) * (1.0 + max(0, n - self.length_free) / self.length_free)
+        c.H = H
+        c.J = J
+        # minimum component area in pixels: 4 at 64^3, the same area in mm^2 up to twice that
+        c.min_area = max(int(self.min_area), int(round(self.min_area * min(c.scale, 2.0) ** 2 / 2.0)))
+        c.snap_tol = max(self.snap_tol * p, c.ref)
+        c.land_tol = max(1.5 * p, c.ref)
+        c.union = int(np.count_nonzero(obs.current | tgt))
+        c.vox_tol = 0.5e-4
+        return c
 
     # -------------------------------------------------------- scan + detect
     def _components(self, rep: np.ndarray):
@@ -875,10 +1551,10 @@ class GreedyResidualPolicy:
         hit = self._comp_cache.get(key)
         if hit is not None:
             return hit
-        lab, n = ndimage.label(rep, structure=_STRUCT2)
+        lab, n = labels.label(rep)  # 4-connected (_STRUCT2)
         comps = []
         if n:
-            objs = ndimage.find_objects(lab)
+            objs = labels.find_objects(lab, n)
             sizes = np.bincount(lab.ravel(), minlength=n + 1)[1:]
             for ci in np.argsort(-sizes, kind="stable")[:12]:
                 sl = objs[ci]
@@ -888,21 +1564,22 @@ class GreedyResidualPolicy:
         self._comp_cache[key] = comps
         return comps
 
-    def scan(self, obs):
+    def scan(self, obs, ctx: _Ctx | None = None, wide: bool = False):
         """Scan + detect + propose. Components are fitted lazily in order of an upper bound of
-        their prior (area x layers; a fit score is at most 1): once ``2 k`` proposals exist, a
-        component whose bound is below the ``2 k``-th best prior cannot reach the verified top
-        ``k`` and is not fitted."""
+        their prior (area x layers; a fit score is at most 1): once ``keep_factor * k`` proposals
+        exist, a component whose bound is below the weakest of them cannot reach the verified
+        top ``k`` and is not fitted (``wide=True`` fits everything up to ``max_features``)."""
+        if ctx is None:
+            ctx = self._context(obs)
         t0 = time.perf_counter()
-        slabs = scan_slabs(obs, self.min_area, self.slab_iou, max_slabs=self.max_slabs, ext_cov=self.ext_cov,
+        max_slabs = 2 * self.max_slabs if wide else self.max_slabs
+        slabs = scan_slabs(obs, ctx.min_area, self.slab_iou, max_slabs=max_slabs, ext_cov=self.ext_cov,
                            cache=self._scan_cache)
         o, p = obs.origin, obs.pitch
         # a feature of volume V changes IoU by at most about V / union, so anything below
-        # eps * union / 2 cannot pass the eps test: skip it before fitting
-        union = int(np.count_nonzero(obs.current | obs.target))
-        min_vol = 0.5 * self.eps * union
+        # thr * union / 2 cannot pass the threshold: skip it before fitting
+        min_vol = 0.5 * ctx.thr * ctx.union
         regions, features, proposals = [], [], []
-        cur = obs.current
         order = []  # (bound, slab index): no component of a slab can beat its area x layers
         for si, s in enumerate(slabs):
             if s["volume"] < min_vol:
@@ -922,8 +1599,8 @@ class GreedyResidualPolicy:
             nmax = max(s["k1"] - s["k0"] + 1, s["k1e"] - s["k0e"] + 1)
             order.append((s["rep_area"] * nmax * 1.001, si))
         order.sort(key=lambda w: -w[0])
-        priors: list[float] = []  # min-heap of the best 2k priors so far
-        keep = int(round(self.keep_factor * self.k))
+        priors: list[float] = []  # min-heap of the best keep priors so far
+        keep = self.max_features if wide else int(round(self.keep_factor * self.k))
         work = []
         for bound_s, si in order:
             if len(priors) >= keep and bound_s < priors[0]:
@@ -933,7 +1610,7 @@ class GreedyResidualPolicy:
             nmax = max(nlay, s["k1e"] - s["k0e"] + 1)
             work.clear()
             for size, sl, comp in self._components(s["rep"]):  # largest first
-                if size < self.min_area or size * nlay < min_vol:
+                if size < ctx.min_area or size * nlay < min_vol:
                     continue
                 if size < 0.25 * comp.size:  # thin sliver (e.g. a voxel ring left by a circle): no primitive fits
                     continue
@@ -943,12 +1620,60 @@ class GreedyResidualPolicy:
                     break
                 if len(features) >= self.max_features:
                     break
-                self._propose(obs, s, si, size, sl, comp, features, proposals, priors, keep)
+                self._propose(obs, s, si, size, sl, comp, features, proposals, priors, keep, ctx)
+        self._through(obs, ctx, min_vol, features, proposals, priors, keep, len(slabs))
         return regions, features, proposals, (time.perf_counter() - t0) * 1000.0
 
-    def _propose(self, obs, s, si, size, sl, comp, features, proposals, priors, keep):
+    def _through(self, obs, ctx: _Ctx, min_vol: float, features, proposals, priors, keep, si0: int) -> None:
+        """Through cuts seen in projection: columns along an axis where most of the current
+        solid is extra (a hole or slot through the part). On a noisy target the layers of such a
+        cut differ too much to form one slab; their projection does not. Proposals are made as
+        for a slab over the current solid's extent in the cut's footprint (circle fits become
+        through holes); priors count the extra voxels the footprint really holds."""
+        extra, cur = obs.extra, obs.current
+        if not extra.any():
+            return
+        key = ("through", ctx.min_area) + _grid_key(extra) + _grid_key(cur)
+        pseudo = self._scan_cache.get(key)
+        if pseudo is None:
+            pseudo = []
+            for axis in (2, 1, 0):
+                E = np.count_nonzero(extra, axis=axis)
+                Cc = np.count_nonzero(cur, axis=axis)
+                mask = (Cc >= 2) & (E * 5 >= Cc * 4)
+                if np.count_nonzero(mask) < ctx.min_area:
+                    continue
+                Cm = np.moveaxis(cur, axis, 0)
+                for size, sl, comp in self._components(mask):
+                    if size < ctx.min_area or size < 0.25 * comp.size:
+                        continue
+                    fp = np.zeros(mask.shape, bool)
+                    fp[sl] = comp
+                    ks = np.flatnonzero(Cm[:, fp].any(axis=1))
+                    if not len(ks):
+                        continue
+                    k0, k1 = int(ks[0]), int(ks[-1])
+                    vox = int(E[fp].sum())
+                    if vox < min_vol:
+                        continue
+                    pseudo.append(({"axis": axis, "k0": k0, "k1": k1, "k0e": k0, "k1e": k1, "source": "extra",
+                                    "variant": "through", "rep": fp, "fill": None, "volume": vox,
+                                    "rep_area": size}, size, sl, comp, vox))
+            if len(self._scan_cache) > 64:
+                self._scan_cache.clear()
+            self._scan_cache[key] = pseudo
+        for i, (s, size, sl, comp, vox) in enumerate(pseudo):
+            n0 = len(proposals)
+            self._propose(obs, s, si0 + i, size, sl, comp, features, proposals, [], keep, ctx)
+            f = vox / max(1, size * (s["k1"] - s["k0"] + 1))
+            for j in range(n0, len(proposals)):
+                pr, act, fid, rid, meta = proposals[j]
+                proposals[j] = (pr * f, act, fid, rid, dict(meta, variant="through-" + meta["variant"]))
+
+    def _propose(self, obs, s, si, size, sl, comp, features, proposals, priors, keep, ctx=None):
         """Fit one component and append its proposals (and their priors to the bound heap)."""
         o, p = obs.origin, obs.pitch
+        scale = ctx.scale if ctx is not None else 1.0
         axis = s["axis"]
         plane = NORMAL_TO_PLANE[axis]
         ua, va, na = PLANE_AXES[plane]
@@ -962,22 +1687,25 @@ class GreedyResidualPolicy:
         enclosed = 0  # voxels of enclosed holes (within this component's box) an extrude may fill
         if s["fill"] is not None:
             enclosed = int(s["fill"][sl].sum())
+        # residual voxels the component holds (enclosed holes of a filled section are not residual)
+        res_vox = max(size * nlay - enclosed, 0.1 * size * nlay)
+        res_vox_e = res_vox * nlay_e / nlay
         mode = "add" if s["source"] == "missing" else "cut"
-        for kind, prof_i, score in self._fit_cache.fits(comp, off, self.contour):
+        for kind, prof_i, score in self._fit_cache.fits(comp, off, self.contour, scale):
             if score < 0.5:
                 continue
             fid = f"f{len(features)}"
             prof = to_mm(prof_i, o[ua], o[va], p)
             features.append({"id": fid, "kind": kind, "region_id": rid, "params": prof, "score": float(score)})
-            prior = score * size * nlay
+            prior = score * res_vox
             act = Action("extrude", {"plane": plane, "profile": prof, "z0": z0, "z1": z1, "mode": mode})
             new = [(prior, act, fid, rid, {"enclosed": enclosed, "variant": s["variant"]})]
             if ext:
                 ze0 = float(o[na] + s["k0e"] * p)
                 ze1 = float(o[na] + (s["k1e"] + 1) * p)
                 act = Action("extrude", {"plane": plane, "profile": prof, "z0": ze0, "z1": ze1, "mode": mode})
-                new.append((score * size * nlay_e * 0.999, act, fid, rid,
-                            {"enclosed": enclosed, "variant": s["variant"] + "+ext"}))
+                new.append((score * res_vox_e * 0.999, act, fid, rid,
+                            {"enclosed": int(round(enclosed * nlay_e / nlay)), "variant": s["variant"] + "+ext"}))
             if mode == "cut" and kind == "circle":
                 # a through hole is proposed when it would remove nothing of the target outside
                 # the slab inside the component's footprint
@@ -987,7 +1715,7 @@ class GreedyResidualPolicy:
                 outside = tgm[: s["k0"]][:, fp].any() or tgm[s["k1"] + 1:][:, fp].any()
                 if not outside:  # a through hole reaches at least as far as the extended slab
                     hole = Action("hole", {"plane": plane, "cx": prof["cx"], "cy": prof["cy"], "r": prof["r"]})
-                    hp = max(prior, score * size * nlay_e) * 1.001
+                    hp = max(prior, score * res_vox_e) * 1.001
                     new.append((hp, hole, fid, rid, {"enclosed": 0, "variant": "hole"}))
             for prop in new:
                 proposals.append(prop)
@@ -996,27 +1724,59 @@ class GreedyResidualPolicy:
                 elif prop[0] > priors[0]:
                     heapq.heapreplace(priors, prop[0])
 
-    def _hint_proposals(self, H: HintIndex, obs):
-        """Candidates straight from hint cylinders (exact centre and radius)."""
+    def _hint_proposals(self, H: HintIndex, obs, ctx: _Ctx | None = None):
+        """Candidates straight from the hints: hint cylinders (exact centre and radius; a hole over
+        the cylinder's full extent first, then each band on its own) and, with ``ctx``, thin
+        plates, ribs and slots between two hint planes closer than about two voxels."""
         out = []
         p3 = obs.pitch ** 3
         for ci, c in enumerate(H.cylinders):
-            if c.get("area_frac", 1.0) < self.hint_min_frac or c["n1"] <= c["n0"]:
+            if c["n1"] <= c["n0"]:
                 continue
             plane = NORMAL_TO_PLANE[int(c["axis"])]
             prof = {"type": "circle", "cx": c["cu"], "cy": c["cv"], "r": c["r"]}
-            prior = math.pi * c["r"] ** 2 * (c["n1"] - c["n0"]) / p3
             fid = f"h{ci}"
-            if c["concave"]:
-                out.append((prior * 1.001, Action("hole", {"plane": plane, "cx": c["cu"], "cy": c["cv"], "r": c["r"]}),
-                            fid, "hints", {"enclosed": 0, "variant": "hint-hole", "cyl": ci}))
-                out.append((prior, Action("extrude", {"plane": plane, "profile": prof, "z0": c["n0"], "z1": c["n1"],
-                                                      "mode": "cut"}),
-                            fid, "hints", {"enclosed": 0, "variant": "hint-cut", "cyl": ci}))
-            else:
-                out.append((prior, Action("extrude", {"plane": plane, "profile": prof, "z0": c["n0"], "z1": c["n1"],
-                                                      "mode": "add"}),
-                            fid, "hints", {"enclosed": 0, "variant": "hint-add", "cyl": ci}))
+            parts = c.get("parts") or [[c["n0"], c["n1"], c.get("area_frac", 1.0)]]
+            if c.get("area_frac", 1.0) >= self.hint_min_frac:
+                prior = math.pi * c["r"] ** 2 * (c["n1"] - c["n0"]) / p3
+                if c["concave"]:
+                    out.append((prior * 1.001,
+                                Action("hole", {"plane": plane, "cx": c["cu"], "cy": c["cv"], "r": c["r"]}),
+                                fid, "hints", {"enclosed": 0, "variant": "hint-hole", "cyl": ci}))
+                    out.append((prior, Action("extrude", {"plane": plane, "profile": prof, "z0": c["n0"],
+                                                          "z1": c["n1"], "mode": "cut"}),
+                                fid, "hints", {"enclosed": 0, "variant": "hint-cut", "cyl": ci}))
+                else:
+                    out.append((prior, Action("extrude", {"plane": plane, "profile": prof, "z0": c["n0"],
+                                                          "z1": c["n1"], "mode": "add"}),
+                                fid, "hints", {"enclosed": 0, "variant": "hint-add", "cyl": ci}))
+            if len(parts) > 1:
+                mode = "cut" if c["concave"] else "add"
+                for pi, (n0, n1, fr) in enumerate(parts):
+                    if fr < self.hint_min_frac or n1 <= n0:
+                        continue
+                    prior = math.pi * c["r"] ** 2 * (n1 - n0) / p3 * 0.999
+                    out.append((prior, Action("extrude", {"plane": plane, "profile": prof, "z0": n0, "z1": n1,
+                                                          "mode": mode}),
+                                f"{fid}p{pi}", "hints", {"enclosed": 0, "variant": f"hint-{mode}-part", "cyl": ci,
+                                                         "part": pi}))
+        if ctx is not None and H.walls:
+            thin = 2.5 * ctx.pitch
+            for wi, w in enumerate(H.walls):
+                t = float(w["t"])
+                if t > thin or t < ctx.mf:
+                    continue
+                ax = int(w["axis"])
+                plane = NORMAL_TO_PLANE[ax]
+                u0, v0, u1, v1 = (float(x) for x in w["box"])
+                if u1 - u0 < ctx.mf or v1 - v0 < ctx.mf:
+                    continue
+                prof = {"type": "rect", "cx": (u0 + u1) / 2, "cy": (v0 + v1) / 2, "w": u1 - u0, "h": v1 - v0}
+                mode = "add" if w["kind"] == "wall" else "cut"
+                prior = float(w.get("area", (u1 - u0) * (v1 - v0))) * t / p3
+                out.append((prior, Action("extrude", {"plane": plane, "profile": prof, "z0": float(w["lo"]),
+                                                      "z1": float(w["hi"]), "mode": mode}),
+                            f"w{wi}", "hints", {"enclosed": 0, "variant": f"hint-{w['kind']}", "wall": wi}))
         return out
 
     # -------------------------------------------------------- refine
@@ -1024,32 +1784,36 @@ class GreedyResidualPolicy:
         """How much voxel gain an exact (hint) value may cost against a voxel-fitted one."""
         return max(self.tie_tol, min(self.twin_slack * abs(g), 0.5 * self.eps))
 
-    def refine(self, ev: GainEvaluator, a: Action, g: float, pitch: float, H: HintIndex | None = None):
-        a, g = self._descend(ev, a, g, pitch, H)
+    def refine(self, ev: GainEvaluator, a: Action, g: float, pitch: float, H: HintIndex | None = None,
+               ctx: _Ctx | None = None):
+        mf = ctx.mf if ctx is not None else 0.0
+        a, g = self._descend(ev, a, g, pitch, H, mf)
         if H is not None:  # land on the hints: the whole action at once, else one number at a time
-            tol = self.snap_tol * pitch
+            tol = ctx.snap_tol if ctx is not None else self.snap_tol * pitch
             b = snap_action(a, H, tol)
-            if b is not None:
+            if b is not None and not _too_small(b, mf):
                 gb = ev.gain(b)
                 if gb >= g - self._slack(g):
-                    return self._descend(ev, b, gb, pitch, H)
+                    return self._descend(ev, b, gb, pitch, H, mf)
             moved = False
             for path in _numeric_paths(a):
                 b = _snap_path(a, path, H, tol)
-                if b is None or not _quick_valid(b, path):
+                if b is None or not _quick_valid(b, path) or _too_small(b, mf):
                     continue
                 gb = ev.gain(b)
                 if gb >= g - self.tie_tol:
                     a, g, moved = b, gb, True
             if moved:
-                a, g = self._descend(ev, a, g, pitch, H)
+                a, g = self._descend(ev, a, g, pitch, H, mf)
         return a, g
 
-    def _descend(self, ev: GainEvaluator, a: Action, g: float, pitch: float, H: HintIndex | None):
+    def _descend(self, ev: GainEvaluator, a: Action, g: float, pitch: float, H: HintIndex | None,
+                 mf: float = 0.0):
         """Coordinate descent with steps of 1, 1/2 and 1/4 pitch. A move must raise the IoU (by
         more than ``eps`` when it leaves a hint value) and, when it adds wrong voxels, add at
         least ``refine_ratio`` times as many right ones: early in an episode IoU alone would
-        accept a layer that is one third wrong, which a later step then has to cut away."""
+        accept a layer that is one third wrong, which a later step then has to cut away. No move
+        takes a dimension below ``mf``."""
         if a.op in ("extrude", "hole"):
             ev.focus(a)
         _, _, good, bad = ev.detail_counts(a)
@@ -1070,7 +1834,7 @@ class GreedyResidualPolicy:
                         while True:  # line search: keep going while the same move helps
                             need = self.eps if _locked(a, path, H) else 1e-9
                             b = _bump(a, path, d)
-                            if b is None or not _quick_valid(b, path):
+                            if b is None or not _quick_valid(b, path) or _too_small_fast(b, mf):
                                 break
                             ib, _, gb_, bb = ev.detail_counts(b)
                             gb = ib - ev.base
@@ -1083,57 +1847,132 @@ class GreedyResidualPolicy:
         return a, g
 
     # -------------------------------------------------------- verify
-    def _verify(self, obs, ev: GainEvaluator, proposals, H: HintIndex | None):
-        banned = obs.banned
-        seen = set()
-        ranked = []
-        for prop in sorted(proposals, key=lambda x: -x[0]):
-            prior, act, fid, rid, meta = prop
-            act = _round_action(act)
+    def _clean_raw(self, obs, proposals, seen, ctx: _Ctx):
+        out = []
+        for prior, act, fid, rid, meta in sorted(proposals, key=lambda x: -x[0]):
+            act = _round_action(_drop_small_corner(act, ctx.mf))
             key = _key(act)
-            if key in seen or key in banned or not _valid(act):
+            if key in seen or key in obs.banned or not _valid(act) or _too_small(act, ctx.mf):
                 continue
             seen.add(key)
-            ranked.append((prior, act, fid, rid, meta))
-            if len(ranked) >= self.k:
-                break
-        extra = []
-        tol = self.snap_tol * obs.pitch
+            out.append((prior, act, fid, rid, meta))
+        return out
+
+    def _prepared(self, obs, proposals, H: HintIndex | None, ctx: _Ctx):
+        """Deduplicated, valid, not banned, large enough; raw ones sorted by prior (descending).
+        Returns (raw list, hint list, seen keys) of (prior, action, fid, rid, meta)."""
+        seen: set = set()
+        raw = self._clean_raw(obs, proposals, seen, ctx)
+        hints = []
         if H is not None:
-            for prior, act, fid, rid, meta in ranked:
-                b = snap_action(act, H, tol)
-                bk = _key(b) if b is not None else None
-                if b is not None and bk not in seen and bk not in banned:
-                    seen.add(bk)
-                    extra.append((prior, b, fid, rid, dict(meta, snapped=True, twin=_key(act))))
             applied = {_key(_round_action(a)) for a in obs.program}
-            hint_props = [(prior, _round_action(act), fid, rid, meta)
-                          for prior, act, fid, rid, meta in self._hint_proposals(H, obs)]
-            done = {meta["cyl"] for _, act, _, _, meta in hint_props if _key(act) in applied}
-            for prior, act, fid, rid, meta in hint_props:
+            hp = [(prior, _round_action(act), fid, rid, meta) for prior, act, fid, rid, meta in
+                  self._hint_proposals(H, obs, ctx)]
+            done_cyl = {meta["cyl"] for _, act, _, _, meta in hp if "cyl" in meta and _key(act) in applied}
+            for prior, act, fid, rid, meta in hp:
                 key = _key(act)
-                if meta["cyl"] in done or key in seen or key in banned or not _valid(act):
+                if ("cyl" in meta and meta["cyl"] in done_cyl) or key in seen or key in obs.banned or not _valid(act):
                     continue  # a cylinder already in the program has nothing left to give
+                if _too_small(act, ctx.mf):
+                    continue
                 seen.add(key)
-                extra.append((prior, act, fid, rid, dict(meta, hint=True)))
-        verified = []
-        by_key = {}
-        twin_of, cyl_of = {}, {}
-        for prior, act, fid, rid, meta in ranked + extra:
-            new_iou, prec, good, bad = ev.detail_counts(act)
-            g = new_iou - ev.base
-            enclosed = meta.get("enclosed", 0)
-            adj = good / (good + max(0, bad - enclosed)) if good + bad else 0.0
-            m = {"feature_id": fid, "region_id": rid, "prior": float(prior), "verified_gain": float(g),
-                 "precision": float(prec), "clean": bool(adj >= self.clean_prec), "net_precision": float(adj)}
-            for k in ("variant", "snapped", "hint"):
-                if k in meta:
-                    m[k] = meta[k]
-            c = Candidate(act, g, 0.0, m)
-            twin_of[id(c)] = meta.get("twin")
-            cyl_of[id(c)] = meta.get("cyl")
-            verified.append(c)
-            by_key[_key(act)] = c
+                hints.append((prior, act, fid, rid, dict(meta, hint=True)))
+        return raw, hints, seen
+
+    def _measure(self, ev: GainEvaluator, item):
+        prior, act, fid, rid, meta = item
+        new_iou, prec, good, bad = ev.detail_counts(act)
+        g = new_iou - ev.base
+        enclosed = meta.get("enclosed", 0)
+        adj = good / (good + max(0, bad - enclosed)) if good + bad else 0.0
+        m = {"feature_id": fid, "region_id": rid, "prior": float(prior), "verified_gain": float(g),
+             "precision": float(prec), "clean": bool(adj >= self.clean_prec), "net_precision": float(adj),
+             "changed": int(good + bad), "enclosed": int(enclosed)}
+        for k in ("variant", "snapped", "hint", "cyl", "wall", "part"):
+            if k in meta:
+                m[k] = meta[k]
+        return Candidate(act, g, 0.0, m), meta.get("twin"), meta.get("cyl")
+
+    def _verify(self, obs, ev: GainEvaluator, raw, hints, seen, H: HintIndex | None, ctx: _Ctx, ranker=None):
+        """Verify candidates chunk by chunk (contract K7). Without a ranker the first chunk is the
+        M1 set: the ``k`` best raw proposals by prior, their snapped twins and every hint
+        proposal; later chunks hold ``k`` more raw proposals each. With a ranker every candidate
+        is scored once and they are verified in descending score, ``verify_chunk`` at a time (a
+        raw candidate with its snapped twin). Verification stops after the first chunk holding a
+        candidate whose gain is above the acceptance threshold: ``threshold`` without a ranker;
+        with one also above the largest prior bound (prior / union, about the most an unverified
+        candidate could gain) still unverified, so a wrong ranker costs time and not accuracy.
+        Otherwise all are verified."""
+        banned = obs.banned
+        tol = ctx.snap_tol
+        union = max(ctx.union, 1)
+        items = []  # verified (Candidate, twin key, cyl)
+
+        def twins_of(chunk):
+            out = []
+            if H is None:
+                return out
+            for prior, act, fid, rid, meta in chunk:
+                if meta.get("hint"):
+                    continue
+                b = snap_action(act, H, tol)
+                if b is None:
+                    continue
+                b = _round_action(_drop_small_corner(b, ctx.mf))
+                bk = _key(b)
+                if bk not in seen and bk not in banned and _valid(b) and not _too_small(b, ctx.mf):
+                    seen.add(bk)
+                    out.append((prior, b, fid, rid, dict(meta, snapped=True, twin=_key(act))))
+            return out
+
+        def run(chunk):
+            for it in chunk + twins_of(chunk):
+                items.append(self._measure(ev, it))
+
+        def accepted(bound_rest: float) -> bool:
+            best = max((c.score for c, _, _ in items), default=-math.inf)
+            return best > max(ctx.thr, bound_rest)
+
+        n_chunks = 0
+        if ranker is None:
+            run(raw[: self.k] + hints)
+            rest = raw[self.k:]
+            n_chunks = 1
+            while rest and not accepted(0.0):
+                run(rest[: self.k])
+                rest = rest[self.k:]
+                n_chunks += 1
+        else:
+            allc = raw + hints
+            cands = []
+            for prior, act, fid, rid, meta in allc:
+                m = {"prior": float(prior), "feature_id": fid, "region_id": rid}
+                for k_ in ("variant", "hint", "cyl", "wall", "enclosed"):
+                    if k_ in meta:
+                        m[k_] = meta[k_]
+                cands.append(Candidate(act, float(prior), 0.0, m))
+            scores = [float(x) for x in ranker(obs, cands)] if cands else []
+            if len(scores) != len(cands):
+                raise ValueError(f"ranker returned {len(scores)} scores for {len(cands)} candidates")
+            order = sorted(range(len(allc)), key=lambda i: (-scores[i], i))
+            queue = [allc[i] for i in order]
+            rest = []
+            while queue:
+                chunk, queue = queue[: self.verify_chunk], queue[self.verify_chunk:]
+                run(chunk)
+                n_chunks += 1
+                bound_rest = max((q[0] for q in queue), default=0.0) / union
+                if accepted(bound_rest):
+                    break
+        self._n_chunks += n_chunks
+        self._unverified = rest if ranker is None else queue
+        return self._resolve(items)
+
+    def _resolve(self, items):
+        verified = [c for c, _, _ in items]
+        by_key = {_key(c.action): c for c in verified}
+        twin_of = {id(c): tw for c, tw, _ in items}
+        cyl_of = {id(c): cy for c, _, cy in items}
         # a snapped twin replaces its raw twin unless it is clearly worse in voxels (the hint is
         # exact; a few voxels of difference are tessellation or voxelisation noise)
         drop = set()
@@ -1148,29 +1987,35 @@ class GreedyResidualPolicy:
         # a through hole from a hint cylinder replaces the equivalent cut
         holes = {cyl_of[id(c)]: c for c in verified if cyl_of[id(c)] is not None and c.action.op == "hole"}
         for c in verified:
-            if cyl_of[id(c)] is not None and c.action.op == "extrude" and c.action.params["mode"] == "cut":
+            if (cyl_of[id(c)] is not None and c.action.op == "extrude" and c.action.params["mode"] == "cut"
+                    and "part" not in c.meta):
                 h = holes.get(cyl_of[id(c)])
                 if h is not None:
                     drop.add(id(c) if h.score >= c.score - 1e-9 else id(h))
         verified = [c for c in verified if id(c) not in drop]
-        verified.sort(key=lambda c: -c.score)
+        verified.sort(key=lambda c: -c.score)  # stable: equal gains keep the verification order
         return verified
 
-    def _order(self, verified):
+    def _order(self, verified, thr: float | None = None, exact: bool = False):
         """'Designed' order: among candidates within a factor of the best gain, prefer adds before
         cuts, then clean ones, then the highest gain; gains within ``tie_tol`` of that count as a
         tie, broken toward the simpler action (hole < circle < rect < polygon, fewer points),
-        then toward hint-based or snapped ones."""
-        if verified and verified[0].score > self.eps:
+        then toward hint-based or snapped ones. Voxel gains of hint-based candidates get a wider
+        tie window (tessellation noise); exact gains (``exact``) only 0.2% of the leader's."""
+        thr = self.eps if thr is None else thr
+        if verified and verified[0].score > thr:
             top = verified[0].score
-            pool = [c for c in verified if c.score >= self.pool_frac * top and c.score > self.eps]
+            pool = [c for c in verified if c.score >= self.pool_frac * top and c.score > thr]
             pool.sort(key=lambda c: (_is_add(c.action), c.meta["clean"], _value(c)), reverse=True)
             lead = pool[0]
+
             # hint-based candidates carry the mesh's exact numbers: a few voxels of tessellation
             # difference (a 64-gon is not a circle) must not let a voxel-fitted polygon win
             def tied(c):
                 if _is_add(c.action) != _is_add(lead.action) or c.meta["clean"] != lead.meta["clean"]:
                     return False
+                if exact:
+                    return c.score >= lead.score - max(self.tie_tol, 0.002 * abs(lead.score))
                 if c.meta.get("hint") or c.meta.get("snapped"):
                     return c.score >= lead.score - min(self.twin_slack * abs(lead.score), 2 * self.eps)
                 return _value(c) >= _value(lead) - self.tie_tol
@@ -1183,73 +2028,395 @@ class GreedyResidualPolicy:
             verified.insert(0, win)
         return verified
 
+    # -------------------------------------------------------- exact choice
+    def _land(self, ev: GainEvaluator, J: _Judge, obs, cand: Candidate, ctx: _Ctx, refine: bool):
+        """The best exact variant of one candidate: itself, refined in voxels (``refine``), and
+        each landed on the hints. A variant must change voxels and not lower the voxel IoU (the
+        loop would revert it). Ties go to the variant on the hints, then to the simpler one."""
+        a0 = cand.action
+        variants = [(a0, False)]
+        exact_numbers = bool(cand.meta.get("hint")) and "wall" not in cand.meta
+        if exact_numbers:  # a hint cylinder carries the mesh's numbers: nothing to refine or land
+            refine = False
+        if refine and a0.op in ("extrude", "hole"):
+            a, _ = self.refine(ev, a0, cand.score, ctx.pitch, ctx.H, ctx)
+            a = _round_action(a)
+            if _valid(a) and _key(a) != _key(a0):
+                variants.append((a, False))
+        if ctx.H is not None and not exact_numbers:
+            for a, _ in list(variants):
+                for tol in ((ctx.land_tol, ctx.pitch) if refine else (ctx.land_tol,)):
+                    b = snap_action(a, ctx.H, tol)
+                    if b is not None:
+                        b = _round_action(_drop_small_corner(b, ctx.mf))
+                        if _valid(b) and not _too_small(b, ctx.mf):
+                            variants.append((b, True))
+        best = None
+        seen = set()
+        for a, landed in variants:
+            k = _key(a)
+            if k in seen or k in obs.banned:
+                continue
+            seen.add(k)
+            vi, _, vg, vb = ev.detail_counts(a)
+            gv = vi - ev.base
+            if vg + vb == 0 or gv < -ctx.vox_tol:
+                continue
+            ei, eprec, _, _, ebase = J.detail(obs.program, a)
+            ge = ei - ebase
+            hinted = bool(cand.meta.get("hint")) or bool(cand.meta.get("snapped")) or landed
+            rank = (round(ge, 6), hinted, -_complexity(a))
+            if best is None or rank > best[0]:
+                best = (rank, a, ge, gv, eprec, hinted)
+        if best is None:
+            return None
+        _, a, ge, gv, eprec, hinted = best
+        if refine and ctx.H is not None and a.op in ("extrude", "hole"):
+            a2, ge2, gv2, ep2 = self._land_values(ev, J, obs, a, ge, ctx)
+            if _key(a2) != _key(a):
+                a, ge, gv, eprec, hinted = a2, ge2, gv2, ep2, True
+        if not hinted and not exact_numbers:
+            a2, ge2, gv2, ep2 = self._exact_circle(ev, J, obs, a, ge, ctx)
+            if _key(a2) != _key(a):
+                a, ge, gv, eprec = a2, ge2, gv2, ep2
+        meta = dict(cand.meta, exact_gain=float(ge), verified_gain=float(gv), exact_precision=float(eprec))
+        if not cand.meta.get("enclosed"):  # judged on the real surface (a filled add keeps its voxel flag)
+            meta["clean"] = bool(eprec >= self.clean_prec)
+            meta["net_precision"] = float(eprec)
+        if _key(a) != _key(a0):
+            meta["refined"] = True
+            meta["gain_before_refine"] = float(cand.score)
+        if hinted and not cand.meta.get("hint"):
+            meta["snapped"] = True
+        return Candidate(a, float(ge), 0.0, meta)
+
+    def _exact_circle(self, ev: GainEvaluator, J: _Judge, obs, a: Action, ge: float, ctx: _Ctx):
+        """A circle without a hint (a hole or a round extrude fitted from voxels, e.g. on a noisy
+        mesh) gets its centre and radius from a short exact line search in steps of 1/2 and 1/4
+        pitch: a voxel fit of a small circle is biased by a fraction of a pitch, which is a few
+        per cent of its area. Returns (action, exact gain, voxel gain, exact precision)."""
+        if a.op == "hole":
+            paths = [("r",), ("cx",), ("cy",)]
+        elif a.op == "extrude" and a.params["profile"]["type"] == "circle":
+            paths = [("profile", "r"), ("profile", "cx"), ("profile", "cy")]
+        else:
+            return a, ge, ev.detail_counts(a)[0] - ev.base, 1.0
+        eprec = J.detail(obs.program, a)[1]
+        for step in (0.5 * ctx.pitch, 0.25 * ctx.pitch):
+            improved = True
+            n = 0
+            while improved and n < 12:
+                improved = False
+                for path in paths:
+                    for d in (step, -step):
+                        b = _bump(a, path, d)
+                        if b is None:
+                            continue
+                        b = _round_action(b)
+                        if not _valid(b) or _too_small(b, ctx.mf) or _key(b) in obs.banned:
+                            continue
+                        ei, ep, _, _, eb = J.detail(obs.program, b)
+                        n += 1
+                        if ei - eb > ge + 1e-6:
+                            a, ge, eprec, improved = b, ei - eb, ep, True
+                            break
+        vi = ev.detail_counts(a)[0]
+        return a, ge, vi - ev.base, eprec
+
+    def _land_values(self, ev: GainEvaluator, J: _Judge, obs, a: Action, ge: float, ctx: _Ctx):
+        """Coordinate-wise landing judged exactly: move one number at a time onto a nearby hint
+        (``_path_alternatives`` within 1.5 x the landing tolerance) when that raises the exact
+        gain; two passes. Returns (action, exact gain, voxel gain, exact precision)."""
+        tol = 1.5 * ctx.land_tol
+        vi, _, _, _ = ev.detail_counts(a)
+        gv = vi - ev.base
+        eprec = 1.0
+        for _ in range(2):
+            improved = False
+            for path in _numeric_paths(a):
+                for b in _path_alternatives(a, path, ctx.H, tol):
+                    b = _round_action(b)
+                    if not _valid(b) or _too_small(b, ctx.mf) or _key(b) in obs.banned:
+                        continue
+                    bi, _, bg, bb = ev.detail_counts(b)
+                    if bg + bb == 0 or bi - ev.base < -ctx.vox_tol:
+                        continue
+                    ei, ep, _, _, eb = J.detail(obs.program, b)
+                    if ei - eb > ge + 1e-6:
+                        a, ge, gv, eprec, improved = b, ei - eb, bi - ev.base, ep, True
+                        break
+            if not improved:
+                break
+        return a, ge, gv, eprec
+
+    def _exact_choice(self, obs, ev: GainEvaluator, ordered, ctx: _Ctx):
+        """Re-score the best few voxel candidates and the hint candidates by their exact gain
+        (each in its best landed variant) and order them by the designed order on exact gains."""
+        J = ctx.J
+        pool = []
+        keys = set()
+        kinds = set()
+        for c in ordered:
+            if len(pool) >= self.exact_top:
+                break
+            if c.score > 0.5 * ctx.thr and not c.meta.get("hint"):
+                pool.append(c)
+                keys.add(_key(c.action))
+                kinds.add(_shape_kind(c.action))
+        if pool:  # near ties of another shape (a slot as a rounded rect, not a polygon)
+            top = pool[0].score
+            extra = 0
+            for c in ordered:
+                if extra >= 2 or c.score < 0.9 * top:
+                    continue
+                k = _shape_kind(c.action)
+                if c.meta.get("hint") or _key(c.action) in keys or k in kinds:
+                    continue
+                pool.append(c)
+                keys.add(_key(c.action))
+                kinds.add(k)
+                extra += 1
+        hint_c = [c for c in ordered if c.meta.get("hint") and _key(c.action) not in keys
+                  and c.meta.get("changed", 1) > 0 and c.score >= -ctx.vox_tol]
+        hint_c.sort(key=lambda c: -c.score)
+        pool += hint_c[:3]
+        out = []
+        lead = None
+        for i, c in enumerate(pool):
+            if lead is not None and "wall" not in c.meta:
+                # the others are re-scored only when the voxels misjudged the leader, or on a
+                # near tie between candidates that are not both exact hint features; a thin
+                # hint feature (wall, slot) is always re-scored
+                le, lv, lh = lead
+                misjudged = abs(le - lv) > 0.15 * abs(lv)
+                near_tie = c.score >= 0.9 * lv and not (lh and c.meta.get("hint"))
+                if c.score < 0.6 * le or not (misjudged or near_tie):
+                    continue
+            e = self._land(ev, J, obs, c, ctx, refine=(i == 0))
+            if e is not None:
+                out.append(e)
+                if lead is None:
+                    lead = (e.score, e.meta.get("verified_gain", c.score), bool(c.meta.get("hint")))
+        out.sort(key=lambda c: -c.score)
+        return self._order(out, ctx.thr, exact=True)
+
     # -------------------------------------------------------- decide
-    def _greedy(self, obs, H):
-        """One greedy decision: (best candidate or None, verified list, stage, ev, scan output)."""
-        regions, features, proposals, obs_ms = self.scan(obs)
+    def _greedy(self, obs, H, ctx: _Ctx | None = None, inner: bool = False, inner_exact: bool = False):
+        """One greedy decision: (best candidate or None, verified list, stage, ev, scan output).
+        ``inner``: a rollout step (no ranker, no lookahead); it judges in voxels unless
+        ``inner_exact`` (the end state is judged exactly by the caller either way)."""
+        if ctx is None:
+            ctx = self._context(obs)
+        if inner and not inner_exact:
+            ctx.J = None
+        regions, features, proposals, obs_ms = self.scan(obs, ctx)
         t0 = time.perf_counter()
         ev = GainEvaluator(obs)
-        verified = self._order(self._verify(obs, ev, proposals, H))
+        raw, hints, seen = self._prepared(obs, proposals, H, ctx)
+        verified = self._verify(obs, ev, raw, hints, seen, H, ctx, None if inner else self.ranker)
+        if not verified or verified[0].score <= ctx.thr:
+            # nothing acceptable among the components the prior bound kept: look at all of them
+            t1 = time.perf_counter()
+            regions2, features2, proposals2, ms2 = self.scan(obs, ctx, wide=True)
+            obs_ms += ms2
+            t0 += (time.perf_counter() - t1)
+            raw2 = self._clean_raw(obs, proposals2, seen, ctx)
+            if raw2:
+                more = self._verify(obs, ev, raw2, [], seen, H, ctx, None)
+                verified = sorted(verified + more, key=lambda c: -c.score)
+                features = features + features2
+        verified = self._order(verified, ctx.thr)
         best = verified[0] if verified else None
         stage = "add/cut"
-        if best is not None and best.score > self.eps:
-            a, g = self.refine(ev, best.action, best.score, obs.pitch, H)
+        if ctx.J is not None and verified:
+            ex = self._exact_choice(obs, ev, verified, ctx)
+            best = ex[0] if ex and ex[0].score > ctx.thr else None
+            if best is None and not inner:
+                # the voxels accepted candidates the exact judge rejects (noise slivers): verify
+                # what verification skipped (the rest and every component) and judge those
+                best, verified, ex = self._exact_fallback(obs, ev, verified, seen, H, ctx)
+            if best is not None:
+                exk = {_key(e.action) for e in ex}
+                verified = ex + [c for c in verified if _key(c.action) not in exk]
+        elif best is not None and best.score > ctx.thr:
+            a, g = self.refine(ev, best.action, best.score, obs.pitch, H, ctx)
             a = _round_action(a)
             if _key(a) not in obs.banned and _key(a) != _key(best.action) and _valid(a):
                 best = Candidate(a, g, 0.0, dict(best.meta, refined=True, verified_gain=float(g),
                                                  gain_before_refine=float(best.score)))
                 verified[0] = best
         else:
+            best = None
+        if best is not None and not inner and self.cavity_lookahead:
+            best, verified = self._cavity_lookahead(obs, ev, best, verified, H, ctx)
+        if best is None:
             stage = "fillet"
-            fil = sorted(self._fillet_candidates(obs, ev, obs.banned, H), key=lambda c: -c.score)
+            fil = self._fillet_candidates(obs, ev, obs.banned, H, ctx)
             verified = fil + verified
-            best = fil[0] if fil and fil[0].score > self.eps else None
+            best = fil[0] if fil and fil[0].score > ctx.thr else None
         dec_ms = (time.perf_counter() - t0) * 1000.0
         return best, verified, stage, ev, (regions, features, proposals, obs_ms, dec_ms)
+
+    def _exact_fallback(self, obs, ev: GainEvaluator, verified, seen, H, ctx: _Ctx):
+        """Second exact round when every judged candidate failed: verify the raw proposals left
+        unverified and those of a wide scan, then judge the new ones (best few by voxel gain).
+        Returns (best or None, verified list, exact-ordered list)."""
+        rest = list(getattr(self, "_unverified", None) or [])
+        _, _, proposals2, _ = self.scan(obs, ctx, wide=True)
+        rest += self._clean_raw(obs, proposals2, seen, ctx)
+        if not rest:
+            return None, verified, []
+        more = self._verify(obs, ev, rest, [], seen, H, ctx, None)
+        judged = {_key(c.action) for c in verified}
+        more = [c for c in more if _key(c.action) not in judged and c.score > 0.5 * ctx.thr]
+        if not more:
+            return None, verified, []
+        ex = self._exact_choice(obs, ev, self._order(more, ctx.thr), ctx)
+        best = ex[0] if ex and ex[0].score > ctx.thr else None
+        return best, sorted(verified + more, key=lambda c: -c.score), ex
+
+    def _cavity_lookahead(self, obs, ev, best: Candidate, verified, H, ctx: _Ctx):
+        """An add whose filled cross-section encloses a cavity (an open box, a frame) loses to its
+        floor in one step but wins in two (block, then the pocket). Compare the two by a two-step
+        rollout (exact IoU of the end state when the judge is on) and keep the better sequence."""
+        cands = [c for c in verified if _is_add(c.action) and c.meta.get("enclosed", 0) > 0
+                 and _key(c.action) != _key(best.action)
+                 and c.meta.get("changed", 0) > 0 and c.meta.get("verified_gain", c.score) > ctx.thr
+                 and c.meta["enclosed"] >= 0.15 * c.meta["changed"]]
+        cands.sort(key=lambda c: -c.meta.get("verified_gain", c.score) * c.meta.get("net_precision", 1.0))
+        firsts = []
+        if cands:
+            F = cands[0]
+            g0 = F.meta.get("verified_gain", F.score)
+            a, g = self.refine(ev, F.action, g0, obs.pitch, H, ctx)
+            a = _round_action(a)
+            if not _valid(a) or _key(a) in obs.banned:
+                a, g = F.action, g0
+            firsts.append(Candidate(a, g, 0.0, dict(F.meta, refined=True, cavity=True, verified_gain=float(g))))
+        if not obs.program and ev.base + best.meta.get("verified_gain", best.score) < 0.6:
+            # the part's bounding block (then the pockets), when the greedy first step explains
+            # little of the part (a box, a frame)
+            blk = self._bbox_block(obs, ctx)
+            if blk is not None and _key(blk) not in {_key(c.action) for c in firsts} and _key(blk) != _key(best.action):
+                vi, _, vg, vb = ev.detail_counts(blk)
+                if vg + vb > 0 and vi - ev.base > ctx.thr:
+                    firsts.append(Candidate(blk, vi - ev.base, 0.0, {"variant": "block", "cavity": True,
+                                                                     "verified_gain": float(vi - ev.base),
+                                                                     "clean": False, "net_precision": 1.0,
+                                                                     "hint": ctx.H is not None}))
+        if not firsts:
+            return best, verified
+        res = []
+        for c in [best] + firsts:
+            iou, n, prog = self._rollout(obs, c, H, ctx)
+            if ctx.J is not None:
+                iou = ctx.J.iou(prog)
+            res.append(iou - self.lookahead_lambda * n)
+        i = int(np.argmax(res))
+        if i == 0 or res[i] <= res[0] + self.tie_tol:
+            return best, verified
+        F = firsts[i - 1]
+        F.meta["lookahead"] = [{"label": action_label(c.action), "objective": float(r)}
+                               for c, r in zip([best] + firsts, res)]
+        if ctx.J is not None:
+            ei, _, _, _, eb = ctx.J.detail(obs.program, F.action)
+            F.meta["exact_gain"] = float(ei - eb)
+            F.score = float(ei - eb)
+        return F, [F] + [c for c in verified if c is not best and _key(c.action) != _key(F.action)] + [best]
+
+    def _bbox_block(self, obs, ctx: _Ctx) -> Action | None:
+        """An XY block over the part's extent: the outermost hint planes when the hints have
+        them on both sides of every axis, else the target's voxel bounding box."""
+        H = ctx.H
+        lo, hi = [], []
+        for a in range(3):
+            pl = H.planes[a] if H is not None else np.zeros(0)
+            if H is not None and H.bounds is not None and len(pl) >= 2 \
+                    and abs(pl[0] - H.bounds[0][a]) <= ctx.ref and abs(pl[-1] - H.bounds[1][a]) <= ctx.ref:
+                lo.append(float(pl[0]))
+                hi.append(float(pl[-1]))
+            else:
+                nz = np.flatnonzero(obs.target.any(axis=tuple(x for x in range(3) if x != a)))
+                if not len(nz):
+                    return None
+                lo.append(float(obs.origin[a] + nz[0] * obs.pitch))
+                hi.append(float(obs.origin[a] + (nz[-1] + 1) * obs.pitch))
+        if any(h - l < ctx.mf for l, h in zip(lo, hi)):
+            return None
+        prof = {"type": "rect", "cx": (lo[0] + hi[0]) / 2, "cy": (lo[1] + hi[1]) / 2, "w": hi[0] - lo[0],
+                "h": hi[1] - lo[1]}
+        a = _round_action(Action("extrude", {"plane": "XY", "profile": prof, "z0": lo[2], "z1": hi[2], "mode": "add"}))
+        return a if _valid(a) and _key(a) not in obs.banned else None
 
     def _apply(self, obs, action: Action):
         if action.op == "fillet":
             return obs.executor.execute(list(obs.program) + [action])
         return obs.executor.apply(obs.current, action)
 
-    def _rollout(self, obs, first: Candidate, H) -> tuple[float, int]:
-        """Apply ``first`` then follow the greedy policy for ``depth - 1`` more steps; return the
-        sequence's (IoU, length)."""
+    def _rollout(self, obs, first: Candidate, H, ctx: _Ctx | None = None,
+                 exact: bool = False) -> tuple[float, int, list]:
+        """Apply ``first`` then follow the greedy policy for ``depth - 1`` more steps (judged
+        exactly when ``exact`` and the judge is on); return the sequence's (voxel IoU, length,
+        program)."""
+        n_chunks = self._n_chunks
+        try:
+            return self._rollout_(obs, first, H, exact)
+        finally:
+            self._n_chunks = n_chunks
+
+    def _rollout_(self, obs, first: Candidate, H, exact: bool = False):
         grid = self._apply(obs, first.action)
         prog = list(obs.program) + [first.action]
         length = 1
         o = _make_obs(obs, prog, grid)
         for _ in range(self.depth - 1):
-            best, _, _, _, _ = self._greedy(o, H)
+            best, _, _, _, _ = self._greedy(o, H, None, inner=True, inner_exact=exact)
             if best is None:
                 break
             grid = self._apply(o, best.action)
             prog.append(best.action)
             length += 1
             o = _make_obs(o, prog, grid)
-        return o.iou, length
+        return o.iou, length, prog
 
     def decide(self, obs) -> Decision:
-        H = self._hints_for(obs)
-        best, verified, stage, ev, (regions, features, proposals, obs_ms, dec_ms) = self._greedy(obs, H)
+        ctx = self._context(obs)
+        H = ctx.H
+        J = ctx.J
+        j_calls0 = J.calls if J is not None else 0
+        if J is not None:
+            J.new_decision()
+        self._n_chunks = 0
+        best, verified, stage, ev, (regions, features, proposals, obs_ms, dec_ms) = self._greedy(obs, H, ctx)
         t0 = time.perf_counter()
-        lookahead = None
-        if self.beam > 1 and best is not None and stage == "add/cut":
+        if self.beam > 1 and best is not None and stage == "add/cut" and not best.meta.get("cavity"):
             firsts = [best]
             for c in verified[1:]:
                 if len(firsts) >= self.beam:
                     break
-                if c.score > self.eps and _key(c.action) != _key(best.action):
-                    a, g = self.refine(ev, c.action, c.score, obs.pitch, H)
+                if c.score > ctx.thr and _key(c.action) != _key(best.action):
+                    if J is not None:
+                        # judged like the greedy choice: refined, landed on the hints, exact gain
+                        e = c if c.meta.get("exact_gain") is not None else self._land(ev, J, obs, c, ctx, refine=True)
+                        if e is None or e.score <= ctx.thr or _key(e.action) in obs.banned \
+                                or any(_key(e.action) == _key(f.action) for f in firsts):
+                            continue
+                        firsts.append(e)
+                        continue
+                    a, g = self.refine(ev, c.action, c.meta.get("verified_gain", c.score), obs.pitch, H, ctx)
                     a = _round_action(a)
                     if not _valid(a):
                         a, g = c.action, c.score
                     if _key(a) in obs.banned or any(_key(a) == _key(f.action) for f in firsts):
                         continue
+                    if ev.detail_counts(a)[0] - ev.base < -ctx.vox_tol:
+                        continue
                     firsts.append(Candidate(a, g, 0.0, dict(c.meta, refined=True, verified_gain=float(g))))
             scored = []
             for i, c in enumerate(firsts):
-                iou_seq, n = self._rollout(obs, c, H)
+                iou_seq, n, prog = self._rollout(obs, c, H, ctx, exact=True)
+                if J is not None:
+                    iou_seq = J.iou(prog)
                 scored.append((iou_seq - self.lookahead_lambda * n, -i, c, iou_seq, n))
             scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
             win = scored[0][2]
@@ -1259,18 +2426,26 @@ class GreedyResidualPolicy:
             g_obj = next(x[0] for x in scored if x[2] is best)
             if (best.meta.get("hint") or best.meta.get("snapped")) and g_obj >= scored[0][0] - 2 * self.eps:
                 win = best
+            if J is not None and win is not best and g_obj >= scored[0][0] - (best.score - win.score):
+                # judged exactly, an alternative must pay back in the rollout what its first step
+                # gives up: a two-step horizon otherwise prefers a rough first step whose second
+                # step happens to be large (decision 0026: no clean-up left for later steps)
+                win = best
             lookahead = [{"label": action_label(s[2].action), "objective": float(s[0]), "iou": float(s[3]),
                           "length": int(s[4])} for s in scored]
             if win is not best:
                 verified = [win] + [c for c in verified if c is not win and c is not best] + [best]
                 best = win
             best.meta["lookahead"] = lookahead
+        final_action = None
         if best is None:
             stage = "stop"
-            best = Candidate(Action("stop", {}), 0.0, 1.0, {"reason": "no candidate gains more than eps",
-                                                             "eps": self.eps})
+            best = Candidate(Action("stop", {}), 0.0, 1.0, {"reason": "no candidate gains more than the threshold",
+                                                             "eps": self.eps, "threshold": float(ctx.thr),
+                                                             "min_feature": float(ctx.mf)})
             verified.insert(0, best)
         else:
+            final_action = best.action
             tot = sum(max(c.score, 0.0) for c in verified)
             for c in verified:
                 c.confidence = float(min(1.0, max(0.0, c.score / tot))) if tot > 0 else 0.0
@@ -1278,29 +2453,80 @@ class GreedyResidualPolicy:
         cands = [best] + [c for c in verified if c is not best][: self.k - 1]
         dec_ms += (time.perf_counter() - t0) * 1000.0
         self.last_stats = {"executor_calls": ev.calls, "proposals": len(proposals), "hints": H is not None,
-                           "fit_cache_hits": self._fit_cache.hits, "fit_cache_misses": self._fit_cache.misses}
+                           "fit_cache_hits": self._fit_cache.hits, "fit_cache_misses": self._fit_cache.misses,
+                           "exact": J is not None, "exact_calls": (J.calls - j_calls0) if J is not None else 0,
+                           "verify_chunks": self._n_chunks}
         best.meta["executor_calls"] = ev.calls
-        return Decision(best, cands, regions, features, {"observe": obs_ms, "decide": dec_ms},
-                        label=action_label(best.action))
 
-    def _fillet_candidates(self, obs, ev: GainEvaluator, banned, H: HintIndex | None = None):
+        tgt, cur, origin, pitch = obs.target, obs.current, obs.origin, obs.pitch
+        executor = obs.executor
+        program = list(obs.program)
+
+        def compute():
+            g = cur
+            if final_action is not None and executor is not None:
+                try:
+                    g = executor.execute(program + [final_action]) if final_action.op == "fillet" \
+                        else executor.apply(cur, final_action)
+                except ValueError:
+                    g = cur
+            return unexplained_regions(tgt, g, origin, pitch)
+
+        info = _LazyInfo({"min_feature": float(ctx.mf), "threshold": float(ctx.thr), "exact": J is not None,
+                          "ref_mm": float(ctx.ref), "stage": stage}, compute)
+        if stage == "stop":
+            best.meta["unexplained"] = info["unexplained"]
+        self.last_info = info
+        dec = Decision(best, cands, regions, features, {"observe": obs_ms, "decide": dec_ms},
+                       label=action_label(best.action))
+        dec.info = info
+        return dec
+
+    def _fillet_candidates(self, obs, ev: GainEvaluator, banned, H: HintIndex | None = None,
+                           ctx: _Ctx | None = None):
+        """Fillets on rect/polygon extrudes without one: radii from the hints (corner radii of
+        that axis, convex for adds and concave for cuts; tangent ones count either way) and
+        ``fillet_radii`` x the reference length. Verified in voxels; with the exact judge the
+        best few (and every hint radius) are re-scored exactly. Sorted by gain."""
+        if ctx is None:
+            ctx = self._context(obs)
         out = []
         filleted = {int(a.params["step"]) for a in obs.program if a.op == "fillet"}
-        radii = [m * obs.pitch for m in self.fillet_radii]
-        hint_r = {}
-        if H is not None:  # partial convex cylinders (rounded corners) give exact radii per axis
-            for c in H.cylinders:
-                if not c["concave"] and c.get("area_frac", 1.0) < self.hint_min_frac:
-                    hint_r.setdefault(int(c["axis"]), set()).add(round(float(c["r"]), 4))
+        radii = [m * ctx.ref for m in self.fillet_radii]
         for i, a in enumerate(obs.program):
             if a.op != "extrude" or a.params["profile"]["type"] not in ("rect", "polygon") or i in filleted:
                 continue
+            if a.params["profile"].get("corner_r"):
+                continue
             na = PLANE_AXES[a.params["plane"]][2]
-            rs = list(radii) + sorted(hint_r.get(na, ()))
+            cut = a.params["mode"] == "cut"
+            hint_r = set()
+            if H is not None:
+                for r, concave, tangent in H.corner_r.get(na, ()):
+                    if concave == cut or tangent:
+                        hint_r.add(round(float(r), 4))
+            # with hints a rounded corner shows as a partial cylinder: only its radius is tried
+            rs = sorted(hint_r) if H is not None else sorted(set(round(r, 4) for r in radii))
             for r in rs:
+                if r < ctx.mf:
+                    continue
                 act = _round_action(Action("fillet", {"step": i, "r": r}))
                 if _key(act) in banned:
                     continue
-                g = ev.gain(act)
-                out.append(Candidate(act, g, 0.0, {"verified_gain": float(g), "target_step": i}))
+                vi, _, _, _ = ev.detail_counts(act)
+                g = vi - ev.base
+                out.append(Candidate(act, g, 0.0, {"verified_gain": float(g), "target_step": i,
+                                                   "hint": r in hint_r}))
+        out.sort(key=lambda c: -c.score)
+        J = ctx.J
+        if J is not None and out:
+            pick = out[:3] + [c for c in out[3:] if c.meta.get("hint")][:6]
+            ex = []
+            for c in pick:
+                if c.score < -ctx.vox_tol or c.score == 0.0:
+                    continue  # lowers the voxel IoU or changes no voxel: the loop would revert it
+                ei, _, _, _, eb = J.detail(obs.program, c.action)
+                ex.append(Candidate(c.action, float(ei - eb), 0.0, dict(c.meta, exact_gain=float(ei - eb))))
+            ex.sort(key=lambda c: (-c.score, not c.meta.get("hint")))
+            return ex
         return out

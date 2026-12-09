@@ -14,7 +14,7 @@ import numpy as np
 __all__ = [
     "FIXTURES", "make", "bracket", "l_bracket", "flange", "box",
     "rotate", "random_rotation", "fixed_rotation", "planar_mask", "axis_error_deg", "drop_faces",
-    "FIXED_AXIS", "FIXED_ANGLE_DEG",
+    "FIXED_AXIS", "FIXED_ANGLE_DEG", "thin_box", "two_boxes", "hollow_block", "light",
 ]
 
 FIXED_AXIS = (0.3, 0.5, 0.8)
@@ -73,7 +73,38 @@ def box():
     return _to_trimesh(m.Manifold.cube([40, 25, 12]))
 
 
-FIXTURES = {"bracket": bracket, "l_bracket": l_bracket, "flange": flange, "box": box}
+def thin_box(wall: float = 1.6):
+    """Open-top 100x80x50 box with ``wall`` mm walls and floor (a thin-walled enclosure)."""
+    import manifold3d as m
+
+    outer = m.Manifold.cube([100, 80, 50])
+    inner = m.Manifold.cube([100 - 2 * wall, 80 - 2 * wall, 50]).translate([wall, wall, wall])
+    return _to_trimesh(outer - inner)
+
+
+def two_boxes():
+    """Two separate bodies: a 40x30x10 box and a 10x10x10 cube 20 mm away (volumes 12000 and 1000)."""
+    import manifold3d as m
+
+    return _to_trimesh(m.Manifold.cube([40, 30, 10]) + m.Manifold.cube([10, 10, 10]).translate([60, 0, 0]))
+
+
+def hollow_block():
+    """A 40x40x40 block with a closed 20 mm cubic void inside: one body made of two shells."""
+    import manifold3d as m
+
+    return _to_trimesh(m.Manifold.cube([40, 40, 40]) - m.Manifold.cube([20, 20, 20]).translate([10, 10, 10]))
+
+
+def light(mesh):
+    """The same mesh as a ``cadflash.track_a.stl_io.Mesh``."""
+    from cadflash.track_a.stl_io import Mesh
+
+    return Mesh(np.asarray(mesh.vertices, dtype=np.float64), np.asarray(mesh.faces))
+
+
+FIXTURES = {"bracket": bracket, "l_bracket": l_bracket, "flange": flange, "box": box, "thin_box": thin_box,
+            "two_boxes": two_boxes, "hollow_block": hollow_block}
 _CACHE: dict = {}
 
 

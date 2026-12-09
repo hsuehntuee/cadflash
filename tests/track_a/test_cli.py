@@ -51,6 +51,34 @@ def test_mesh2cad_help_lists_m1_flags():
         assert flag in r.stdout, flag
 
 
+def test_convert_help_lists_m2_flags():
+    r = subprocess.run([sys.executable, "-m", "cadflash", "convert", "--help"], capture_output=True, text=True,
+                       timeout=120)
+    assert r.returncode == 0
+    for flag in ("--no-step", "--no-cleanup", "--min-feature", "--body", "--profile", "--res", "--scale"):
+        assert flag in r.stdout, flag
+
+
+def test_register_adds_convert_alias_and_optional_commands():
+    import argparse
+
+    from cadflash.track_a.cli import register
+
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="command")
+    register(sub)
+    assert {"convert", "mesh2cad"} <= set(sub.choices)
+    a = ap.parse_args(["mesh2cad", "x.stl"])
+    b = ap.parse_args(["convert", "x.stl"])
+    assert a.func is b.func and a.res == "auto" and b.body == "largest"
+    for mod, cmd in (("cadflash.track_a.edit_cli", "edit"), ("cadflash.model.learn_cli", "learn")):
+        try:
+            __import__(mod)
+        except ImportError:
+            continue
+        assert cmd in sub.choices, cmd
+
+
 def test_run_mesh2cad_keeps_positional_contract(tmp_path):
     import inspect
 
@@ -60,4 +88,7 @@ def test_run_mesh2cad_keeps_positional_contract(tmp_path):
     assert params[:2] == ["path", "out_dir"]
     for k in ("res", "max_steps", "policy", "iou_done", "align", "beam", "depth"):
         assert k in params
+    sig = inspect.signature(run_mesh2cad).parameters
+    for k in ("step", "cleanup", "min_feature", "simplify_budget", "body", "profile", "scale"):
+        assert sig[k].kind is inspect.Parameter.KEYWORD_ONLY and sig[k].default is not inspect.Parameter.empty, k
     assert list(inspect.signature(run_demo).parameters)[:3] == ["seed", "out_dir", "policy"]

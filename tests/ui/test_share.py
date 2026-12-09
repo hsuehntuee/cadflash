@@ -107,12 +107,16 @@ def test_demo_policy_is_a_free_string(capsys, tmp_path):
 
 
 def test_pyproject_version_and_extras():
-    import tomllib
+    tomllib = pytest.importorskip("tomllib")  # Python 3.11+
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[2]
     data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert data["project"]["version"] == "0.1.0.dev0"
+    import cadflash
+
+    assert data["project"]["version"] == cadflash.__version__ == "0.2.0.dev0"
+    markers = {m.split(":")[0] for m in data["tool"]["pytest"]["ini_options"]["markers"]}
+    assert {"cad", "scad", "browser", "real", "slow"} <= markers
     extras = data["project"]["optional-dependencies"]
     assert extras["mesh"] == ["manifold3d>=2.5"] and extras["browser-test"] == ["playwright"]
     assert "mesh" in extras["all"][0]

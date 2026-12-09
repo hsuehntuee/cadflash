@@ -1,4 +1,5 @@
-"""cadflash command line: ``cadflash demo|gen|ui|share|validate`` plus the commands each track registers."""
+"""cadflash command line: ``cadflash demo|gen|ui|share|validate`` plus the commands each track registers
+(Track A: converting a mesh, editing a result's parameters, learning a profile; Track B: sketches)."""
 from __future__ import annotations
 
 import argparse
@@ -192,7 +193,12 @@ def cmd_validate(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     from . import __version__
 
-    ap = argparse.ArgumentParser(prog="cadflash", description="Rebuild editable CAD step by step and watch every decision.")
+    ap = argparse.ArgumentParser(
+        prog="cadflash", description="Rebuild editable CAD step by step and watch every decision.",
+        epilog="The tracks add their own commands (converting a mesh to CAD, editing the named parameters of a "
+               "result, learning a profile from your parts, tracing a sketch); each one is listed above when its "
+               "track is installed. 'cadflash ui trace.jsonl' opens a run in the viewer, where the parameters can be "
+               "edited with an exact preview and the edited part exported.")
     ap.add_argument("--version", action="version", version=f"cadflash {__version__}")
     sub = ap.add_subparsers(dest="command", required=True)
 
@@ -232,7 +238,17 @@ def build_parser() -> argparse.ArgumentParser:
         reg = getattr(mod, "register", None)
         if reg is not None:
             reg(sub)
+    _hide_suppressed(sub)
     return ap
+
+
+def _hide_suppressed(sub) -> None:
+    """Keep aliases registered with ``help=argparse.SUPPRESS`` out of the command list of ``--help``."""
+    hidden = {a.dest for a in getattr(sub, "_choices_actions", []) if a.help == argparse.SUPPRESS}
+    if not hidden:
+        return
+    sub._choices_actions = [a for a in sub._choices_actions if a.dest not in hidden]
+    sub.metavar = "{" + ",".join(n for n in sub.choices if n not in hidden) + "}"
 
 
 def main(argv=None) -> int:

@@ -48,7 +48,7 @@ def test_polygon_triangle_and_concave_L():
 def test_rounded_polygon_matches_rounded_rect():
     sq = {"type": "polygon", "points": [[-5, -5], [5, -5], [5, 5], [-5, 5]], "corner_r": 2}
     rr = {"type": "rect", "cx": 0, "cy": 0, "w": 10, "h": 10, "corner_r": 2}
-    g = np.linspace(-6, 6, 241)
+    g = np.linspace(-6, 6, 241) + 1.234e-4  # off the edges: on-edge points are a convention
     U, V = np.meshgrid(g, g, indexing="ij")
     a, b = inside(U, V, sq), inside(U, V, rr)
     assert (a != b).mean() < 0.002
@@ -123,3 +123,70 @@ def test_large_radius_keeps_polygon_sharp():
     g = np.linspace(0, 10, 101)
     U, V = np.meshgrid(g, g, indexing="ij")
     assert np.array_equal(inside(U, V, p), inside(U, V, {"type": "polygon", "points": L_PTS}))
+
+
+# ---------------------------------------------------------------- M2: corner_r is the opening (decision 0021)
+
+def _raster(p, lo, hi, n=900):
+    g = np.linspace(lo, hi, n) + 1.234e-4
+    U, V = np.meshgrid(g, g, indexing="ij")
+    return inside(U, V, p), (g[1] - g[0]) ** 2
+
+
+def test_opening_of_a_rectangle_is_the_rounded_rectangle():
+    from cadflash.track_a.profiles import opening_pieces, rounding_applies
+
+    sq = [[-10, -6], [10, -6], [10, 6], [-10, 6]]
+    segs, arcs, area = opening_pieces(sq, 2.0)
+    assert area == pytest.approx(16 * 8) and len(segs) == 4 and len(arcs) == 0  # erosion: 16 x 8
+    m, da = _raster({"type": "polygon", "points": sq, "corner_r": 2.0}, -11, 11)
+    assert m.sum() * da == pytest.approx(20 * 12 - (4 - np.pi) * 4, rel=3e-3)
+    assert rounding_applies(sq, 5.9) and not rounding_applies(sq, 6.0) and not rounding_applies(sq, 0.0)
+
+
+def test_opening_matches_a_raster_opening_on_a_star():
+    """The exact test agrees with a raster opening (erode then dilate with a disk) of the sharp
+    polygon, and never adds area."""
+    from scipy import ndimage
+
+    star = [[round((30.0 if k % 2 == 0 else 14.0) * np.cos(2 * np.pi * k / 16), 3),
+             round((30.0 if k % 2 == 0 else 14.0) * np.sin(2 * np.pi * k / 16), 3)] for k in range(16)]
+    for r in (3.0, 12.0):
+        p = {"type": "polygon", "points": star, "corner_r": r}
+        got, da = _raster(p, -31, 31, 700)
+        sharp, _ = _raster({"type": "polygon", "points": star}, -31, 31, 700)
+        assert not (got & ~sharp).any()
+        step = 62 / 699  # raster opening by distance transforms: erode by r, then dilate by r
+        eroded = ndimage.distance_transform_edt(sharp) * step >= r
+        opened = ndimage.distance_transform_edt(~eroded) * step <= r
+        assert (opened != got).sum() <= 0.01 * got.sum(), r
+    # M1's inner-polygon rule gave 1,465 mm^2 for r = 12 (more than the polygon); the opening is smaller
+    got, da = _raster({"type": "polygon", "points": star, "corner_r": 12.0}, -31, 31, 700)
+    assert got.sum() * da < 700
+
+
+def test_opening_removes_necks_and_keeps_reflex_corners():
+    u = [[0, 0], [30, 0], [30, 20], [22, 20], [22, 6], [8, 6], [8, 20], [0, 20]]  # U with 8 mm arms
+    # arms 8 wide and a bar 6 thick are narrower than 2r: only the two corner blocks survive
+    p = {"type": "polygon", "points": u, "corner_r": 4.1}
+    uu, vv = pts((4, 15), (26, 15), (15, 3), (4, 4), (26, 4))
+    assert inside(uu, vv, p).tolist() == [False, False, False, True, True]
+    p = {"type": "polygon", "points": u, "corner_r": 2.0}  # arms stay; the reflex corner (8, 6) stays sharp
+    uu, vv = pts((4, 15), (7.95, 6.05), (8.05, 5.95), (0.1, 19.9))
+    assert inside(uu, vv, p).tolist() == [True, True, True, False]
+
+
+def test_opening_pieces_are_cached_and_fast_for_64_points():
+    import time
+
+    from cadflash.track_a.profiles import _opening_pieces_cached, opening_pieces
+
+    gear = [[round((40.0 if k % 2 == 0 else 33.0) * np.cos(2 * np.pi * k / 64), 4),
+             round((40.0 if k % 2 == 0 else 33.0) * np.sin(2 * np.pi * k / 64), 4)] for k in range(64)]
+    t = time.perf_counter()
+    segs, arcs, area = opening_pieces(gear, 1.0137)
+    assert time.perf_counter() - t < 5.0  # about 0.1 s measured; loose for a loaded machine
+    assert area > 0 and len(segs) > 0 and len(arcs) == 32  # one arc at every reflex corner
+    hits = _opening_pieces_cached.cache_info().hits
+    assert opening_pieces(gear, 1.0137)[2] == area
+    assert _opening_pieces_cached.cache_info().hits == hits + 1

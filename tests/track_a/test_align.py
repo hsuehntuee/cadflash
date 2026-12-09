@@ -136,3 +136,56 @@ def test_apply_rotation_keeps_orientation():
     out = apply_rotation(F.rotate(mesh, F.random_rotation(5)), R)
     assert out.is_watertight and out.volume == pytest.approx(mesh.volume, rel=1e-9)
     assert apply_rotation(mesh, np.eye(3)).vertices.tolist() == mesh.vertices.tolist()
+
+
+# ---------------------------------------------------------------- canonical pose (M2)
+
+def _plate_with_boss():
+    import manifold3d as m
+
+    part = m.Manifold.cube([30, 80, 6]) + m.Manifold.cylinder(14, 6, 6, 48).translate([15, 20, 6])
+    return F.light(F._to_trimesh(part))
+
+
+def test_canonical_pose_orders_axes_and_keeps_material_low():
+    from cadflash.track_a.align import canonical_pose
+
+    mesh = _plate_with_boss()
+    P, info = canonical_pose(mesh)
+    v = mesh.vertices @ P.T
+    ext = v.max(0) - v.min(0)
+    assert ext[0] == pytest.approx(80) and ext[1] == pytest.approx(30) and ext[2] == pytest.approx(20)
+    assert abs(np.linalg.det(P) - 1) < 1e-12 and set(np.abs(P).sum(0)) == {1.0}
+    # the plate is at the bottom and the boss points up (volume centroid below the box centre)
+    assert v[:, 2].min() == pytest.approx(0.0) and info["decided"][2]
+
+
+def test_canonical_pose_same_for_all_24_relabelings():
+    from cadflash.track_a.align import canonical_pose
+
+    mesh = _plate_with_boss()
+    ref = None
+    for Q in PROPER_RELABELINGS:
+        m = apply_rotation(mesh, Q)
+        P, _ = canonical_pose(m)
+        T = P @ Q
+        if ref is None:
+            ref = T
+        assert np.allclose(T, ref), Q
+
+
+def test_canonical_pose_of_empty_mesh_is_identity():
+    from cadflash.track_a.align import canonical_pose
+    from cadflash.track_a.stl_io import Mesh
+
+    P, info = canonical_pose(Mesh(np.zeros((0, 3)), np.zeros((0, 3), int)))
+    assert np.array_equal(P, np.eye(3)) and info["order"] == [0, 1, 2]
+
+
+def test_apply_rotation_keeps_light_mesh_light():
+    from cadflash.track_a.stl_io import Mesh
+
+    m = F.light(F.make("box"))
+    r = apply_rotation(m, F.fixed_rotation())
+    assert isinstance(r, Mesh) and r.volume == pytest.approx(m.volume)
+    assert apply_rotation(m, np.eye(3)) is m

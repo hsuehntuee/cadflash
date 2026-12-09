@@ -1,0 +1,113 @@
+# Continuous integration (decision 0033). Only actions published by GitHub, pinned to a major version.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,mesh,sketch]" httpx
+      - name: Tests (no CadQuery, torch or browser here; those tests skip)
+        run: python -m pytest -q
+
+  cad:
+    name: cad (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: OpenSCAD (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openscad
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,mesh,sketch,cad]" httpx
+      - name: STEP and OpenSCAD tests
+        run: python -m pytest -q -m "cad or scad"
+
+  wheel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the wheel and the sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --outdir dist
+          python -m zipfile -l dist/*.whl | grep -q "cadflash/ui/static/index.html"
+      - name: Install the wheel into a fresh environment outside the tree
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel-env"
+          "$RUNNER_TEMP/wheel-env/bin/python" -m pip install "$(ls dist/*.whl)[mesh]"
+      - name: Run the demo from the installed wheel
+        working-directory: ${{ runner.temp }}
+        run: |
+          "$RUNNER_TEMP/wheel-env/bin/cadflash" --version
+          "$RUNNER_TEMP/wheel-env/bin/cadflash" demo a --seed 0 --out "$RUNNER_TEMP/demo-out"
+          test -f "$RUNNER_TEMP/demo-out/a-0/trace.jsonl"
+          "$RUNNER_TEMP/wheel-env/bin/python" -c "import pathlib, cadflash, cadflash.ui.server as s; p = pathlib.Path(cadflash.__file__); assert 'site-packages' in str(p), p; assert (s.STATIC / 'index.html').is_file(); print('static files at', s.STATIC)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          retention-days: 7
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: ruff
+        run: |
+          python -m pip install ruff
+          ruff check src
+      - name: No absolute home-directory paths in tracked files
+        run: |
+          if git grep -nIE "(C:[/\\][U]sers|/home/[a-z]+/|/[U]sers/[A-Za-z]+/)" -- . ':!.github/workflows/ci.yml'; then
+            echo "absolute home-directory paths found (public repository: use relative paths)"
+            exit 1
+          fi

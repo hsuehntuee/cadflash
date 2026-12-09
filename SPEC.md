@@ -1,9 +1,9 @@
 # cadflash: specification
 
-Status: v0.2 (2026-12-09), updated after M0 with the lead's decisions; section 10 updated after M1
-(measured results: `docs/results/m1-report.md`; next plan: `docs/plan-next.md`). The decision records in
-`docs/decisions/` take precedence over this document where they differ; the M1 plan is
-`docs/plan-m1.md`. Name: `cadflash` (decision 0001, availability check pending).
+Status: v0.3 (2026-12-09), updated after M1 and after the first run on real meshes (decisions
+0023 to 0034; measured results: `docs/results/m1-report.md` and `docs/plan-m2.md` section 2; current
+plan: `docs/plan-m2.md`). The decision records in `docs/decisions/` take precedence over this
+document where they differ. Name: `cadflash` (decision 0001, availability checked).
 License of the project: Apache-2.0 (decision 0002).
 
 Evidence tags used in this document: **[M]** measured on the target laptop, **[V]** read from a
@@ -18,16 +18,28 @@ are in `README.md` and `docs/plan-m1.md` section 2.
 
 cadflash turns an STL into editable parametric CAD (and a photo of a flat part into a DXF) with
 a closed loop that proposes one geometry operation per step, executes it, checks the result
-against the target, and shows every decision; it runs locally in well under a second per part,
-with no LLM and no cloud.
+against the target, and shows every decision; it runs locally on a laptop CPU, with no LLM and
+no cloud. The result is a short feature list with named parameters that the user can edit and
+export (decision 0027).
 
-The decisions come from a verified search today. A small learned policy is roadmap (M2) and is
-described as such until weights exist (decisions 0003 and 0005). The lead audience is makers
-with STLs (Track A); Track B, agent builders and researchers follow in that order.
+Speed, as measured: about a quarter of a second per part on generated meshes inside a running
+process (M1). On real downloaded meshes the M1 code is fast and often wrong (8 of 40 parts
+reach exact IoU 0.97, decision 0024); M2 fixes the accuracy first and reports the time it then
+measures.
 
-Headline metric (decision 0004): success rate (exact volume IoU >= 0.97) together with median
-end-to-end time per part on the mesh benchmark `a_mesh_v1`. Per-step decision latency is a
-secondary number and is never quoted without the total.
+The decisions come from a verified search. There is no learned model in the product; a personal
+profile and a small optional candidate ranker are planned for M2 (decision 0028), and a learned
+proposer only if the measurements call for it (decisions 0005, 0019, 0024). The lead audience is
+makers with STLs (Track A); researchers and agent builders, then Track B users, follow
+(decision 0034).
+
+Headline metric (decisions 0004, 0020, 0025): four numbers, always together, from a named
+benchmark: success rate (exact volume IoU >= 0.97 against the input), clean success rate
+(success and no cleanliness defect), median number of operations, and median end-to-end time
+per part (STEP export excluded and quoted next to it, decision 0031). Where the ground truth is
+known the exact rate is added. Benchmarks: `a_mesh_v2` (generated), the out-of-family set (drawn
+by us), and `real_v0` (40 real meshes, decision 0029). Per-step decision latency is a secondary
+number and is never quoted without the total.
 
 ### 1.2 Who it is for
 
@@ -47,7 +59,7 @@ secondary number and is never quoted without the total.
 | CADReasoner | iterative LLM program editing | LLM | Same idea of iteration, but seconds per iteration; we target milliseconds. |
 | CADFit | mesh to CadQuery by optimization | optimizer + prior | Not real-time, CC BY-NC, provisional patent. We are Apache-2.0. |
 | CADMAGEDDON | LLM agent with geometry tools | 27B-class | Closest in spirit (tool use). We replace the LLM with a tiny policy. |
-| mesh2cad | rule-based primitive fitting | none | Fast but brittle and feature-less. It is our main baseline to beat on Track A. |
+| mesh2cad | rule-based surface and primitive fitting to STEP, with CadQuery / OpenSCAD / FreeCAD scripts for a subset of parts, parameter editing and an MCP server (version 0.40.0, MIT, checked locally) | none | The closest open tool and our main baseline (decision 0030). An earlier version of this table called it "brittle and feature-less" without having run it; that was wrong. It reproduces surfaces exactly where it can; we rebuild a feature list in a visible loop. Both are measured on the same files and every column is published. |
 | Potrace / VTracer | bitmap tracing | none | Output is Beziers or SVG, not CAD primitives. Baseline for Track B. |
 
 Claims we may make only after measuring them: per-step decision latency, total time per part,
@@ -79,8 +91,10 @@ Limits, stated plainly:
 - CAD-only research repos sit at 25 to 500 stars [V, prior-art report]. TripoSR, a broader 3D tool, has about 7.6k [V].
   50k stars is a stretch goal that needs audiences beyond CAD researchers: makers, laser cutters, agent builders.
 - The levers that matter most are a hosted browser demo, the hero GIF, and working on real STLs from
-  Printables/Thingiverse-style parts. M1 delivers the GIF, single-file replays and robustness on
-  meshes we build ourselves; real downloaded STLs need the owner's approval (decision 0015).
+  Printables/Thingiverse-style parts. M1 delivered the GIF, single-file replays and robustness on
+  meshes we build ourselves. On 40 real meshes the M1 code succeeds on 8 (decision 0024); M2 is
+  aimed at that number, at clean output and at editing, and the launch waits for it (decision 0034).
+- An open competitor exists (mesh2cad, see 1.3). "No polished open tool" is no longer a claim we make.
 - The MVP only handles prismatic parts (axis-aligned sketch planes). Organic meshes are out of scope and the README must say so.
 
 ---
@@ -166,6 +180,14 @@ installed (`pip install cadflash[cad]`) the script is run to write STEP and STL 
 final Chamfer distance. OCP booleans cost roughly 1 to 50 ms each and fillets more [E], so OCP is
 never inside the decision loop.
 
+**Exact acceptance (M2, decisions 0024 and 0031).** The IoU that a run reports, that decides
+`converged` and that benchmarks count is the exact kernel IoU against the input mesh
+(`mesh_kernel.ExactJudge`), not the voxel IoU of the loop. The voxel IoU stays the loop's
+internal signal. When the two differ by more than 0.01 the run is repeated at a resolution
+chosen from the part's thinnest wall. STEP is written after the timed path and timed
+separately (`step_ms`); the generated script and the STEP solid are checked against the kernel
+in the tests, and so is the OpenSCAD file rendered by OpenSCAD.
+
 **Track A mesh kernel (M1, decision 0007).** `track_a/mesh_kernel.py` turns the same program into
 an exact triangle mesh with manifold3d (optional extra `cadflash[mesh]`). It writes the smooth
 `model.stl`, builds the target meshes of the mesh benchmark, and gives exact volume IoU and
@@ -184,6 +206,12 @@ Loop metrics (cheap, every step) and final metrics (once):
 |---|---|---|
 | A | voxel IoU; `missing = target & ~current`; `extra = current & ~target` | IoU at 64^3 and 128^3; Chamfer distance and normal consistency on 4096 surface points (when CadQuery is available, else from voxel surface points and labelled as such); program length; validity of the exported solid; latency breakdown |
 | B | symmetric edge Chamfer in pixels between target ink skeleton and rendered entities; coverage (fraction of target ink within tolerance) and spurious (fraction of rendered length far from any ink) | primitive precision/recall/F1 against ground truth (synthetic only); parameter error; closed-loop rate; entity count; latency breakdown |
+
+Cleanliness (M2, decision 0025) is reported with every Track A result and needs no ground truth:
+redundant operations, tiny operations, sliver operations, nearly coincident parallel faces,
+extra bodies (these five define `clean`), plus sliver triangles, operation and parameter counts,
+untidy values and the smallest feature size. A clean-up pass after the loop (decision 0026)
+merges, drops and unifies operations under an exact accuracy guard and lists what it removed.
 
 Termination: `stop` chosen, or loop metric above threshold (A: IoU >= 0.985; B: coverage >= 0.98
 and spurious <= 0.02), or no candidate improves the metric by more than `eps`, or `max_steps`.
@@ -339,8 +367,12 @@ segments, fit line and arc to each, choose by residual, verify by re-rasterising
 
 ### 3.3 Learned model: residual set predictor ("RSP")
 
-Status: design only. Not part of M1 (decision 0005). It enters M2 for the cases the search
-measurably fails at, and ships only if it lowers median time per part at equal or better
+Status: design only, not scheduled. Not part of M1 or M2 (decisions 0005, 0019, 0028). What M2
+does instead of this network: a personal profile of preferred values and a small candidate
+ranker (an MLP on candidate features, evaluated with numpy, unable to change the result, only
+the order of verification), both built by `cadflash learn` from the user's own parts and from
+generated parts (decision 0028). The set predictor below would enter only for the cases the search
+measurably fails at (the condition is in decision 0024), and ships only if it lowers median time per part at equal or better
 benchmark success rate. Open design change to evaluate first: replace the 64^3 grid input by
 six orthographic depth maps of target and current (2D CNN), because the 3D-CNN stub's forward
 pass measured about 16 ms on the RTX 4050, slower than the search's decide step.
@@ -446,9 +478,11 @@ nearly every step; that is expected and tested. Torch is imported lazily and is 
 **Input.** STL, OBJ, PLY or 3MF mesh (anything trimesh loads), watertight or nearly so. Or a
 procedurally generated target (`cadflash demo a`).
 
-**Output.** `program.json` (the DSL program), `model.py` (a readable CadQuery script with named
-features and parameters at the top), `trace.jsonl`, and, when CadQuery is installed, `model.step`
-and `model.stl`.
+**Output.** `program.json` (the DSL program after clean-up), `program_raw.json` (before),
+`params.json` (named and shared parameters, decision 0027), `model.py` (a CadQuery script that
+starts with those parameters), `model.scad`, `model.stl` (exact kernel), `frame.json`,
+`summary.json` (exact IoU, cleanliness, what was removed, what is unexplained, timings),
+`trace.jsonl`, and, when CadQuery is installed, `model.step`.
 
 **Pipeline.**
 1. Load; merge vertices; check watertightness (warn, do not fail).
@@ -474,7 +508,7 @@ real STLs, (c) from M3, the DeepCAD and Fusion 360 test splits (evaluation only)
 |---|---|
 | Single bounding box | Floor for IoU. Built in. |
 | Our search policy | The learned model must beat it on time at equal IoU. |
-| mesh2cad (rule-based, pip) | Same inputs; compare IoU, Chamfer, feature count, time. Confirm its license first. |
+| mesh2cad 0.40.0 (MIT) | Same files, same scoring, run as a separate process: exact IoU, surface distance, bodies, sliver faces, parameter count, whether a script was produced, cold time (decision 0030). |
 | CAD-Recode | From its paper on shared test splits, plus a local run if the checkpoint fits 6 GB; note its non-commercial license and that it takes point clouds. |
 | CADFit | From its paper only (non-commercial, patent pending); we do not run or copy its code. |
 
@@ -659,7 +693,7 @@ a missing track is skipped silently.
 - `pip install cadflash` installs the core, Track A search, the UI server and the replay viewer:
   numpy, scipy, trimesh, fastapi, uvicorn.
 - Extras: `[sketch]` (opencv-python-headless, ezdxf), `[mesh]` (manifold3d: exact STL and mesh metrics, M1),
-  `[cad]` (cadquery; a few hundred MB; install and STEP test await owner approval),
+  `[cad]` (cadquery; a few hundred MB; the STEP it writes is verified in the tests, decision 0031),
   `[model]` (torch; never pinned to a CUDA build so an existing install is left alone),
   `[all]`, `[dev]` (pytest, ruff).
 - Python 3.10 to 3.13. CI on Windows and Linux (M1).
@@ -671,7 +705,9 @@ Commands:
 | Command | Does |
 |---|---|
 | `cadflash demo [a\|b] [--seed N] [--out DIR] [--policy search\|neural-stub]` | Generates a target, runs the loop, writes outputs and `trace.jsonl`, prints a summary table. |
-| `cadflash mesh2cad part.stl -o out/ [--res 64] [--max-steps 32]` | Track A on a real mesh. |
+| `cadflash convert PATH -o out/ [--res auto] [--no-step] [--no-cleanup] [--min-feature MM] [--profile FILE]` | Track A on a mesh file, or on every mesh of a folder in one process. `cadflash mesh2cad` remains as an alias (decision 0032). |
+| `cadflash edit out/ --list` / `--set name=value ... -o out2/` | (M2) Lists or changes the named parameters of a finished run and writes every output again (decision 0027). |
+| `cadflash learn DIR -o profile.json [--ranker]` | (M2) Builds a personal profile, and optionally a small candidate ranker, from a folder of the user's parts (decision 0028). |
 | `cadflash sketch2dxf photo.png -o out/ [--mm-per-px F] [--polyline]` | Track B on a real image. |
 | `cadflash ui [trace.jsonl] [--port 8642]` | Serves the viewer; replays a trace, or (M1) runs the pipeline on a mesh or image dropped on the page and replays the result. |
 | `cadflash share trace.jsonl -o replay.html` | (M1) Writes one self-contained HTML file with the viewer and the trace; opens from `file://`. |
@@ -705,11 +741,10 @@ a second, so the viewer runs first and replays. Additional outputs in M1: `model
 |---|---|---|
 | **M0** Working loop, no training | Core, both tracks with search policies, generators, trace, basic replay viewer, model stub, tests. | `cadflash demo a` and `cadflash demo b` run end to end and write traces; the viewer replays them. |
 | **M1** Meshes it did not generate, exact output, the look (re-scoped, decision 0006; plan in `docs/plan-m1.md`) | Mesh hints and concave profiles in the search, lookahead beam, speed; pose alignment and robust voxelisation; exact manifold3d kernel, smooth STL, OpenSCAD export, mesh benchmark `a_mesh_v1`; own WebGL2 viewer, single-file replays, run from the browser, hero GIF recorded from the real UI; Track B speed, level 2/3 robustness, perspective, Hough baseline. | An exact, rotated or noisy mesh becomes an editable program with the mesh's own dimensions in well under a second; `replay.html` opens offline; the hero GIF. |
-| **M1.5** After owner approvals (decision 0022, which replaces 0015) | CadQuery install and verified STEP; a small set of real STLs with recorded licences; mesh2cad and potracer baselines; nestcut round trip; public repository and CI. | A real downloaded STL becomes a STEP file that opens in CAD. |
-| **M2** Beyond the generator (decisions 0019 to 0021; plan in `docs/plan-next.md`) | Benchmark v2 with success and exact tiers, feature matching and a held-out out-of-family set; noise-robust hints and fillet recovery; counterbore, countersink, chamfer and revolve; program clean-up and shared parameters; cold start near one second; exact-mesh steps in the viewer; Track B arc accuracy. No model training. | A mesh of a shape the loop was not developed on comes back as the program a person would write, and the result says what it could not express. |
-| **M3** Learned policy v1 (conditional: entry gate in decisions 0005 and 0019, decided from M2's oracle study and real-STL results) | Data generation at scale; RSP training (5090) and a small reproducible run (4050); propose-and-verify; fp16 inference; search-vs-model comparison; first weights release (synthetic-trained). | Side-by-side: search vs model, same part, time and steps. Latency table measured on the 4050. |
+| **M2** Out of the generator (decisions 0023 to 0034; plan in `docs/plan-m2.md`) | Exact acceptance and a resolution that follows the part; a search that works beyond 64^3 and on thin walls; cleanliness as a headline, a clean-up pass and loop guards; named and shared parameters, editing with live exact preview and export; `cadflash learn` (profile, candidate ranker, oracle study); real-mesh benchmark `real_v0` with a held-out part and the mesh2cad baseline; benchmark v2; verified STEP and OpenSCAD; cold start, batch input; CI and a checked wheel. No new operation kinds, no Track B work, no large model. | A downloaded STL comes back as a short clean feature list with an honest accuracy; a named parameter is changed in the viewer and the edited part is exported as STEP. |
+| **M3** Vocabulary and proposer (conditional parts marked) | Operation kinds chosen from the `unexplained` regions measured on real meshes (candidates: counterbore, countersink, chamfer, revolve, angled planes); Track B arc accuracy and SVG; exact-mesh steps and a gallery in the viewer; editing in the single-file replay. Conditional (decisions 0005, 0019, 0024): a learned proposer, with a training plan and the remote GPU request, if held-out real success stays below 50% after M2. | A wider range of real parts; a side-by-side of search and proposer if the proposer is built. |
 | **M4** Coverage and research | More ops (3D fillets and chamfers, patterns as operations, angled planes, shells); DAgger and search distillation; JEPA ablation; evaluation on public test splits; noisy-scan robustness; image-to-CAD front-end experiment. | Benchmark page against prior work. Ablation report. A photo of a 3D object to CAD, if the experiment works. |
-| **M5** Launch (may follow M2 directly if the owner approves decision 0022; it does not depend on the model) | PyPI release, docs site, hosted demo (Hugging Face Space or in-browser replay gallery), MCP server and FreeCAD/Blender import helpers, contribution guide, launch posts. | Public demo link; `pip install cadflash && cadflash demo` on a clean machine in under 2 minutes. |
+| **M5** Launch (may follow M2 directly once the launch gate of decision 0034 is met; it does not depend on a model; each public step needs the owner, `docs/plan-m2.md` section 9) | PyPI release, docs site, hosted demo (Hugging Face Space or in-browser replay gallery), MCP server and FreeCAD/Blender import helpers, contribution guide, launch posts. | Public demo link; `pip install cadflash && cadflash demo` on a clean machine in under 2 minutes. |
 
 Each milestone ends with a short written report: what was measured, what failed, what changed in the plan.
 
@@ -726,8 +761,9 @@ Each milestone ends with a short written report: what was measured, what failed,
 
 ## 12. Naming
 
-Decision 0001: the name stays `cadflash`. Availability on PyPI and GitHub has not been checked
-(it is a network action that waits for the owner). Fallbacks, in order: `cadloop`, `stepwise-cad`.
+Decision 0001: the name is `cadflash`. The owner checked availability: free on PyPI; GitHub has
+one unrelated repository of the same name with one star. The repository is
+`https://github.com/hsuehntuee/cadflash`.
 
 ## 13. Decisions
 
@@ -735,6 +771,10 @@ The questions this document left open are answered in `docs/decisions/` (index i
 name (0001), license (0002), lead audience (0003), headline metric (0004), when the learned
 policy starts (0005), M1 scope (0006), exact kernel (0007), mesh hints (0008), pose alignment
 (0009), viewer (0010), trace additions (0011), Track B scope (0012), benchmark rules (0013),
-export formats (0014), what needs the owner (0022, replacing 0015), JEPA (0016), DSL and beam
+export formats (0014), JEPA (0016), DSL and beam
 (0017), the M1 review (0018), M2 scope and the model gate (0019), benchmark scoring v2 (0020),
-the meaning of `corner_r` (0021).
+the meaning of `corner_r` (0021), the owner's approvals (0023), the M2 re-scope after the first
+real-mesh run (0024), cleanliness (0025), the clean-up pass (0026), editing (0027), fine-tuning
+on the user's parts (0028), the real-mesh benchmark (0029), baselines (0030), verified STEP and
+OpenSCAD (0031), command names (0032), CI and packaging (0033), and the full list of questions
+with their answers (0034). What still needs the owner is in `docs/plan-m2.md` section 9.

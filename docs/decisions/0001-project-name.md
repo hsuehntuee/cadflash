@@ -1,6 +1,6 @@
 # 0001. Project name
 
-Status: proposed, awaiting owner approval (needs a PyPI and GitHub availability check, which is a network action)
+Status: accepted (availability checked by the owner: free on PyPI; one unrelated one-star repository of the same name on GitHub; see decision 0023)
 Date: 2026-12-09
 
 ## Context

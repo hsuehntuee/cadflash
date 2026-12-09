@@ -134,23 +134,48 @@ def run_hough_baseline(target, s: float, gt=None, diag=None) -> dict:
 
 
 def potrace_available() -> bool:
-    try:
-        import potrace  # noqa: F401  (potracer installs the "potrace" module)
+    """True when ``potracer`` (GPL, installs the ``potrace`` module) is installed. Probed with
+    ``find_spec``: package code never imports it (decision 0030)."""
+    import importlib.util
 
-        return True
-    except Exception:  # noqa: BLE001
+    try:
+        return importlib.util.find_spec("potrace") is not None
+    except (ImportError, ValueError):
         return False
 
 
-def run_potrace_baseline(target) -> dict | None:
+# runs in its own process: argv[1] = .npy of the ink (bool), prints {"entities", "curves", "ms"}
+_POTRACE_CHILD = ("import json, sys, time; import numpy as np; P = __import__('potrace'); "
+                  "ink = np.load(sys.argv[1]); t = time.perf_counter(); path = P.Bitmap(ink).trace(); "
+                  "ms = (time.perf_counter() - t) * 1000.0; "
+                  "print(json.dumps({'entities': sum(len(c.segments) for c in path), "
+                  "'curves': len(path), 'ms': ms}))")
+
+
+def run_potrace_baseline(target, timeout_s: float = 120.0) -> dict | None:
+    """Potrace on ``target.ink`` in a separate Python process (potracer is GPL and is never
+    imported into this package, decision 0030). ``ms`` is the tracing time measured in that
+    process. None when potracer is not installed or the process fails."""
     if not potrace_available():
         return None
-    import potrace
+    import json
+    import subprocess
+    import sys
+    import tempfile
+    from pathlib import Path
 
-    t = time.perf_counter()
-    path = potrace.Bitmap(target.ink).trace()
-    n = sum(len(c.segments) for c in path)
-    return {"name": "potrace", "entities": n, "curves": len(path), "ms": (time.perf_counter() - t) * 1000.0,
+    with tempfile.TemporaryDirectory(prefix="cadflash_potrace_") as tmp:
+        f = Path(tmp) / "ink.npy"
+        np.save(f, np.asarray(target.ink, dtype=bool))
+        try:
+            r = subprocess.run([sys.executable, "-c", _POTRACE_CHILD, str(f)], capture_output=True, text=True,
+                               timeout=timeout_s)
+            if r.returncode != 0:
+                return None
+            d = json.loads(r.stdout.strip().splitlines()[-1])
+        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+            return None
+    return {"name": "potrace", "entities": int(d["entities"]), "curves": int(d["curves"]), "ms": float(d["ms"]),
             "note": "Potrace outputs Bezier curves and traces both stroke edges, so F1 is not defined"}
 
 

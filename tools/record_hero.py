@@ -170,32 +170,51 @@ def storyboard(rec: Recorder, trace_b_text: str, b_name: str) -> dict:
         ev(f"__cadflash.orbit({az1 + 25 * ease((k + 1) / n)}, {el})")
         rec.shot()
 
-    # 8.5-10.5 s: edit one dimension of the program; the server re-executes it
-    edit = page.evaluate("""() => {
-        const inputs = [...document.querySelectorAll('#program input')];
-        const pick = inputs.find((i) => i.dataset.path === 'r') || inputs.find((i) => i.dataset.path === 'profile.r')
+    # 8.5-10.5 s: the edit scene (decision 0027): change a hole diameter in the Parameters panel and
+    # the exact part updates; without a parameter table, edit one raw number of the program instead
+    pick = page.evaluate("""() => {
+        const rows = [...document.querySelectorAll('#params-panel:not(.ro) .prow')];
+        const row = rows.find((r) => /hole/.test(r.dataset.name) && /_d$/.test(r.dataset.name))
+                 || rows.find((r) => /_d$/.test(r.dataset.name)) || rows[0];
+        if (row) {
+            const inp = row.querySelector('input[type=number]');
+            inp.id = 'hero-edit';
+            row.scrollIntoView({block: 'nearest'});
+            return {kind: 'param', name: row.dataset.name, value: Number(inp.value)};
+        }
+        const inputs = [...document.querySelectorAll('#program .raw input')];
+        const raw = inputs.find((i) => i.dataset.path === 'r') || inputs.find((i) => i.dataset.path === 'profile.r')
                   || inputs.find((i) => i.dataset.path === 'z1');
-        if (!pick) return null;
-        pick.id = 'hero-edit';
-        pick.scrollIntoView({block: 'nearest'});
-        return {path: pick.dataset.path, value: Number(pick.value)};
+        if (!raw) return null;
+        raw.id = 'hero-edit';
+        raw.scrollIntoView({block: 'nearest'});
+        return {kind: 'raw', name: raw.dataset.path, value: Number(raw.value)};
     }""")
-    if edit:
-        new = round(edit["value"] * 1.6 + 0.5, 1)
+    if pick:
+        new = round(pick["value"] * 1.4 + 0.5, 1)
         loc = page.locator("#hero-edit")
         loc.click()
         loc.press("Control+a")
         rec.shot(2)
-        loc.type(str(new), delay=40)
-        page.wait_for_function("/IoU/.test((document.querySelector('#edit-status') || {}).textContent || '')", timeout=15000)
+        if pick["kind"] == "param":
+            before = ev("__cadflash.params().previews")
+            loc.type(str(new), delay=40)
+            page.wait_for_function(f"__cadflash.params().previews > {before} && !!document.querySelector('#edit-volume')",
+                                   timeout=15000)
+            status_sel = "#param-status"
+        else:
+            loc.type(str(new), delay=40)
+            page.wait_for_function("/IoU|volume/.test((document.querySelector('#edit-status') || {}).textContent || '')",
+                                   timeout=15000)
+            status_sel = "#edit-status"
         page.evaluate("document.activeElement && document.activeElement.blur()")
         rec.shot()
         n = round(1.4 * fps)
         for k in range(n):
             ev(f"__cadflash.orbit({az1 + 25 - 25 * ease((k + 1) / n)}, {el})")
             rec.shot()
-        notes["edit"] = {"param": edit["path"], "from": edit["value"], "to": new,
-                         "status": page.inner_text("#edit-status")}
+        notes["edit"] = {"kind": pick["kind"], "param": pick["name"], "from": pick["value"], "to": new,
+                         "status": page.inner_text(status_sel)}
     else:
         rec.hold(1.5)
 

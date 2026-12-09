@@ -4,6 +4,7 @@ import { actionOutline, boxLines, groundGrid, meshBounds, meshGeometry, occupied
 import { OrbitCamera, Viewport, measureFps } from "./viewport3d.js";
 import { SketchView } from "./sketch2d.js";
 import { Theme } from "./theme.js";
+import { cleanlinessLine, drivenSteps, fmtNum, outsideLimits, paramTable, recoveredValues, sliderRange } from "./params.js";
 
 const $ = (id) => document.getElementById(id);
 const PHASES = ["scan", "candidates", "chosen", "applied", "verified"];
@@ -17,6 +18,7 @@ const app = {
   built: null, frames: [], timeline: [], total: 0, idx: 0, phase: 4, time: 0, speed: 1, playing: false,
   track: null, server: false, embedded: false, runId: null, name: "", ready: false, error: null,
   a: null, b: null, views: { a: null, b: null }, cam: null, shownKey: "", editSeq: 0, edited: null,
+  features: {}, pt: null, editGeo: null, editVolume: null, ghost: true, highlight: null,
 };
 
 // ------------------------------------------------------------------ small helpers
@@ -112,7 +114,8 @@ function prepareA(built) {
   const target = decodeVoxels(st.target);
   const tmesh = decodeMesh(st.target_mesh);
   const fmesh = built.end ? decodeMesh(built.end.data.final_mesh) : null;
-  let bounds = tmesh ? meshBounds(tmesh.vertices) : target ? occupiedBounds(target.grid, target.shape, target.origin, target.pitch) : null;
+  let bounds = tmesh ? meshBounds(tmesh.vertices) : target ? occupiedBounds(target.grid, target.shape, target.origin, target.pitch)
+    : fmesh ? meshBounds(fmesh.vertices) : null;
   const meta = target || built.frames.map((f) => decodeVoxels(f.state)).find(Boolean);
   if (!bounds && meta) {
     const o = meta.origin, p = meta.pitch, s = meta.shape;
@@ -153,8 +156,8 @@ function regionBoxes(regions) {
   return out;
 }
 
-function outlines(actions) {
-  const parts = actions.map((a) => actionOutline(a, app.a.bounds)).filter(Boolean);
+function outlines(actions, span = app.a.bounds) {
+  const parts = actions.map((a) => actionOutline(a, span)).filter(Boolean);
   if (!parts.length) return null;
   const n = parts.reduce((s, p) => s + p.length, 0), out = new Float32Array(n);
   let o = 0;
@@ -174,13 +177,20 @@ function renderA(f, phase) {
   } else if (f.kind === "end" && A.finalGeo) {
     final = true;
   }
-  if (app.edited && f.kind === "end") {
+  if (app.editGeo && f.kind === "end") {
+    for (const n of ["part", "missing", "extra"]) setVox(R, n, null, n, null, null);
+    R.setVisible("final", false); R.setVisible("final-edges", false);
+    if (R["edit:src"] !== app.editGeo) { R["edit:src"] = app.editGeo; setMesh(R, "edit", app.editGeo, "final"); }
+    R.setVisible("edit", true); R.setVisible("edit-edges", true);
+  } else if (app.edited && f.kind === "end") {
     const E = app.edited;
     setVox(R, "part", E.key, "grid", E.grid, A.meta, { color: "part", edges: true });
     setVox(R, "missing", E.key, "missing", E.missing, A.meta, { color: "missing", alpha: 0.32, order: 1, edgeDark: 0 });
     setVox(R, "extra", E.key, "extra", E.extra, A.meta, { color: "extra", alpha: 0.6, order: 2, edgeDark: 0 });
     R.setVisible("final", false); R.setVisible("final-edges", false);
-  } else {
+  }
+  if (!(app.editGeo && f.kind === "end")) { R.setVisible("edit", false); R.setVisible("edit-edges", false); }
+  if (!(f.kind === "end" && (app.editGeo || app.edited))) {
     const sv = state ? decodeVoxels(state) : null;
     if (final) {
       setVox(R, "part", null, "grid", null, null);
@@ -205,7 +215,42 @@ function renderA(f, phase) {
   const cut = chosen && (chosen[0].op === "hole" || (chosen[0].params && chosen[0].params.mode === "cut"));
   const cho = chosen ? outlines(chosen) : null;
   setStatic(R, "chosen", chKey, cho && { type: "lines", pos: cho, color: cut ? "cut" : "accent", alpha: 1, mode: "xray", order: 2, width: 3 });
+  const atEnd = f.kind === "end";
+  const ux = atEnd ? unexplainedBoxes() : null;
+  setStatic(R, "unexp-missing", ux ? ux.missing : null, ux && ux.missing && { type: "lines", pos: ux.missing, color: "missing", alpha: 0.95, mode: "xray", order: 2, width: 2 });
+  setStatic(R, "unexp-extra", ux ? ux.extra : null, ux && ux.extra && { type: "lines", pos: ux.extra, color: "extra", alpha: 0.95, mode: "xray", order: 2, width: 2 });
+  const hl = atEnd && app.highlight ? highlightOutline(app.highlight) : null;
+  setStatic(R, "highlight", hl ? hl.key : null, hl && { type: "lines", pos: hl.pos, color: "accent", alpha: 1, mode: "xray", order: 3, width: 3 });
+  R.setVisible("ghost", app.ghost);
   R.requestRender(); T.requestRender();
+}
+
+// `unexplained` regions of the summary (contract K6) as line boxes, cached per trace
+function unexplainedBoxes() {
+  const end = app.built.end ? app.built.end.data : null;
+  const u = end && end.unexplained;
+  if (!u || !Array.isArray(u.boxes) || !u.boxes.length) return null;
+  if (app.a.unexp && app.a.unexp.src === u) return app.a.unexp;
+  const pack = (kind) => {
+    const bs = u.boxes.filter((b) => b && b.kind === kind && Array.isArray(b.min) && Array.isArray(b.max)).slice(0, MAX_REGION_BOXES);
+    if (!bs.length) return null;
+    const out = new Float32Array(bs.length * 72);
+    bs.forEach((b, i) => out.set(boxLines([...b.min, ...b.max]), i * 72));
+    return out;
+  };
+  app.a.unexp = { src: u, missing: pack("missing"), extra: pack("extra") };
+  return app.a.unexp;
+}
+
+// outline of the operations a parameter drives, in the program shown now (edited or recovered)
+function highlightOutline(name) {
+  const pt = app.pt;
+  if (!pt) return null;
+  const steps = pt.driven.get(name) || [];
+  const prog = (pt.preview && pt.preview.program) || app.built.end.data.program || [];
+  const acts = steps.map((i) => prog[i]).filter(Boolean);
+  const pos = acts.length ? outlines(acts, (app.editGeo && app.editBounds) || app.a.bounds) : null;
+  return pos ? { key: `${name}:${pt.count}`, pos } : null;
 }
 
 // ------------------------------------------------------------------ Track B scene
@@ -360,6 +405,8 @@ function updatePanels(f, phase) {
   updateFeed(i, phase);
   $("summary").hidden = f.kind !== "end";
   $("program").hidden = !(f.kind === "end" && app.built.end);
+  $("result").hidden = !(f.kind === "end" && $("result").dataset.has);
+  document.querySelector(".side").classList.toggle("at-end", f.kind === "end" && !!app.built.end);
   drawCurve();
   updateRealtime();
 }
@@ -370,8 +417,9 @@ function updateBadge(f, phase) {
   let html = "", cls = "";
   if (f.kind === "start") html = `<span class="k">start</span>  ${esc(metricLabel(mname))} ${fmtMetric(mval)}`;
   else if (f.kind === "end") {
-    const st = app.built.end.data.status;
-    html = app.edited ? `<span class="k">edited program</span>  voxel IoU ${fmtMetric(app.edited.iou)}`
+    const st = statusOf(app.built.end.data);
+    html = app.editGeo && app.editVolume !== null ? `<span class="k">edited part (exact)</span>  volume ${fmtNum(app.editVolume, 1)} mm³`
+      : app.edited ? `<span class="k">edited program</span>  voxel IoU ${fmtMetric(app.edited.iou)}`
       : `<span class="k">${app.a && app.a.finalGeo ? "result (model.stl)" : "final"}</span>  ${esc(st)}  ${esc(metricLabel(mname))} ${fmtMetric(mval)}`;
     cls = "final";
   } else {
@@ -566,8 +614,9 @@ function setupHeader() {
   chip("run-size", size);
   chip("run-policy", st.policy ? `policy ${st.policy}` : "");
   const end = app.built.end ? app.built.end.data : null;
-  chip("run-status", end ? end.status : "incomplete");
-  $("run-status").className = "chip status " + (end ? end.status : "");
+  chip("run-status", end ? statusOf(end) : "incomplete");
+  $("run-status").className = "chip status " + (end ? statusOf(end) : "");
+  $("run-status").title = end && end.summary_status && end.summary_status !== end.status ? `loop status: ${end.status}` : "";
   let sub = "";
   if (app.track === "b") sub = st.target ? `sketch ${st.target.w}×${st.target.h} px` + (st.config && st.config.mm_per_px ? `, ${st.config.mm_per_px.toFixed(3)} mm/px` : "") : "";
   else if (app.a.tmesh) sub = `input mesh, ${thousands(app.a.tmesh.nFaces)} triangles`;
@@ -579,21 +628,109 @@ function setupHeader() {
     : sw("part", "part") + sw("miss", "missing") + sw("extra", "extra") + sw("scan", "scan region");
 }
 
+// summary.json's status (decided after the exact check, contract K14) wins over the loop's own word
+const statusOf = (end) => (end && typeof end.summary_status === "string" ? end.summary_status : end ? end.status : "");
+
 function setupSummary() {
   const end = app.built.end ? app.built.end.data : null;
   const el = $("summary");
   if (!end) { el.innerHTML = ""; return; }
   const [mname, mval] = primaryOf(end.metrics);
   const t = app.timing;
-  el.innerHTML = `<b>${esc(metricLabel(mname))} ${fmtMetric(mval)}</b>  ·  ${plural(end.steps ?? 0, "step")}  ·  ` +
+  const exact = typeof end.exact_iou === "number";
+  const label = exact && mname === "iou" ? "loop's voxel IoU" : metricLabel(mname);
+  el.innerHTML = (exact ? `<b>exact IoU ${fmtMetric(end.exact_iou)}</b>  ·  ${esc(label)} ${fmtMetric(mval)}`
+    : `<b>${esc(label)} ${fmtMetric(mval)}</b>`) + `  ·  ${plural(end.steps ?? 0, "step")}  ·  ` +
     `real time <b>${ms(t.loop ?? t.stepsWall, 1)} ms</b>` +
     (t.run > 0 ? `<div class="sub">decision loop only; the whole run incl. loading and export took ${ms(t.run, 0)} ms</div>` : "");
 }
 
-// ------------------------------------------------------------------ final program, editing, outputs
+// ------------------------------------------------------------------ result card (exact IoU, status, cleanliness, clean-up, unexplained)
+const fmtBox = (b) => {
+  const d = [0, 1, 2].map((k) => b.max[k] - b.min[k]), c = [0, 1, 2].map((k) => (b.max[k] + b.min[k]) / 2);
+  return `${d.map((x) => fmtNum(x, 1)).join(" × ")} mm at (${c.map((x) => fmtNum(x, 1)).join(", ")})`;
+};
+
+function setupResult() {
+  const el = $("result");
+  const end = app.built.end ? app.built.end.data : null;
+  if (!end || app.track !== "a") { el.innerHTML = ""; el.dataset.has = ""; return; }
+  const rows = [];
+  const [mname, mval] = primaryOf(end.metrics);
+  if (typeof end.exact_iou === "number") {
+    rows.push(`<div class="rrow"><span class="k">exact IoU</span><b id="exact-iou">${fmtMetric(end.exact_iou)}</b>` +
+      (mname === "iou" ? `<span class="k">loop's voxel IoU</span><span>${fmtMetric(mval)}</span>` : "") + "</div>");
+  }
+  if (end.summary_status) {
+    rows.push(`<div class="rrow"><span class="k">status</span><b class="st ${esc(end.summary_status)}">${esc(end.summary_status)}</b>` +
+      (end.status && end.status !== end.summary_status ? `<span class="k">loop said ${esc(end.status)}</span>` : "") + "</div>");
+  }
+  const cl = cleanlinessLine(end.cleanliness);
+  if (cl) rows.push(`<div class="rrow clean-line ${end.cleanliness.clean ? "ok" : "bad"}" id="clean-line">${esc(cl)}</div>`);
+  const cu = end.cleanup;
+  if (cu && typeof cu === "object") {
+    const before = cu.ops_before ?? (Array.isArray(cu.program_before) ? cu.program_before.length : null);
+    const after = cu.ops_after ?? (Array.isArray(end.program) ? end.program.length : null);
+    const removed = Array.isArray(cu.removed_small) ? cu.removed_small : [];
+    let h = `<div class="rrow"><span class="k">clean-up</span>${before ?? "?"} → <b>${after ?? "?"}</b> operations`;
+    if (typeof cu.iou_before === "number" && typeof cu.iou_after === "number") h += `<span class="k">IoU ${fmtMetric(cu.iou_before)} → ${fmtMetric(cu.iou_after)}</span>`;
+    h += "</div>";
+    if (removed.length) {
+      h += `<ul class="rlist">` + removed.slice(0, 12).map((r) => `<li>removed ${esc(r.label || `op ${(r.op ?? 0) + 1}`)}` +
+        (typeof r.volume_mm3 === "number" ? `, ${fmtNum(r.volume_mm3, 2)} mm³` : "") + "</li>").join("") +
+        (removed.length > 12 ? `<li>+ ${removed.length - 12} more</li>` : "") + "</ul>";
+    }
+    rows.push(h);
+  }
+  const u = end.unexplained;
+  if (u && Array.isArray(u.boxes)) {
+    const fr = (x) => (typeof x === "number" ? `${(100 * x).toFixed(1)}%` : "-");
+    let h = `<div class="rrow"><span class="k">unexplained</span>${plural(u.boxes.length, "region")}` +
+      `<span class="k">missing ${fr(u.missing_frac)}, extra ${fr(u.extra_frac)}</span></div>`;
+    if (u.boxes.length) {
+      h += `<ul class="rlist" id="unexplained-list">` + u.boxes.slice(0, MAX_REGION_BOXES).map((b) =>
+        `<li><i class="sw ${b.kind === "extra" ? "extra" : "miss"}"></i>${esc(b.kind)} ${Array.isArray(b.min) && Array.isArray(b.max) ? fmtBox(b) : ""}` +
+        (typeof b.volume_mm3 === "number" ? `, ${fmtNum(b.volume_mm3, 1)} mm³` : "") + "</li>").join("") + "</ul>";
+    }
+    rows.push(h);
+  }
+  el.innerHTML = rows.length ? `<h3>Result</h3>${rows.join("")}` : "";
+  el.dataset.has = rows.length ? "1" : "";
+}
+
+// ------------------------------------------------------------------ final program, parameters, editing, outputs
 function numInput(ai, path, v) {
   const w = Math.max(4, String(Number(v)).length + 2.5);
   return `<input type="number" step="0.1" value="${Number(v)}" style="width:${w}ch" data-a="${ai}" data-path="${esc(path)}" aria-label="${esc(path)}">`;
+}
+
+const EMPTY_GEO = { pos: new Float32Array(0), nrm: new Float32Array(0), edges: new Float32Array(0) };
+const canEdit = () => app.server && !app.embedded && app.track === "a";
+
+function initParams(table, source) {
+  if (!table) { app.pt = null; return; }
+  const values = recoveredValues(table);
+  app.pt = { table, source, driven: drivenSteps(table), recovered: { ...values }, values, preview: null, count: 0,
+    inflight: false, pending: false, seq: 0, last: null, timer: null, cleanTimer: null, errors: 0, times: [], parts: [], checks: 0 };
+}
+
+function paramRows(editable) {
+  const pt = app.pt;
+  return pt.table.params.map((p) => {
+    const n = (pt.driven.get(p.name) || []).length;
+    const badge = p.shared || n > 1 ? `<span class="tag drives" title="operations ${(pt.driven.get(p.name) || []).map((i) => i + 1).join(", ")}">drives ${plural(n, "feature")}</span>` : "";
+    const v = pt.values[p.name];
+    let ctl;
+    if (editable) {
+      const [lo, hi] = sliderRange(p);
+      ctl = `<input type="range" min="${lo}" max="${hi}" step="any" value="${v}" aria-label="${esc(p.label || p.name)} slider">` +
+        `<input type="number" step="0.1" value="${+v.toFixed(4)}" aria-label="${esc(p.label || p.name)}">`;
+    } else ctl = `<span class="pv">${esc(fmtNum(v, 4))}</span>`;
+    const lim = typeof p.min === "number" && typeof p.max === "number" ? `${fmtNum(p.min, 2)} to ${fmtNum(p.max, 2)} ${p.unit || ""}` : "";
+    return `<div class="prow" data-name="${esc(p.name)}" title="${esc(p.name)}${lim ? `: ${esc(lim)}` : ""}">` +
+      `<div class="pl"><span class="plabel">${esc(p.label || p.name)}</span>${badge}</div>` +
+      `<div class="pc">${ctl}<span class="unit">${esc(p.unit || "")}</span></div></div>`;
+  }).join("");
 }
 
 function setupProgram() {
@@ -601,7 +738,8 @@ function setupProgram() {
   const end = app.built.end ? app.built.end.data : null;
   if (!end) { el.innerHTML = ""; return; }
   const prog = Array.isArray(end.program) ? end.program : [];
-  const editable = app.server && !app.embedded && app.track === "a" && app.a && app.a.meta;
+  const editable = canEdit() && app.a && (app.a.meta || app.features.mesh);
+  const pEditable = canEdit() && app.pt;
   const item = (a, ai) => {
     const p = a.params || {};
     const bits = [`<span class="n">${ai + 1}</span><span class="op">${esc(a.op)}</span>`];
@@ -617,26 +755,224 @@ function setupProgram() {
         if (Array.isArray(v.points)) bits.push(`<span class="k">${v.points.length} points</span>`);
       } else field(k, v, k);
     }
-    return `<div class="act">${bits.join("")}</div>`;
+    return `<div class="act" data-a="${ai}">${bits.join("")}</div>`;
   };
   const outs = Object.entries(end.outputs || {});
   const links = outs.map(([k, p]) => app.server && app.runId
     ? `<a href="/api/file?run=${encodeURIComponent(app.runId)}&name=${encodeURIComponent(basename(p))}" download="${esc(basename(p))}">${esc(basename(p))}</a>`
-    : `<a title="${esc(p)}">${esc(k)}: ${esc(basename(p))}</a>`).join("");
-  el.innerHTML = `<h3>Program <span class="hint">${editable ? "edit a number to re-run the executor" : `${plural(prog.length, "operation")}`}</span></h3>` +
-    `<div class="acts">${prog.map(item).join("")}</div>` + (editable ? '<div class="edit-status" id="edit-status"></div>' : "") +
+    : `<a title="${esc(basename(p))}">${esc(k)}: ${esc(basename(p))}</a>`).join("");
+  let params = "";
+  if (app.pt) {
+    const n = app.pt.table.params.length;
+    params = `<h3>Parameters <span class="hint">${pEditable ? `${plural(n, "parameter")}, exact preview` : `${plural(n, "parameter")}, read-only`}</span></h3>` +
+      `<div class="params-panel${pEditable ? "" : " ro"}" id="params-panel">${paramRows(pEditable)}</div>` +
+      (pEditable
+        ? `<div class="param-status" id="param-status">edit a value: the exact part is rebuilt by the local server</div>` +
+          `<div class="param-actions"><button class="btn" id="param-reset" type="button">Reset</button>` +
+          `<button class="btn" id="param-export" type="button">Export edited</button>` +
+          `<label class="ghost-toggle"><input type="checkbox" id="ghost-toggle"${app.ghost ? " checked" : ""}> ghost target</label></div>`
+        : `<div class="param-status ro" id="param-status">to edit, run <code>cadflash ui trace.jsonl</code> on this run</div>`);
+  } else if (canEdit() && prog.length) {
+    params = `<div class="param-actions"><button class="btn" id="param-export" type="button">Export edited</button></div>`;
+  }
+  const rawOpen = !app.pt || app.pt.source !== "trace";
+  el.innerHTML = params +
+    `<details class="raw" id="raw"${rawOpen ? " open" : ""}><summary><h3>${app.pt ? "All numbers" : "Program"} <span class="hint">${editable ? "edit a number to re-run the executor" : plural(prog.length, "operation")}</span></h3></summary>` +
+    `<div class="acts">${prog.map(item).join("")}</div>` + (editable ? '<div class="edit-status" id="edit-status"></div>' : "") + "</details>" +
     (outs.length ? `<div class="outputs">${links}</div>` : "");
   if (editable) {
-    el.querySelectorAll("input").forEach((inp) => inp.addEventListener("input", () => { inp.classList.add("dirty"); scheduleEdit(); }));
+    el.querySelectorAll(".raw input").forEach((inp) => inp.addEventListener("input", () => { inp.classList.add("dirty"); scheduleEdit(); }));
+  }
+  if (pEditable) wireParams(el);
+  const ex = $("param-export");
+  if (ex) ex.addEventListener("click", () => exportEdited());
+  document.querySelector(".side").classList.toggle("has-params", !!app.pt);
+}
+
+function wireParams(el) {
+  for (const row of el.querySelectorAll(".prow")) {
+    const name = row.dataset.name;
+    const [range, num] = row.querySelectorAll("input");
+    const set = (v, from) => {
+      if (!isFinite(v)) return;
+      app.pt.values[name] = v;
+      if (from !== range) range.value = String(v);
+      if (from !== num) num.value = String(+v.toFixed(4));
+      const p = app.pt.table.params.find((q) => q.name === name);
+      row.classList.toggle("out", outsideLimits(p, v));
+      row.classList.toggle("dirty", v !== app.pt.recovered[name]);
+      schedulePreview();
+    };
+    range.addEventListener("input", () => set(parseFloat(range.value), range));
+    num.addEventListener("input", () => set(parseFloat(num.value), num));
+    row.addEventListener("mouseenter", () => setHighlight(name));
+    row.addEventListener("mouseleave", () => setHighlight(null));
+  }
+  $("param-reset").addEventListener("click", resetParams);
+  $("ghost-toggle").addEventListener("change", (e) => { app.ghost = !!e.target.checked; rerender(); });
+}
+
+function rerender() { app.shownKey = ""; show(app.idx, app.phase, true); }
+
+function setHighlight(name) {
+  if (app.highlight === name) return;
+  app.highlight = name;
+  for (const r of $("program").querySelectorAll(".act")) r.classList.toggle("hl", !!name && (app.pt.driven.get(name) || []).includes(Number(r.dataset.a)));
+  if (app.frames[app.idx] && app.frames[app.idx].kind === "end") rerender();
+}
+
+function resetParams() {
+  const pt = app.pt;
+  pt.values = { ...pt.recovered };
+  pt.preview = null;
+  app.editVolume = null;
+  pt.seq++;
+  pt.last = null;
+  clearTimeout(pt.timer);
+  clearTimeout(pt.cleanTimer);
+  app.editGeo = null;
+  setupProgram();
+  rerender();
+}
+
+function setStatus(html, bad = false) {
+  const s = $("param-status");
+  if (!s) return;
+  s.innerHTML = html;
+  s.classList.toggle("bad", bad);
+}
+
+function schedulePreview() {
+  const pt = app.pt;
+  clearTimeout(pt.timer);
+  clearTimeout(pt.cleanTimer);
+  pt.timer = setTimeout(sendPreview, 60);
+}
+
+// fast: the mesh, volume and body count only; the settled request adds the cleanliness report
+// and the per-operation checks (the server answers it from its cache plus those checks)
+function previewBody(pt, fast) {
+  return JSON.stringify({ program: app.built.end.data.program, params: pt.table, values: pt.values, preview: "mesh", fast });
+}
+
+function renderStatus() {
+  const pt = app.pt, L = pt && pt.last;
+  if (!L) return;
+  const cl = L.cleanliness ? cleanlinessLine(L.cleanliness) : app.features.cleanliness && !L.checked ? "cleanliness …" : "";
+  const warn = L.warnings.map((w) => `<div class="warn">${esc(w)}</div>`).join("");
+  setStatus(`volume <b id="edit-volume">${fmtNum(L.volume, 1)}</b> mm³` + (cl ? `  ·  <span id="edit-clean">${esc(cl)}</span>` : "") +
+    `  ·  round trip <b>${ms(L.roundTripMs, 0)}</b> ms (server ${ms(L.serverMs, 0)} ms)` + warn, L.warnings.length > 0);
+}
+
+// the full checks cost a few booleans per operation: ask for them once the edits settle
+async function fetchCleanliness(pt, seq) {
+  if (app.pt !== pt || seq !== pt.seq || pt.inflight) return;
+  try {
+    const r = await fetch("/api/execute", { method: "POST", headers: { "content-type": "application/json" }, body: previewBody(pt, false) });
+    const body = await r.json();
+    if (!r.ok || app.pt !== pt || seq !== pt.seq || !pt.last) return;
+    pt.last.cleanliness = body.cleanliness || null;
+    pt.last.warnings = body.warnings || pt.last.warnings;
+    pt.last.checked = true;
+    pt.checks++;
+    renderStatus();
+  } catch (e) { /* keep the fast status */ }
+}
+
+async function sendPreview() {
+  const pt = app.pt;
+  if (!pt) return;
+  if (pt.inflight) { pt.pending = true; return; }
+  pt.inflight = true;
+  const seq = ++pt.seq, t0 = performance.now();
+  try {
+    const r = await fetch("/api/execute", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: previewBody(pt, true),
+    });
+    const body = await r.json();
+    const t1 = performance.now();
+    if (app.pt !== pt || seq !== pt.seq) return;
+    if (!r.ok) { pt.errors++; setStatus(esc(body.error || `server error ${r.status}`), true); return; }
+    if (body.kind === "voxels") {  // the server has no exact kernel: show its voxel answer as an M1 edit
+      showVoxelEdit(body);
+      setStatus(esc((body.warnings || []).join("; ")), true);
+      return;
+    }
+    const m = decodeMesh(body.mesh);
+    app.editGeo = m && m.nFaces ? meshGeometry(m.vertices, m.faces) : EMPTY_GEO;
+    app.editBounds = m && m.nFaces ? meshBounds(m.vertices) : null;
+    const t2 = performance.now();
+    app.editVolume = body.volume_mm3;
+    app.edited = null;
+    app.editSource = "params";
+    pt.preview = body;
+    pt.count++;
+    rerender();
+    await afterRender();
+    const rt = performance.now() - t0;
+    pt.last = { volume: body.volume_mm3, serverMs: body.ms, roundTripMs: rt, warnings: body.warnings || [], faces: m ? m.nFaces : 0,
+      cleanliness: body.cleanliness || null, fetchMs: t1 - t0, geometryMs: t2 - t1, drawMs: performance.now() - t2 };
+    pt.parts.push([t1 - t0, t2 - t1, performance.now() - t2, body.ms]);
+    pt.times.push(rt);
+    renderStatus();
+    clearTimeout(pt.cleanTimer);
+    pt.cleanTimer = setTimeout(() => fetchCleanliness(pt, seq), 350);
+  } catch (e) {
+    if (app.pt === pt && seq === pt.seq) setStatus(esc(String(e)), true);
+  } finally {
+    pt.inflight = false;
+    if (pt.pending && app.pt === pt) { pt.pending = false; sendPreview(); }
   }
 }
 
-let editTimer = null;
-function scheduleEdit() { clearTimeout(editTimer); editTimer = setTimeout(runEdit, 220); }
+// a parameter table built by the server for a trace that carries none (needs cadflash.track_a.params)
+async function fetchServerTable() {
+  const end = app.built.end ? app.built.end.data : null;
+  if (!end || !Array.isArray(end.program) || !end.program.length) return;
+  const built = app.built;
+  try {
+    const r = await fetch("/api/execute", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ program: end.program, preview: "mesh" }),
+    });
+    if (!r.ok || app.built !== built) return;
+    const body = await r.json();
+    const t = paramTable({ params: body.params });
+    if (t && app.built === built && !app.pt) { initParams(t, "server"); setupProgram(); }
+  } catch (e) { /* the raw grid stays */ }
+}
 
-async function runEdit() {
+async function exportEdited() {
+  const end = app.built.end.data;
+  const btn = $("param-export");
+  const body = app.pt && app.editSource !== "raw" ? { program: end.program, params: app.pt.table, values: app.pt.values } : { program: rawProgram() };
+  btn.disabled = true;
+  try {
+    const r = await fetch("/api/export", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    if (!r.ok) {
+      let msg = `export failed: server error ${r.status}`;
+      try { const j = await r.json(); msg = `export failed: ${j.error || msg}`; } catch (e) { /* not JSON */ }
+      if (app.pt) setStatus(esc(msg), true); else toast(msg);
+      return;
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = "cadflash-edited.zip";
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    app.lastExport = { bytes: blob.size, files: (r.headers.get("x-cadflash-files") || "").split(",").filter(Boolean) };
+  } catch (e) {
+    toast(String(e));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function rawProgram() {
   const prog = JSON.parse(JSON.stringify(app.built.end.data.program));
-  for (const inp of $("program").querySelectorAll("input")) {
+  for (const inp of $("program").querySelectorAll(".raw input")) {
     const v = parseFloat(inp.value);
     if (!isFinite(v)) continue;
     let o = prog[Number(inp.dataset.a)].params;
@@ -644,9 +980,59 @@ async function runEdit() {
     for (const k of path.slice(0, -1)) o = o[k];
     o[path[path.length - 1]] = v;
   }
+  return prog;
+}
+
+// raw edit of a run without a voxel target: the exact kernel preview
+async function runEditExact(prog, seq, status, t0) {
+  try {
+    const r = await fetch("/api/execute", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ program: prog, preview: "mesh" }),
+    });
+    const body = await r.json();
+    if (seq !== app.editSeq) return;
+    if (!r.ok) { status.textContent = body.error || `error ${r.status}`; status.style.color = "var(--miss)"; return; }
+    const m = decodeMesh(body.mesh);
+    app.editGeo = m && m.nFaces ? meshGeometry(m.vertices, m.faces) : EMPTY_GEO;
+    app.editVolume = body.volume_mm3;
+    app.edited = null;
+    app.editSource = "raw";
+    rerender();
+    status.style.color = (body.warnings || []).length ? "var(--miss)" : "";
+    status.innerHTML = `edited: volume <b>${fmtNum(body.volume_mm3, 1)}</b> mm³, round trip ${ms(performance.now() - t0, 0)} ms` +
+      (body.warnings || []).map((w) => `<div>${esc(w)}</div>`).join("");
+  } catch (e) {
+    if (seq === app.editSeq) { status.textContent = String(e); status.style.color = "var(--miss)"; }
+  }
+}
+
+let editTimer = null;
+function scheduleEdit() { clearTimeout(editTimer); editTimer = setTimeout(runEdit, 220); }
+
+function showVoxelEdit(body) {
+  const v = decodeVoxels(body);
+  const tg = app.a.target ? app.a.target.grid : null;
+  const n = v.grid.length, missing = new Uint8Array(n), extra = new Uint8Array(n);
+  let inter = 0, uni = 0;
+  for (let k = 0; k < n; k++) {
+    const a = v.grid[k], b = tg ? tg[k] : 0;
+    inter += a & b; uni += a | b;
+    missing[k] = b & (a ^ 1); extra[k] = a & (b ^ 1);
+  }
+  app.edited = { key: body, grid: v.grid, missing, extra, iou: uni ? inter / uni : 0, count: v.count };
+  app.editSource = "raw";
+  app.editGeo = null;
+  rerender();
+  return app.edited;
+}
+
+async function runEdit() {
+  const prog = rawProgram();
   const meta = app.a.meta, seq = ++app.editSeq;
   const status = $("edit-status");
   const t0 = performance.now();
+  if (!meta) return runEditExact(prog, seq, status, t0);
   try {
     const r = await fetch("/api/execute", {
       method: "POST", headers: { "content-type": "application/json" },
@@ -655,20 +1041,9 @@ async function runEdit() {
     const body = await r.json();
     if (seq !== app.editSeq) return;
     if (!r.ok) { status.textContent = body.error || body.detail || `error ${r.status}`; status.style.color = "var(--miss)"; return; }
-    const v = decodeVoxels(body);
-    const tg = app.a.target ? app.a.target.grid : null;
-    const n = v.grid.length, missing = new Uint8Array(n), extra = new Uint8Array(n);
-    let inter = 0, uni = 0;
-    for (let k = 0; k < n; k++) {
-      const a = v.grid[k], b = tg ? tg[k] : 0;
-      inter += a & b; uni += a | b;
-      missing[k] = b & (a ^ 1); extra[k] = a & (b ^ 1);
-    }
-    app.edited = { key: body, grid: v.grid, missing, extra, iou: uni ? inter / uni : 0 };
+    const E = showVoxelEdit(body);
     status.style.color = "";
-    status.innerHTML = `edited: IoU <b>${app.edited.iou.toFixed(4)}</b> vs target, ${thousands(v.count)} voxels, round trip ${ms(performance.now() - t0, 0)} ms`;
-    app.shownKey = "";
-    show(app.idx, app.phase, true);
+    status.innerHTML = `edited: IoU <b>${E.iou.toFixed(4)}</b> vs target, ${thousands(E.count)} voxels, round trip ${ms(performance.now() - t0, 0)} ms`;
   } catch (e) {
     if (seq === app.editSeq) { status.textContent = String(e); status.style.color = "var(--miss)"; }
   }
@@ -680,6 +1055,10 @@ async function load(text, name, opts = {}) {
   app.ready = false;
   app.error = null;
   app.edited = null;
+  app.editGeo = null;
+  app.editVolume = null;
+  app.highlight = null;
+  app.pt = null;
   try {
     const { events } = parseTrace(text);
     if (!events.length) throw new Error(`no events in ${name}`);
@@ -702,12 +1081,15 @@ async function load(text, name, opts = {}) {
     setupHeader();
     setupTiming();
     setupSummary();
+    if (app.track === "a" && built.end) initParams(paramTable(built.end.data), "trace");
+    setupResult();
     setupProgram();
     $("outputs-btn").hidden = true;
     app.shownKey = "";
     app.time = 0;
     show(0, 4, true);
     await afterRender();
+    if (canEdit() && built.end && !app.pt && app.features.params) await fetchServerTable();
     app.ready = true;
     if (opts.autoplay) play();
   } catch (e) {
@@ -813,6 +1195,13 @@ const hook = {
   setTheme(name) { theme.set(name); app.shownKey = ""; if (app.frames.length) show(app.idx, app.phase, true); return afterRender(); },
   measureFps(ms = 2000) { const v = currentViews(); return v && app.track === "a" ? measureFps([v.target, v.rebuild], ms) : Promise.resolve(null); },
   get internals() { return app; },
+  params() {
+    const pt = app.pt;
+    if (!pt) return null;
+    return { source: pt.source, names: pt.table.params.map((p) => p.name), values: { ...pt.values }, recovered: { ...pt.recovered },
+      previews: pt.count, checks: pt.checks, errors: pt.errors, last: pt.last, roundTrips: pt.times.slice(), parts: pt.parts.slice(), editable: !!document.querySelector("#params-panel:not(.ro)") };
+  },
+  get lastExport() { return app.lastExport || null; },
   info() {
     return { name: app.name, runId: app.runId, track: app.track, steps: app.frames.filter((f) => f.kind === "step").length,
       timing: app.timing, finalMesh: !!(app.a && app.a.fmesh), targetMesh: !!(app.a && app.a.tmesh) };
@@ -839,7 +1228,7 @@ async function boot() {
     let health = null;
     try {
       const h = await fetch("/api/health", { cache: "no-store" });
-      if (h.ok) { health = await h.json(); app.server = !!health.ok; }
+      if (h.ok) { health = await h.json(); app.server = !!health.ok; app.features = health.features || {}; }
     } catch (e) { app.server = false; }
     document.body.classList.toggle("server", app.server);
     if (app.server && health.trace) {

@@ -26,8 +26,8 @@ import numpy as np
 from .executor import grid_frame
 
 __all__ = ["voxelize_mesh", "winding_numbers", "grid_to_blocky_mesh", "mesh_frame", "mesh_payload",
-           "decode_mesh_payload", "cap_holes", "boundary_loops",
-           "MESH_ENCODING", "VOXELIZE_MODES"]
+           "decode_mesh_payload", "cap_holes", "boundary_loops", "thinnest_wall_estimate", "resolution_for_wall",
+           "RES_LADDER", "MESH_ENCODING", "VOXELIZE_MODES"]
 
 # Every voxel is sampled at its centre plus this tiny offset (voxel units), for rays along any axis,
 # so the three ray directions agree on centres that lie exactly on an axis-aligned face, and rays
@@ -37,6 +37,7 @@ _NUDGE3 = (1.234567e-4, 2.718281e-4, 1.414213e-4)
 _PLANE = {2: (0, 1), 0: (1, 2), 1: (0, 2)}
 VOXELIZE_MODES = ("auto", "fast", "robust")
 MESH_ENCODING = "f32-u32-b64"
+RES_LADDER = (64, 96, 128, 160)  # resolutions of ``--res auto`` (plan M2, package C)
 
 
 def mesh_frame(mesh, res: int = 64, pad: int = 2):
@@ -444,3 +445,105 @@ def grid_to_blocky_mesh(grid, origin, pitch):
     verts = origin + np.concatenate(verts_all) * pitch
     faces = np.concatenate(faces_all).astype(np.int64)
     return trimesh.Trimesh(vertices=verts, faces=faces, process=True)
+
+
+# ------------------------------------------------------------------ resolution from the part (M2)
+
+def _point_in_triangles_2d(pts: np.ndarray, tri: np.ndarray, chunk: int = 2_000_000) -> np.ndarray:
+    """For 2D points (P, 2) and triangles (T, 3, 2): bool (P,), point strictly inside any triangle."""
+    out = np.zeros(len(pts), bool)
+    if len(pts) == 0 or len(tri) == 0:
+        return out
+    step = max(1, chunk // len(tri))
+    a, b, c = tri[None, :, 0], tri[None, :, 1], tri[None, :, 2]
+    for s0 in range(0, len(pts), step):
+        p = pts[s0:s0 + step, None, :]
+        d1 = (b[..., 0] - a[..., 0]) * (p[..., 1] - a[..., 1]) - (b[..., 1] - a[..., 1]) * (p[..., 0] - a[..., 0])
+        d2 = (c[..., 0] - b[..., 0]) * (p[..., 1] - b[..., 1]) - (c[..., 1] - b[..., 1]) * (p[..., 0] - b[..., 0])
+        d3 = (a[..., 0] - c[..., 0]) * (p[..., 1] - c[..., 1]) - (a[..., 1] - c[..., 1]) * (p[..., 0] - c[..., 0])
+        inside = ((d1 > 0) & (d2 > 0) & (d3 > 0)) | ((d1 < 0) & (d2 < 0) & (d3 < 0))
+        out[s0:s0 + step] = inside.any(axis=1)
+    return out
+
+
+def thinnest_wall_estimate(mesh, plane_deg: float = 1.0, min_area_frac: float = 1e-4,
+                           max_samples: int = 4000) -> float | None:
+    """Smallest distance (mm) between two parallel, opposite-facing, axis-aligned faces of ``mesh``
+    whose projections overlap: a wall (outward normals pointing away from each other) or a gap
+    (pointing toward each other). ``None`` when there is no such pair.
+
+    Faces within ``plane_deg`` of an axis are grouped by axis, normal sign and offset (tolerance
+    1e-4 of the diagonal); groups under ``min_area_frac`` of the surface are ignored. Pairs are
+    tested in order of distance; a pair counts when a sample point (triangle centroids and three
+    interior points per triangle, at most ``max_samples``) of one group lies inside the projection
+    of the other. Used by ``--res auto`` when the search package's ``mesh_hints.thinnest_wall`` is
+    not available."""
+    v = np.asarray(mesh.vertices, dtype=np.float64).reshape(-1, 3)
+    f = np.asarray(mesh.faces, dtype=np.int64).reshape(-1, 3)
+    if len(f) == 0:
+        return None
+    t = v[f]
+    cr = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+    a2 = np.linalg.norm(cr, axis=1)
+    ok = a2 > 0
+    n = cr / np.where(ok, a2, 1.0)[:, None]
+    area = 0.5 * a2
+    total = float(area.sum())
+    if total <= 0:
+        return None
+    lo, hi = v.min(0), v.max(0)
+    diag = float(np.linalg.norm(hi - lo)) or 1.0
+    tol = 1e-4 * diag
+    cos_p = np.cos(np.radians(plane_deg))
+    bary = np.array([[1 / 3, 1 / 3, 1 / 3], [0.6, 0.2, 0.2], [0.2, 0.6, 0.2], [0.2, 0.2, 0.6]])
+    rng = np.random.default_rng(0)
+    groups = []  # (axis, sign, offset, tri2d, samples2d)
+    for ax in range(3):
+        u, w = [k for k in range(3) if k != ax]
+        for sign in (1.0, -1.0):
+            m = np.flatnonzero(ok & (n[:, ax] * sign >= cos_p))
+            if len(m) == 0:
+                continue
+            off = t[m, :, ax].mean(axis=1)
+            o = np.argsort(off)
+            off, m = off[o], m[o]
+            cuts = np.flatnonzero(np.diff(off) > tol) + 1
+            for idx in np.split(np.arange(len(m)), cuts):
+                fm = m[idx]
+                ga = float(area[fm].sum())
+                if ga < min_area_frac * total:
+                    continue
+                tri2 = t[fm][:, :, [u, w]]
+                smp = np.einsum("kj,tjd->tkd", bary, tri2).reshape(-1, 2)
+                if len(smp) > max_samples:
+                    smp = smp[rng.choice(len(smp), max_samples, replace=False)]
+                offset = float((off[idx] * area[fm]).sum() / ga)
+                groups.append((ax, sign, offset, tri2, smp, tri2.reshape(-1, 2).min(0), tri2.reshape(-1, 2).max(0)))
+    pairs = []
+    for i, (ax, sg, o1, _, _, lo1, hi1) in enumerate(groups):
+        for j, (ax2, sg2, o2, _, _, lo2, hi2) in enumerate(groups):
+            if ax2 != ax or sg2 != -sg or o2 <= o1 + tol:
+                continue
+            # i below j: a wall when i faces down (-) and j up (+); a gap when i faces up and j down
+            if np.any(np.minimum(hi1, hi2) - np.maximum(lo1, lo2) <= tol):
+                continue
+            pairs.append((o2 - o1, i, j))
+    for d, i, j in sorted(pairs):
+        gi, gj = groups[i], groups[j]
+        if _point_in_triangles_2d(gi[4], gj[3]).any() or _point_in_triangles_2d(gj[4], gi[3]).any():
+            return float(d)
+    return None
+
+
+def resolution_for_wall(wall: float | None, bounds, ladder=RES_LADDER, voxels: float = 2.0, pad: int = 2) -> int:
+    """Smallest resolution of ``ladder`` at which ``wall`` (mm) spans at least ``voxels`` voxels of
+    the frame of ``voxelize_mesh`` (pitch = longest side / (res - 2 pad)); the largest one when none
+    does; the first one when ``wall`` is ``None``."""
+    if wall is None or wall <= 0:
+        return int(ladder[0])
+    b = np.asarray(bounds, dtype=np.float64)
+    size = float(np.max(b[1] - b[0]))
+    for r in ladder:
+        if wall >= voxels * size / (r - 2 * pad) - 1e-9:
+            return int(r)
+    return int(ladder[-1])

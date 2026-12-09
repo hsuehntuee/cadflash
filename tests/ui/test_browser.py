@@ -8,6 +8,8 @@ import pytest
 
 pytest.importorskip("playwright")
 
+pytestmark = pytest.mark.browser
+
 READY_MS = 20000
 REBUILD = "#view-rebuild canvas.gl"
 
@@ -118,7 +120,9 @@ def test_edit_a_parameter_reruns_the_executor(trace_a, live_server, page_watch):
     w = page_watch()
     open_served(w, srv)
     w.page.evaluate("__cadflash.goto(__cadflash.frames - 1)")
-    inputs = w.page.locator("#program input")
+    if w.page.locator("#raw").get_attribute("open") is None:  # the run has a parameter table: open 'all numbers'
+        w.page.click("#raw > summary")
+    inputs = w.page.locator("#program .raw input")
     assert inputs.count() > 0
     first = inputs.first
     first.fill(str(float(first.input_value()) + 3.0))

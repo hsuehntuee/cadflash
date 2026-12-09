@@ -195,3 +195,29 @@ def test_execute_window_equals_slice(ex):
     for w in [(slice(0, 64), slice(0, 64), slice(0, 64)), (slice(5, 20), slice(40, 60), slice(10, 30)),
               (slice(30, 31), slice(0, 64), slice(33, 34))]:
         assert np.array_equal(ex.execute_window(prog, w), full[w])
+
+
+def test_64_point_rounded_polygon_matches_the_kernel():
+    """M2: polygons up to 64 points; corner_r is the opening in the executor and in the kernel."""
+    pytest.importorskip("manifold3d")
+    import math
+
+    from cadflash.track_a.generator import program_bounds
+    from cadflash.track_a.mesh_kernel import program_to_trimesh
+    from cadflash.track_a.metrics import iou
+    from cadflash.track_a.voxelize import voxelize_mesh
+
+    gear = [[round((40.0 if k % 2 == 0 else 33.0) * math.cos(2 * math.pi * k / 64), 4),
+             round((40.0 if k % 2 == 0 else 33.0) * math.sin(2 * math.pi * k / 64), 4)] for k in range(64)]
+    prog = [Action("extrude", {"plane": "XZ", "profile": {"type": "polygon", "points": gear, "corner_r": 1.0},
+                               "z0": -4, "z1": 6, "mode": "add"}),
+            Action("hole", {"plane": "XZ", "cx": 0, "cy": 0, "r": 10.0})]
+    for a in prog:
+        REGISTRY.validate(a)
+    mesh = program_to_trimesh(prog)
+    shape, origin, pitch = grid_frame(*program_bounds(prog), res=96)
+    for off in (np.zeros(3), np.array([0.318, 0.272, 0.141])):
+        o = origin + off * pitch
+        target = VoxelExecutor(shape, o, pitch).execute(prog)
+        grid, _, _ = voxelize_mesh(mesh, origin=o, pitch=pitch, shape=shape)
+        assert iou(grid, target) >= 0.99

@@ -175,12 +175,15 @@ def test_polygon_limits_in_the_dsl():
     th = np.linspace(0, 2 * np.pi, 12, endpoint=False)
     star = np.c_[np.cos(th), np.sin(th)] * np.where(np.arange(12) % 2, 3.0, 8.0)[:, None]
     REGISTRY.validate(ext("XY", {"type": "polygon", "points": star.tolist()}, 0, 1))  # concave, 12 points
-    th = np.linspace(0, 2 * np.pi, 17, endpoint=False)
-    p17 = (np.c_[np.cos(th), np.sin(th)] * 5).tolist()
-    with pytest.raises(ValueError, match="3..16"):
-        REGISTRY.validate(ext("XY", {"type": "polygon", "points": p17}, 0, 1))
-    th = np.linspace(0, 2 * np.pi, 16, endpoint=False)
-    REGISTRY.validate(ext("XY", {"type": "polygon", "points": (np.c_[np.cos(th), np.sin(th)] * 5).tolist()}, 0, 1))
+    from cadflash.track_a.ops import POLYGON_MAX_POINTS  # 16 in M1, 64 in M2 (decision 0024)
+
+    n = POLYGON_MAX_POINTS
+    th = np.linspace(0, 2 * np.pi, n + 1, endpoint=False)
+    too_many = (np.c_[np.cos(th), np.sin(th)] * 50).tolist()
+    with pytest.raises(ValueError, match=f"3..{n}"):
+        REGISTRY.validate(ext("XY", {"type": "polygon", "points": too_many}, 0, 1))
+    th = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    REGISTRY.validate(ext("XY", {"type": "polygon", "points": (np.c_[np.cos(th), np.sin(th)] * 50).tolist()}, 0, 1))
     bow = [[0, 0], [4, 4], [4, 0], [0, 4]]
     with pytest.raises(ValueError):
         REGISTRY.validate(ext("XY", {"type": "polygon", "points": bow}, 0, 1))

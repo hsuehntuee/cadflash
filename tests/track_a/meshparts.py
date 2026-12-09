@@ -16,7 +16,7 @@ import math
 
 import numpy as np
 
-__all__ = ["FIXTURES", "build", "write_fixture", "to_trimesh"]
+__all__ = ["FIXTURES", "FIXTURES_M2", "build", "write_fixture", "to_trimesh"]
 
 SEG_SMALL = 48
 SEG_LARGE = 64
@@ -133,6 +133,49 @@ def counterbore_block():
     return block - _cyl_z(20, 20, 3, -1, 17, SEG_LARGE) - _cyl_z(20, 20, 6, 11, 17, SEG_LARGE)
 
 
+def open_box():
+    """Thin-walled open box (an enclosure without its lid): 100 x 70 x 26 mm outside, 1.6 mm walls
+    and floor. Ideal: block + pocket."""
+    import manifold3d as m
+
+    t = 1.6
+    return m.Manifold.cube([100, 70, 26]) - m.Manifold.cube([100 - 2 * t, 70 - 2 * t, 26]).translate([t, t, t])
+
+
+def pocket_plate():
+    """114 x 70 x 6 mm plate with a 60 x 36 mm pocket 3 mm deep and four r = 2.5 through holes.
+    Ideal: plate + pocket + 4 holes."""
+    import manifold3d as m
+
+    plate = m.Manifold.cube([114, 70, 6])
+    plate -= m.Manifold.cube([60, 36, 3]).translate([27, 17, 3.0])
+    for x, y in [(8, 8), (106, 8), (8, 62), (106, 62)]:
+        plate -= _cyl_z(x, y, 2.5, -1, 7)
+    return plate
+
+
+def cross_holes():
+    """Block 50 x 40 x 30 with three crossing through holes (one per axis), as the M1 probe
+    ``cross_drilled_block``. Ideal: block + 3 holes."""
+    import manifold3d as m
+
+    body = m.Manifold.cube([50, 40, 30])
+    body -= _cyl_z(25, 20, 8, -1, 31, SEG_LARGE)
+    body -= m.Manifold.cylinder(52, 5, 5, SEG_SMALL).rotate([0, 90, 0]).translate([-1, 20, 15])
+    body -= m.Manifold.cylinder(42, 4, 4, SEG_SMALL).rotate([-90, 0, 0]).translate([25, -1, 15])
+    return body
+
+
+def hex_standoff():
+    """Hexagonal prism (across flats 20 mm, 30 mm tall) with a through bore r = 4: the sides at
+    60 degrees are line hints, not axis planes. Ideal: hexagon + hole."""
+    import manifold3d as m
+
+    R = 10.0 / math.cos(math.pi / 6)
+    pts = [[R * math.cos(math.pi / 6 + k * math.pi / 3), R * math.sin(math.pi / 6 + k * math.pi / 3)] for k in range(6)]
+    return _poly_extrude(pts, 0, 30) - _cyl_z(0, 0, 4, -1, 31, SEG_LARGE)
+
+
 FIXTURES = {
     "bracket": (bracket, 7, "plate + rib + 4 Z holes r=3 + 1 X hole r=8"),
     "l_bracket": (l_bracket, 4, "concave 6-pt body + 2 Z holes + 1 Y hole"),
@@ -144,9 +187,18 @@ FIXTURES = {
     "counterbore_block": (counterbore_block, 3, "block + through hole r=3 + counterbore r=6 depth 5"),
 }
 
+# M2 parts (thin walls, crossing holes, angled faces); kept apart so the M1 fixture tables stay as
+# they were measured
+FIXTURES_M2 = {
+    "open_box": (open_box, 2, "100 x 70 x 26 box, 1.6 mm walls: block + pocket"),
+    "pocket_plate": (pocket_plate, 6, "114 x 70 x 6 plate + 60 x 36 x 3 pocket + 4 holes r=2.5"),
+    "cross_holes": (cross_holes, 4, "block + 3 crossing through holes"),
+    "hex_standoff": (hex_standoff, 2, "hexagon 20 mm across flats + bore"),
+}
+
 
 def build(name: str):
-    return to_trimesh(FIXTURES[name][0]())
+    return to_trimesh((FIXTURES.get(name) or FIXTURES_M2[name])[0]())
 
 
 def write_fixture(name: str, path) -> str:

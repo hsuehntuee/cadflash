@@ -6,18 +6,40 @@ Endpoints:
     GET  /api/trace      the trace given on the command line, with ``final_mesh`` injected
     POST /api/run        ``?kind=mesh|image&name=<file>``, raw file bytes as body: runs the pipeline
                          in ``<out>/ui-runs/<id>/`` and returns the trace as NDJSON
-    POST /api/execute    ``{program, shape, origin, pitch}`` -> ``voxels`` payload of the program
+    POST /api/execute    ``{program, shape, origin, pitch}`` -> ``voxels`` payload of the program; with
+                         ``params``/``values`` the parameter table is applied first, with
+                         ``preview: "mesh"`` the answer is the exact kernel mesh (contract K10)
+    POST /api/export     ``{program, params?, values?, formats?}`` -> one zip of the (edited) part
     GET  /api/file       ``?run=<id>&name=<file>``: an output file of an uploaded run
 """
 # no `from __future__ import annotations`: FastAPI resolves the Request annotation at runtime
 
+import json
 import math
 import re
 import secrets
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
+from .editing import (
+    MAX_PROGRAM,
+    BadRequest,
+    apply_table,
+    build_table,
+    check_program,
+    check_table,
+    check_values,
+    cleanliness_of,
+    export_zip,
+    features,
+    limit_violations,
+    mesh_preview,
+    ops_without_effect,
+    preview_warnings,
+    validate_actions,
+)
 from .meshcodec import trace_text_for_viewer
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -26,16 +48,12 @@ MAX_UPLOAD = 64 * 1024 * 1024
 MESH_EXT = (".stl", ".obj", ".ply", ".3mf")
 IMAGE_EXT = (".png", ".jpg", ".jpeg")
 MAX_GRID = 256
-MAX_PROGRAM = 256
 FAVICON = (b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#ffb020" '
            b'd="M13.5 2 5 13.2h6.1L9.8 22l9.2-12.4h-6.3L13.5 2Z"/></svg>')
 _RUN_ID = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
 
-__all__ = ["create_app", "serve", "STATIC", "safe_upload_name", "MAX_UPLOAD"]
-
-
-class BadRequest(ValueError):
-    pass
+__all__ = ["create_app", "serve", "STATIC", "safe_upload_name", "execute_program", "MAX_UPLOAD", "MAX_PROGRAM",
+           "BadRequest"]
 
 
 def safe_upload_name(name: str, kind: str) -> str:
@@ -76,36 +94,115 @@ def _vec3(x, what: str, integer: bool = False) -> list:
     return out
 
 
-def execute_program(body) -> dict:
-    """Run a Track A program on the voxel executor; raises BadRequest on invalid input."""
-    from ..core.dsl import Action
+class _Lru:
+    """A small thread-safe LRU of exact previews keyed by the program (the viewer re-asks for the
+    program it just previewed when it wants the cleanliness report)."""
+
+    def __init__(self, n: int = 16):
+        self.n, self.d, self.lock = n, OrderedDict(), threading.Lock()
+
+    def get(self, k):
+        with self.lock:
+            v = self.d.get(k)
+            if v is not None:
+                self.d.move_to_end(k)
+            return v
+
+    def put(self, k, v):
+        with self.lock:
+            self.d[k] = v
+            self.d.move_to_end(k)
+            while len(self.d) > self.n:
+                self.d.popitem(last=False)
+
+
+_PREVIEWS = _Lru()
+
+
+def _execute_voxels(actions, body, extra: dict | None = None) -> dict:
     from ..core.events import voxels_payload
     from ..track_a.executor import VoxelExecutor
-    from ..track_a.ops import REGISTRY
 
-    if not isinstance(body, dict):
-        raise BadRequest("body must be a JSON object")
-    program = body.get("program")
-    if not isinstance(program, list) or len(program) > MAX_PROGRAM:
-        raise BadRequest(f"program must be a list of at most {MAX_PROGRAM} actions")
     shape = _vec3(body.get("shape"), "shape", integer=True)
     origin = _vec3(body.get("origin"), "origin")
     pitch = body.get("pitch")
     if isinstance(pitch, bool) or not isinstance(pitch, (int, float)) or not math.isfinite(pitch) or pitch <= 0:
         raise BadRequest("pitch must be a positive number")
-    actions = []
-    for i, d in enumerate(program):
-        try:
-            a = Action.from_dict(d)
-            REGISTRY.validate(a)
-        except (ValueError, TypeError, KeyError) as e:
-            raise BadRequest(f"action {i}: {e}") from None
-        actions.append(a)
     try:
         grid = VoxelExecutor(shape, origin, float(pitch)).execute(actions)
     except (ValueError, TypeError, KeyError, IndexError) as e:
         raise BadRequest(f"program failed: {e}") from None
-    return voxels_payload(grid, origin, float(pitch))
+    out = voxels_payload(grid, origin, float(pitch))
+    if extra:
+        out.update(extra)
+    return out
+
+
+def execute_program(body) -> dict:
+    """``POST /api/execute`` (contract K10).
+
+    M1 body ``{program, shape, origin, pitch}`` -> the voxel payload of the program. Optional keys:
+    ``params`` (a parameter table) and ``values`` (``{name: number}``) are applied first;
+    ``preview: "mesh"`` answers ``{mesh, volume_mm3, cleanliness, warnings, ms, program}`` from the
+    exact kernel (and ``params``, a table built by the server, when none was sent and the table
+    builder is installed). ``fast: true`` skips the checks that cost one or more booleans per
+    operation (the cleanliness report and "no longer changes the solid"); the viewer previews with
+    it while the user edits and asks again without it once the edit has settled (the mesh is then
+    served from a small cache). Raises BadRequest on invalid input."""
+    t0 = time.perf_counter()
+    if not isinstance(body, dict):
+        raise BadRequest("body must be a JSON object")
+    program = check_program(body.get("program"))
+    preview = body.get("preview", "voxels")
+    if preview not in ("voxels", "mesh"):
+        raise BadRequest("preview must be 'voxels' or 'mesh'")
+    fast = body.get("fast", False)
+    if not isinstance(fast, bool):
+        raise BadRequest("fast must be true or false")
+    table = check_table(body["params"]) if body.get("params") is not None else None
+    values = check_values(body.get("values"), table)
+    warnings: list[str] = []
+    edited = table is not None
+    if edited:
+        warnings += limit_violations(table, values)
+        program = apply_table(program, table, values, enforce_limits=False)
+    actions = validate_actions(program)
+    if preview == "mesh":
+        from ..track_a.mesh_kernel import HAVE_MANIFOLD
+
+        if HAVE_MANIFOLD:
+            prog_out = [a.to_dict() for a in actions]
+            key = json.dumps(prog_out, sort_keys=True, separators=(",", ":"))
+            entry = _PREVIEWS.get(key)
+            if entry is None:
+                try:
+                    entry = {"prev": mesh_preview(actions)}
+                except (ValueError, KeyError, IndexError) as e:
+                    raise BadRequest(f"program failed: {e}") from None
+                _PREVIEWS.put(key, entry)
+            prev = entry["prev"]
+            clean, no_effect = None, None
+            if not fast:
+                if "clean" not in entry:
+                    entry["no_effect"] = ops_without_effect(actions)
+                    entry["clean"] = cleanliness_of(prog_out)
+                clean, no_effect = entry["clean"], entry["no_effect"]
+            warnings += preview_warnings(actions, prev, no_effect)
+            out = {"kind": "mesh-preview", "mesh": prev["mesh"], "volume_mm3": prev["volume_mm3"],
+                   "bodies": prev["bodies"], "cleanliness": clean, "warnings": warnings, "program": prog_out}
+            if table is None:
+                built = build_table(prog_out)
+                if built is not None:
+                    out["params"] = built
+            out["kernel_ms"] = prev["ms"]
+            out["checked"] = not fast
+            out["ms"] = (time.perf_counter() - t0) * 1000
+            return out
+        warnings.append("manifold3d is not installed: showing the voxel preview (pip install cadflash[mesh])")
+    if edited or preview == "mesh":
+        return _execute_voxels(actions, body, {"warnings": warnings, "program": [a.to_dict() for a in actions],
+                                               "ms": (time.perf_counter() - t0) * 1000})
+    return _execute_voxels(actions, body)
 
 
 def _run_pipeline(kind: str, path: Path, run_dir: Path) -> None:
@@ -129,6 +226,7 @@ def create_app(trace_path: str | Path | None = None, out_dir: str | Path = "cadf
     app.state.trace_path = Path(trace_path) if trace_path else None
     app.state.out_dir = Path(out_dir)
     run_lock = threading.Lock()
+    feats = features()
 
     def runs_dir() -> Path:
         return app.state.out_dir / "ui-runs"
@@ -150,7 +248,7 @@ def create_app(trace_path: str | Path | None = None, out_dir: str | Path = "cadf
     @app.get("/api/health")
     def health():
         p = app.state.trace_path
-        return {"ok": True, "trace": str(p) if p else None, "upload_limit": max_upload}
+        return {"ok": True, "trace": str(p) if p else None, "upload_limit": max_upload, "features": feats}
 
     @app.get("/api/trace")
     def trace():
@@ -201,9 +299,27 @@ def create_app(trace_path: str | Path | None = None, out_dir: str | Path = "cadf
         except Exception:
             return err(400, "body must be JSON")
         try:
-            return await run_in_threadpool(execute_program, body)
+            return JSONResponse(await run_in_threadpool(execute_program, body), headers={"cache-control": "no-store"})
         except BadRequest as e:
             return err(400, str(e))
+
+    @app.post("/api/export")
+    async def export(request: Request):
+        try:
+            body = await request.json()
+        except Exception:
+            return err(400, "body must be JSON")
+        try:
+            data, names, logs = await run_in_threadpool(export_zip, body, app.state.out_dir)
+        except BadRequest as e:
+            return err(400, str(e))
+        headers = {"content-disposition": 'attachment; filename="cadflash-edited.zip"', "cache-control": "no-store",
+                   "x-cadflash-files": ",".join(names)}
+        warn = [m for m in logs if m.startswith("warning")]
+        if warn:  # header values must be latin-1 and on one line
+            text = " ".join(" | ".join(warn).split())[:500]
+            headers["x-cadflash-warnings"] = text.encode("ascii", "replace").decode("ascii")
+        return Response(data, media_type="application/zip", headers=headers)
 
     @app.get("/api/file")
     def file(run: str = "", name: str = ""):

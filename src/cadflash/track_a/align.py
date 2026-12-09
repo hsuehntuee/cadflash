@@ -23,6 +23,10 @@ Method
    ``min_planar_frac`` (30 %) of the area lies on the three frame axes, the minimum-volume oriented
    bounding box is used instead (``info["method"] == "obb"``, with a warning).
 
+6. Optional, after alignment: :func:`canonical_pose` relabels the axes by a geometry-only rule
+   (longest side on X, shortest on Z, material toward the low end), so a rotated copy of a part
+   lands in the same frame as the part itself (plan M2, package C).
+
 ``info`` has ``method``, ``planar_area_frac``, ``angle_deg`` (rotation angle of ``R``), ``noise_deg``,
 ``ms`` and, when relevant, ``warning`` and ``second_dir_concentration``.
 """
@@ -34,7 +38,8 @@ import time
 
 import numpy as np
 
-__all__ = ["align_mesh", "apply_rotation", "face_normals_areas", "rotation_angle_deg", "PROPER_RELABELINGS"]
+__all__ = ["align_mesh", "apply_rotation", "face_normals_areas", "rotation_angle_deg", "canonical_pose",
+           "PROPER_RELABELINGS"]
 
 
 def _proper_relabelings() -> np.ndarray:
@@ -59,13 +64,19 @@ def rotation_angle_deg(R) -> float:
 
 def apply_rotation(mesh, R):
     """New mesh with vertices ``R @ p`` (no translation), same faces. A proper rotation keeps winding.
-    The identity returns ``mesh`` itself."""
-    import trimesh
+    The identity returns ``mesh`` itself. A :class:`cadflash.track_a.stl_io.Mesh` stays one (no
+    trimesh import); anything else becomes a ``trimesh.Trimesh``."""
+    from .stl_io import Mesh
 
     R = np.asarray(R, dtype=np.float64)
     if np.array_equal(R, np.eye(3)):
         return mesh
-    return trimesh.Trimesh(np.asarray(mesh.vertices, dtype=np.float64) @ R.T, np.asarray(mesh.faces), process=False)
+    v = np.asarray(mesh.vertices, dtype=np.float64) @ R.T
+    if isinstance(mesh, Mesh):
+        return Mesh(v, np.asarray(mesh.faces))
+    import trimesh
+
+    return trimesh.Trimesh(v, np.asarray(mesh.faces), process=False)
 
 
 def face_normals_areas(mesh):
@@ -280,3 +291,95 @@ def align_mesh(mesh, tol_deg: float = 3.0, refine_tol_deg: float = 1.0, identity
                     warning=f"only {frac:.0%} of the area is on three perpendicular directions: "
                             "used the minimum-volume oriented bounding box (the part may not be prismatic)")
     return done(R, method, None)
+
+
+# ---------------------------------------------------------------- canonical pose (M2)
+
+def _shape_stats(v: np.ndarray, f: np.ndarray) -> dict:
+    """Per-axis shape numbers of an (axis-aligned) mesh, each invariant under relabeling of the axes
+    (they move with the axis, and the signed ones change sign with it):
+    ``ext`` (bounding-box extent), ``asym`` (volume centroid minus box centre, over the extent;
+    surface centroid when the enclosed volume is about zero), ``m2`` (surface second moment about
+    the surface centroid, over extent^2), ``m3`` (surface third moment, over extent^3) and ``pos``
+    (box centre, over the longest side: where the part is, for parts that are symmetric)."""
+    lo, hi = v.min(0), v.max(0)
+    ext = hi - lo
+    c = (lo + hi) / 2.0
+    t = v[f] - c
+    cr = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+    area = 0.5 * np.linalg.norm(cr, axis=1)
+    A = float(area.sum()) or 1.0
+    fc = t.mean(axis=1)  # face centroids (relative to the box centre)
+    sc = (area[:, None] * fc).sum(0) / A
+    vol6 = np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2]))
+    V6 = float(vol6.sum())
+    scale = np.maximum(ext, 1e-12)
+    if abs(V6) > 1e-9 * float(np.prod(scale)):
+        vc = (vol6[:, None] * t.sum(axis=1)).sum(0) / (4.0 * V6)
+    else:
+        vc = sc
+    d = fc - sc
+    m2 = (area[:, None] * d ** 2).sum(0) / A / scale ** 2
+    m3 = (area[:, None] * d ** 3).sum(0) / A / scale ** 3
+    big = max(float(ext.max()), 1e-12)
+    return {"ext": ext / big, "asym": vc / scale, "m2": m2, "m3": m3, "pos": c / big}
+
+
+def canonical_pose(mesh, tol: float = 1e-4):
+    """Signed axis permutation ``P`` (det +1) that puts an axis-aligned mesh into a canonical pose,
+    so that two inputs that differ by a rotation end up in the same frame after ``align_mesh``.
+
+    Rule (geometry only, no input order): the longest bounding-box side becomes X, the shortest Z
+    (sides within ``tol`` of the longest one are equal; then the larger centroid asymmetry, then
+    the larger surface second moment comes first). Each axis points so that the volume centroid
+    lies at or below the box centre (material toward the low end: a plate with bosses on top keeps
+    its bosses up); an axis without a decisive centroid offset uses the sign of the third surface
+    moment instead, and an axis along which the part is symmetric keeps the part's box centre on
+    the + side (a rotation about the origin moves the part, so where it is decides); the axis left
+    undecided, or the least decisive one, takes the sign that makes ``det P = +1``. Returns ``(P, info)`` with ``info`` = ``{"order", "signs", "decided", "ms"}``;
+    the new frame is ``p_canonical = P @ p_aligned``."""
+    import functools
+
+    t0 = time.perf_counter()
+    v = np.asarray(mesh.vertices, dtype=np.float64).reshape(-1, 3)
+    f = np.asarray(mesh.faces, dtype=np.int64).reshape(-1, 3)
+    if len(f) == 0 or len(v) == 0:
+        return np.eye(3), {"order": [0, 1, 2], "signs": [1, 1, 1], "decided": [], "ms": 0.0}
+    s = _shape_stats(v, f)
+
+    def cmp(i, j):
+        for key, t in (("ext", tol), ("asym", tol), ("m2", tol), ("pos", tol)):
+            a, b = s[key][i], s[key][j]
+            if key in ("asym", "pos"):
+                a, b = abs(a), abs(b)
+            if abs(a - b) > t:
+                return -1 if a > b else 1
+        return 0
+
+    order = sorted(range(3), key=functools.cmp_to_key(cmp))  # stable: ties keep the aligned order
+    signs, strength = [], []
+    for k in order:
+        a, m3 = float(s["asym"][k]), float(s["m3"][k])
+        if abs(a) > tol:
+            signs.append(-1.0 if a > 0 else 1.0)
+            strength.append(1.0 + abs(a))  # centroid decisions outrank moment decisions
+        elif abs(m3) > tol * 1e-2:
+            signs.append(-1.0 if m3 > 0 else 1.0)
+            strength.append(abs(m3))
+        elif abs(float(s["pos"][k])) > tol:  # symmetric along this axis: keep the part on the + side
+            signs.append(1.0 if s["pos"][k] > 0 else -1.0)
+            strength.append(1e-6 * abs(float(s["pos"][k])))
+        else:
+            signs.append(1.0)
+            strength.append(0.0)
+    P = np.zeros((3, 3))
+    for row, (k, sg) in enumerate(zip(order, signs)):
+        P[row, k] = sg
+    if np.linalg.det(P) < 0:
+        # flip the weakest axis (an undecided one when there is one; the last of equals)
+        weakest = min(range(3), key=lambda r: (strength[r], -r))
+        P[weakest] *= -1.0
+        signs[weakest] *= -1.0
+    info = {"order": [int(k) for k in order], "signs": [int(x) for x in signs],
+            "decided": [bool(x > 0) for x in strength], "ms": (time.perf_counter() - t0) * 1000.0}
+    return P, info

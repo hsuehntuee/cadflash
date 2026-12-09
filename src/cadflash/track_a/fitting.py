@@ -8,12 +8,19 @@ Fits (``fit_component``), each scored by the 2D IoU of the rasterised fit agains
 
 - ``circle``: centroid and area radius.
 - ``rect``: the crop's bounding box.
+- ``rect_round``: the crop's bounding box with rounded corners, ``corner_r`` from the area the
+  corners miss (``w h - area = (4 - pi) r^2``); tried when the plain rect leaves a small deficit.
+  A fully rounded slot is the case ``corner_r = min(w, h) / 2``.
 - ``rect_rot``: PCA-rotated rect (only when the rect and the circle fit badly).
 - ``polygon``: convex hull of the pixel corners, simplified to at most 8 vertices (M0).
 - ``contour``: the component's outer boundary traced in index space, simplified with
   Douglas-Peucker, edges within 3 degrees of an axis snapped to it, consecutive edge lines
   re-intersected; at most 16 vertices, simple and counter-clockwise; may be concave
   (decision 0017). It is only tried when the convex fits leave a gap.
+
+``scale`` (>= 1) is the ratio of a reference length (the part's largest side / 64) to the voxel
+pitch: pixel tolerances (contour simplification, minimum areas) are multiplied by it, so a
+part seen at 128^3 is simplified like the same part at 64^3 (resolution independence).
 
 ``FitCache`` memoises fits by the component's bytes and offset; the scan re-sees the same
 components on consecutive steps, so most fits after the first step are cache hits.
@@ -35,6 +42,9 @@ MERGE_DEG = 4.0
 # the contour fit is tried only when the convex fits leave a real gap (concave notch)
 CONTOUR_MIN_AREA = 12
 CONTOUR_MAX_CONVEX = 0.97
+# a fitted outline has at most 16 vertices (the DSL allows more, decision 0021; more vertices
+# from a voxel boundary are noise, not features)
+CONTOUR_MAX_POINTS = min(16, POLYGON_MAX_POINTS)
 
 
 def raster_iou(prof: dict, comp: np.ndarray, off: tuple[int, int]) -> float:
@@ -275,7 +285,7 @@ def _polygon_area(P: np.ndarray) -> float:
     return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
 
 
-def contour_polygon(comp: np.ndarray, max_points: int = POLYGON_MAX_POINTS, snap_deg: float = AXIS_SNAP_DEG,
+def contour_polygon(comp: np.ndarray, max_points: int = CONTOUR_MAX_POINTS, snap_deg: float = AXIS_SNAP_DEG,
                     tols=(0.6, 0.9, 1.3, 1.8, 2.6)) -> np.ndarray | None:
     """Concave polygon (crop index coords, CCW, simple, <= max_points) of the component's outer
     boundary, or None when no tolerance gives a valid polygon."""
@@ -305,8 +315,9 @@ def contour_polygon(comp: np.ndarray, max_points: int = POLYGON_MAX_POINTS, snap
 
 # ---------------------------------------------------------------- component fits
 
-def fit_component(comp: np.ndarray, off: tuple[int, int], contour: bool = True) -> list:
+def fit_component(comp: np.ndarray, off: tuple[int, int], contour: bool = True, scale: float = 1.0) -> list:
     """Return [(kind, profile in index coords, score)] for one component crop."""
+    scale = max(1.0, float(scale))
     idx = np.argwhere(comp).astype(np.float64) + 0.5
     area = len(idx)
     mean = idx.mean(0)
@@ -320,6 +331,19 @@ def fit_component(comp: np.ndarray, off: tuple[int, int], contour: bool = True) 
     prof = {"type": "rect", "cx": off[0] + a / 2, "cy": off[1] + b / 2, "w": float(a), "h": float(b)}
     rect_score = area / float(a * b)  # the rect is the crop: IoU = area / crop area
     out.append(("rect", prof, rect_score))
+    if area >= 12 and 0.75 <= rect_score < 0.9995:
+        rr = math.sqrt(max(0.0, (a * b - area) / (4.0 - math.pi)))
+        radii = []
+        if 0.75 * scale <= rr <= min(a, b) / 2.0 + 1.0:
+            radii.append(min(rr, min(a, b) / 2.0))
+        if max(a, b) >= 1.5 * min(a, b) and rect_score < 0.97:  # a fully rounded slot
+            radii.append(min(a, b) / 2.0)
+        for i, r_ in enumerate(radii):
+            if i and abs(r_ - radii[0]) < 0.25:
+                continue
+            prof = {"type": "rect", "cx": off[0] + a / 2, "cy": off[1] + b / 2, "w": float(a), "h": float(b),
+                    "corner_r": float(r_)}
+            out.append(("rect_round", prof, raster_iou(prof, comp, off)))
     if area >= 6 and rect_score < 0.97 and circle_score < 0.97:
         c = idx - mean
         cov = c.T @ c / area
@@ -342,14 +366,15 @@ def fit_component(comp: np.ndarray, off: tuple[int, int], contour: bool = True) 
         if area >= 8:
             hv = convex_hull(_hull_candidates(comp))
             if len(hv) >= 3:
-                hp = simplify_hull(hv) + np.array(off)
+                hp = simplify_hull(hv, min_area=0.25 * scale * scale) + np.array(off)
                 if len(hp) >= 3:
                     prof = {"type": "polygon", "points": hp.tolist()}
                     s = raster_iou(prof, comp, off)
                     out.append(("polygon", prof, s))
                     best_convex = max(best_convex, s)
-        if contour and area >= CONTOUR_MIN_AREA and best_convex < CONTOUR_MAX_CONVEX and circle_score < 0.9:
-            poly = contour_polygon(comp)
+        if (contour and area >= CONTOUR_MIN_AREA * scale * scale and best_convex < CONTOUR_MAX_CONVEX
+                and circle_score < 0.9):
+            poly = contour_polygon(comp, tols=tuple(t * scale for t in (0.6, 0.9, 1.3, 1.8, 2.6)))
             if poly is not None:
                 prof = {"type": "polygon", "points": (poly + np.array(off, dtype=np.float64)).tolist()}
                 out.append(("contour", prof, raster_iou(prof, comp, off)))
@@ -365,14 +390,15 @@ class FitCache:
         self.hits = 0
         self.misses = 0
 
-    def fits(self, comp: np.ndarray, off: tuple[int, int], contour: bool = True) -> list:
-        key = (comp.shape, int(off[0]), int(off[1]), bool(contour), np.packbits(comp).tobytes())
+    def fits(self, comp: np.ndarray, off: tuple[int, int], contour: bool = True, scale: float = 1.0) -> list:
+        scale = round(max(1.0, float(scale)), 3)
+        key = (comp.shape, int(off[0]), int(off[1]), bool(contour), scale, np.packbits(comp).tobytes())
         hit = self._d.get(key)
         if hit is not None:
             self.hits += 1
             return hit
         self.misses += 1
-        res = fit_component(comp, off, contour)
+        res = fit_component(comp, off, contour, scale)
         if len(self._d) >= self.max_entries:
             self._d.clear()
         self._d[key] = res
@@ -389,5 +415,7 @@ def to_mm(prof: dict, ou: float, ov: float, p: float) -> dict:
                "h": prof["h"] * p}
         if prof.get("rot"):
             out["rot"] = float(prof["rot"])
+        if prof.get("corner_r"):
+            out["corner_r"] = float(prof["corner_r"]) * p
         return out
     return {"type": "polygon", "points": [[ou + u * p, ov + v * p] for u, v in prof["points"]]}

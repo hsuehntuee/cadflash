@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cadflash"
-version = "0.1.0.dev0"
+version = "0.2.0.dev0"
 description = "Rebuild editable CAD step by step with a small, fast, local decision model, and watch every decision."
 readme = "README.md"
 license = "Apache-2.0"
@@ -46,6 +46,13 @@ artifacts = ["src/cadflash/ui/static/*"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-ra --import-mode=importlib"
+markers = [
+  "cad: needs CadQuery (STEP export and model.py execution)",
+  "scad: needs the OpenSCAD binary (CADFLASH_OPENSCAD, PATH or a standard install location)",
+  "browser: drives the viewer in an installed Chrome or Edge through Playwright",
+  "real: needs the real-mesh folder (CADFLASH_REAL_STL); never run in CI",
+  "slow: takes more than a few seconds",
+]
 
 [tool.ruff]
 line-length = 120

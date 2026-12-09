@@ -30,7 +30,8 @@ def test_deterministic(variant):
     assert np.array_equal(a.mesh.vertices, b.mesh.vertices) and np.array_equal(a.mesh.faces, b.mesh.faces)
     assert np.array_equal(a.rotation, b.rotation)
     assert (a.family, a.seed, a.variant) == ("flange", 5, variant)
-    assert [x.to_dict() for x in a.program] == [x.to_dict() for x in generate(5, "flange").program]
+    if variant != "multi":  # multi's ground truth is the two-body program
+        assert [x.to_dict() for x in a.program] == [x.to_dict() for x in generate(5, "flange").program]
     c = make_mesh_sample(6, "flange", variant)
     if variant != "clean":
         assert not np.array_equal(np.round(a.mesh.vertices[:4], 6), np.round(c.mesh.vertices[:4], 6)) or \
@@ -122,3 +123,96 @@ def test_bench_helpers():
     s = bench.summarize(rows)
     assert s["success"] == 1 and s["n"] == 2 and s["median_wall_ms"] == 200.0
     assert bench.headline("clean", s) == "clean: success rate 1/2 (50%), median end-to-end 200 ms"
+
+
+# ---------------------------------------------------------------- a_mesh_v2 variants (decision 0020)
+
+from cadflash.track_a.meshgen import (  # noqa: E402
+    COARSE_SEGMENTS,
+    HOLES_FRAC,
+    VARIANTS_V1,
+    explicit_holes,
+    translate_program,
+)
+
+# Signatures of the v1 meshes as the M1 code (commit 1f6367f) wrote them: sorted unique vertices
+# rounded to 1e-4 mm, triangle count, volume. The v2 variants must not change them.
+M1_SIGNATURES = {
+    ("flange", 5, "clean"): ("11eb8e2891fca125", 2316, 33618.516),
+    ("flange", 5, "rotated"): ("e355a71e69079ce3", 2316, 33618.516),
+    ("l_bracket", 2, "clean"): ("5efca7aef103a5f2", 1184, 28815.082),
+    ("l_bracket", 2, "rotated"): ("302e253f88c0562d", 1184, 28815.082),
+    ("plate_slot_rounded", 1, "clean"): ("58ed699295b93b55", 792, 37672.619),
+    ("plate_slot_rounded", 1, "rotated"): ("e4f2a1b8bffeb9b9", 792, 37672.619),
+    ("block_pocket_boss", 3, "clean"): ("d1d1a084e7123208", 412, 115136.244),
+    ("block_pocket_boss", 3, "rotated"): ("56142b2b0535f71c", 412, 115136.244),
+}
+
+
+def _signature(mesh):
+    import hashlib
+
+    vs = np.unique(np.round(np.asarray(mesh.vertices), 4), axis=0)
+    return hashlib.sha256(vs.tobytes()).hexdigest()[:16], len(mesh.faces), round(float(mesh.volume), 3)
+
+
+def test_v1_variants_are_unchanged():
+    assert VARIANTS_V1 == ("clean", "rotated", "noisy") and VARIANTS[:3] == VARIANTS_V1
+    for (fam, seed, v), sig in M1_SIGNATURES.items():
+        got = _signature(make_mesh_sample(seed, fam, v).mesh)
+        assert got[1:] == sig[1:] and got[0] == sig[0], (fam, seed, v)
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_coarse_uses_16_segment_circles(family):
+    s = make_mesh_sample(1, family, "coarse")
+    ref = program_to_trimesh(s.program, segments=COARSE_SEGMENTS)
+    assert np.array_equal(s.mesh.vertices, ref.vertices) and s.mesh.is_watertight
+    assert len(s.mesh.faces) <= len(make_mesh_sample(1, family, "clean").mesh.faces)
+
+
+@pytest.mark.parametrize("family", ["flange", "stepped_block"])
+def test_dense_is_the_same_solid_with_about_200k_triangles(family):
+    s = make_mesh_sample(0, family, "dense")
+    n = len(s.mesh.faces)
+    assert 100_000 <= n <= 400_000
+    clean = make_mesh_sample(0, family, "clean")
+    assert volume_iou(s.mesh, clean.mesh) == pytest.approx(1.0, abs=1e-9)
+
+
+def test_holes_deletes_2_percent_of_the_faces():
+    clean = make_mesh_sample(4, "plate_holes", "clean")
+    h = make_mesh_sample(4, "plate_holes", "holes")
+    n = len(clean.mesh.faces)
+    assert len(h.mesh.faces) == n - round(HOLES_FRAC * n)
+    assert not h.mesh.is_watertight
+    kept = {tuple(f) for f in np.asarray(h.mesh.faces).tolist()}
+    assert kept <= {tuple(f) for f in np.asarray(clean.mesh.faces).tolist()}
+    assert np.array_equal(h.mesh.faces, make_mesh_sample(4, "plate_holes", "holes").mesh.faces)
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_multi_has_two_bodies_and_a_two_body_program(family):
+    from cadflash.track_a.mesh_kernel import program_to_manifold
+
+    s = make_mesh_sample(2, family, "multi")
+    solid = program_to_manifold(s.program)
+    assert len(solid.decompose()) == 2
+    assert volume_iou(solid, s.mesh) == pytest.approx(1.0, abs=1e-9)
+    assert len(s.program) == 2 * len(generate(2, family).program)
+    assert s.mesh.is_watertight
+
+
+def test_explicit_holes_and_translate_program():
+    from cadflash.core.dsl import Action
+
+    prog = generate(0, "plate_holes").program
+    ex = explicit_holes(prog)
+    assert all(a.params.get("z0") is not None for a in ex if a.op == "hole")
+    assert volume_iou(program_to_trimesh(prog), program_to_trimesh(ex)) == pytest.approx(1.0, abs=1e-12)
+    moved = translate_program(ex, [10.0, -5.0, 2.0])
+    a, b = program_to_trimesh(ex), program_to_trimesh(moved)
+    assert np.allclose(b.bounds, a.bounds + np.array([10.0, -5.0, 2.0]))
+    fil = [Action("extrude", {"plane": "XY", "profile": {"type": "rect", "cx": 0, "cy": 0, "w": 10, "h": 8},
+                              "z0": 0, "z1": 2, "mode": "add"}), Action("fillet", {"step": 0, "r": 1.0})]
+    assert translate_program(fil, [1, 0, 0], step_offset=3)[1].params["step"] == 3

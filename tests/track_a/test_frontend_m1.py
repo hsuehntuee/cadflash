@@ -281,7 +281,8 @@ def test_mesh2cad_cli_outputs(bracket_files, tmp_path):
     start = events[0]["data"]
     assert start["target_mesh"]["kind"] == "mesh"
     v, f = decode_mesh_payload(start["target_mesh"])
-    env = MeshToCadEnv.from_mesh(bracket_files / "rotated27.stl", hints=False)
+    # the command runs in the canonical pose (M2): the trace's target mesh is that mesh
+    env = MeshToCadEnv.from_mesh(bracket_files / "rotated27.stl", hints=False, canonical=True, body="largest")
     assert np.array_equal(v, np.asarray(env.mesh.vertices, dtype=np.float32)) and np.array_equal(f, env.mesh.faces)
     assert np.asarray(start["input"]["align"]["rotation"]).shape == (3, 3)
     frame = json.loads((out / "frame.json").read_text())
@@ -336,3 +337,19 @@ def test_generated_env_writes_identity_frame(tmp_path):
     frame = json.loads((tmp_path / "demo" / "frame.json").read_text())
     assert frame["rotation"] == np.eye(3).tolist() and frame["aligned"] is False
     assert "frame" in res["outputs"]
+
+
+def test_snap_with_an_exact_score_guards_sub_voxel_moves():
+    """At 1 mm voxels a move of 0.3 mm on z1 is invisible to the voxel guard; an exact ``score``
+    (here: the plate's true volume IoU) refuses it."""
+    ex, target, prog = _plate_case(12.7, 12.7)
+    prog = [Action("extrude", {**prog[0].params, "z0": 0.0, "profile": {"type": "rect", "cx": 20.0, "cy": 15.0,
+                                                                         "w": 40.0, "h": 30.0}})]
+
+    def exact(p):
+        z1 = p[0].params["z1"]
+        return min(z1, 12.7) / max(z1, 12.7)
+
+    assert snap_program(prog, ex, target)[0].params["z1"] != 12.7  # voxel guard: snapped to the grid
+    out = snap_program(prog, ex, target, score=exact)[0].params["z1"]
+    assert exact([Action("extrude", {**prog[0].params, "z1": out})]) >= exact(prog) - 0.002

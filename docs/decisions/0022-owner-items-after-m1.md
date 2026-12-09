@@ -1,6 +1,6 @@
 # 0022. Items that need the owner, after M1
 
-Status: proposed, awaiting owner approval (every row). Supersedes decision 0015.
+Status: superseded by decision 0023 (rows 1 to 7 approved and done; rows 8 and 9 carried into `docs/plan-m2.md` section 9). Superseded decision 0015.
 Date: 2026-12-09
 
 ## Context

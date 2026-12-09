@@ -14,13 +14,23 @@ a laptop CPU, with no LLM and no cloud.
   smooth exact STL (and STEP when CadQuery is installed).
 - **Track B**: photo or sketch of a flat part to a clean DXF (lines, arcs, circles).
 
-> **Status: M1 (0.1.0.dev0).** On prismatic mechanical meshes that we build ourselves, in any
-> pose, the loop rebuilds every benchmark part (96 of 96, three quarters of them to IoU 0.999)
-> in about a quarter of a second inside a running process. Not yet true or not yet tested: real downloaded STLs, noisy scans (69% success),
-> shapes outside the operation set (revolve, chamfer, countersink), STEP output (the CadQuery
-> script has never been executed), and one cold command takes about 3 s because of imports.
-> The decisions come from a **non-learned search policy**. A small network (`TinyRSP`) exists
-> only as an **untrained stub**. Plans and decisions: `docs/plan-next.md`, `docs/decisions/`.
+> **Status: M2 (0.2.0.dev0), not released.** Measured on 2026-12-10, on 40 mechanical STLs
+> from Thingi10K that we chose ourselves: 20 come back with exact volume IoU of at least 0.97
+> (median 0.970, median 8.5 operations), and 12 of those 20 are also free of countable defects.
+> The accuracy the tool prints is now the exact one: it matched the benchmark's own score on
+> all 40 files. **What is not good yet:** the other 20 files, 9 of which miss 0.97 by less than
+> 0.02; time on real files (median 5.1 s, p90 11.7 s, one file 89 s, where the M1 code took
+> 0.3 s for worse answers); a file with two separate bodies gets only its largest body
+> converted and is still called `converged`; shapes outside the operation set (revolve,
+> chamfer, countersink) are approximated. On the same 23 development files the closest open
+> tool we know, mesh2cad 0.40.0, reaches IoU 0.97 on 22 (cadflash: 11) in a median of 33 s and
+> writes a parametric script for 5 (cadflash: a feature list for all 23).
+> On parts we generate ourselves, in any pose, noisy, coarse, dense or with missing faces, every
+> benchmark part is rebuilt (48/48 per variant) in about half a second inside a running process.
+> The decisions come from a **non-learned search policy**; a small learned candidate ranker
+> exists as an experiment, is off by default, and did not make the tool faster.
+> Review and numbers: `docs/decisions/0035-m2-review.md`, `docs/results/m2-report.md`.
+> Next: `docs/plan-next.md`.
 
 ## Install
 
@@ -31,19 +41,22 @@ python -m venv .venv
 # optional extras
 pip install -e ".[mesh]"     # manifold3d: exact smooth STL and exact metrics (recommended)
 pip install -e ".[sketch]"   # Track B: opencv-python-headless, ezdxf
-pip install -e ".[cad]"      # CadQuery, for STEP (untested so far, see Limitations)
+pip install -e ".[cad]"      # CadQuery, for STEP
 pip install -e ".[model]"    # torch, for the neural-stub policy
 pip install -e ".[dev]"      # pytest, ruff
 ```
 
 Core dependencies: numpy, scipy, trimesh, fastapi, uvicorn. No dataset and no model download.
-The package has not been built as a wheel or published yet; install from the source tree.
+The package is not on PyPI; install from the source tree.
 
 ## Try it
 
 ```bash
-cadflash mesh2cad part.stl -o out/        # Track A on a mesh file (any pose)
-cadflash ui out/trace.jsonl               # replay it in the browser (http://127.0.0.1:8642)
+cadflash convert part.stl -o out/         # Track A on a mesh file (any pose); a folder converts every mesh in it
+cadflash convert part.stl -o out/ --no-step     # skip the STEP file (CadQuery import takes seconds)
+cadflash edit out/ --list                 # the named parameters of the result
+cadflash edit out/ --set hole_d=6.5 -o out2/    # change one and export again (names come from --list)
+cadflash ui out/trace.jsonl               # replay it in the browser (http://127.0.0.1:8642), edit parameters live
 cadflash ui                               # or drop a mesh or an image on the page
 cadflash share out/trace.jsonl -o replay.html   # one self-contained HTML file, opens offline
 cadflash sketch2dxf photo.png -o out/     # Track B (needs the [sketch] extra)
@@ -53,12 +66,16 @@ cadflash ui examples/track_a_trace.jsonl  # a recorded trace, nothing to run
 cadflash validate out/trace.jsonl
 ```
 
-`python -m cadflash ...` works the same way. `mesh2cad` writes `program.json` (the operation
-list), `model.py` (a CadQuery script with named parameters), `model.scad` (OpenSCAD,
-experimental), `model.stl` (exact and smooth with the `[mesh]` extra, otherwise the blocky voxel
-mesh), `frame.json` (the rotation that straightened the input), `summary.json` and `trace.jsonl`.
+`python -m cadflash ...` works the same way. `convert` (the old name `mesh2cad` still works)
+writes `program.json` (the operation list), `params.json` (named and shared parameters),
+`model.py` (a CadQuery script that starts with those parameters), `model.scad` (OpenSCAD),
+`model.stl` (exact, with the `[mesh]` extra), `model.step` (when CadQuery is installed),
+`frame.json` (the rotation that straightened the input), `summary.json` and `trace.jsonl`.
+`summary.json` carries the exact IoU of the written `model.stl` against the input, the status
+(`converged` only at exact IoU 0.97 or more, otherwise `approximate`), a cleanliness report and
+the regions the program does not explain.
 
-Example (`cadflash mesh2cad rotated27.stl -o out/`: an 80 x 50 x 6 plate with four r = 3 holes,
+Example, recorded with the M1 code (`cadflash mesh2cad rotated27.stl -o out/`: an 80 x 50 x 6 plate with four r = 3 holes,
 a rib and an r = 8 cross hole, built with manifold3d and rotated by 27 degrees):
 
 ```
@@ -77,7 +94,52 @@ status=converged steps=7 iou=1.0000 | observe 25.6 ms, decide 31.8 ms, exec 3.4 
 The dimensions are the mesh's own (6 mm plate, r = 3 and r = 8 holes): planes and cylinders are
 read from the mesh, and the voxel comparison only judges which candidate to keep.
 
-## Measured numbers (M1)
+## Measured numbers (M2)
+
+Machine: laptop, Intel Core i9-13900H, Windows 11, Python 3.12, numpy 2.1; single-threaded CPU
+search, GPU not used. Measured 2026-12-10, one benchmark at a time. Commands and discussion:
+`docs/results/m2-report.md`; every table, per file and per variant:
+`docs/results/m2-numbers.md` (generated by `tools/make_results.py` from the benchmark JSON).
+
+Success = exact volume IoU of the written `model.stl` against the input of at least 0.97.
+Clean success = success with no countable defect (redundant, tiny or sliver operations,
+near-coincident faces, extra bodies). Time is one in-process call, STEP excluded.
+
+| Benchmark | Code | Success | Clean success | Median operations | Median IoU | Median time |
+|---|---|---|---|---|---|---|
+| 40 real meshes (`real_v0`) | M1 | 8/40 | not measured | 12 | 0.938 | 0.3 s |
+| 40 real meshes (`real_v0`) | M2 | 20/40 | 12/40 | 8.5 | 0.970 | 5.1 s |
+| of these, 17 held out during development | M1 / M2 | 1/17 / 9/17 | - / 5/17 | - / 8 | - / 0.971 | - / 3.9 s |
+| generated, clean and rotated (`a_mesh_v2`, 96) | M1 | 96/96 | 96/96 | 4 | 1.000 | 0.19 s |
+| generated, clean and rotated (`a_mesh_v2`, 96) | M2 | 96/96 | 96/96 | 4 | 1.000 | 0.67 s |
+| generated, noisy, against the noise-free part (48) | M1 / M2 | 42/48 / 48/48 | 25/48 / 45/48 | 4 | 0.987 / 0.993 | 0.5 s / 4.8 s |
+| generated, two bodies in one file (48) | M1 / M2 | 46/48 / **0/48** | | | 0.999 / 0.500 | |
+| hand-built parts the generator never makes, held out, inside the operation set (30) | M2 | 30/30 | 30/30 | 4 | 0.997 (mean) | 0.7 to 1.0 s |
+| the same, outside the operation set (14) | M2 | 7/14 | 5/14 | 6 to 9 | 0.95 (mean) | 4 to 5 s |
+
+What this table does not say:
+
+- The 40 real meshes were picked by us from Thingi10K as "mechanical"; 40 is too few for a
+  percentage. Attribution: `NOTICE`.
+- The count at 0.97 is sensitive: 9 of the 20 real failures lie between 0.95 and 0.97.
+- A two-body file is reported as `converged` after converting one body (a note is printed).
+  This is wrong and is the first item of the next milestone.
+- One cold command (`python -m cadflash convert part.stl -o out --no-step`) takes a median of
+  1.2 s on 12 generated parts (0.8 to 2.3 s; M1: 3.5 s).
+- STEP and OpenSCAD output were checked against the exact kernel on 62 generated and
+  hand-written programs (volume within 0.01% and 0.06%), not yet on real results.
+
+Baseline on the 23 development files (mesh2cad 0.40.0, default options, one cold command per
+file): IoU 0.97 on 22/23, median IoU 0.9971, median 33 s, a parametric script for 5/23.
+cadflash on the same files: 11/23, median IoU 0.9688, 5.5 s in-process, an operation list for
+23/23 (median 9 operations). mesh2cad copies the surfaces and is much more accurate; cadflash
+gives a short feature list and is faster.
+
+Track B against potrace (potracer 0.0.4) on the synthetic sketches: potrace returns 52 to 84
+entities per sketch where the truth has 9.2 and cadflash returns 9.2; Chamfer distance 0.56 to
+0.59 mm against 0.04 to 0.11 mm.
+
+## Measured numbers (M1, kept for reference)
 
 Machine: laptop, Intel Core i9-13900H, Windows 11, Python 3.12, numpy 2.2; the search runs on
 the CPU, single-threaded numpy; the GPU is not used. Measured 2026-12-09. Full report with
@@ -160,27 +222,26 @@ the best candidates with the voxel kernel; refine the winner's numbers and snap 
 mesh's own planes and radii; try fillets when nothing else helps; stop when no candidate gains
 more than 0.002.
 
-## Limitations (M1)
+## Limitations (M2)
 
 - Only prismatic parts with sketch planes on the three principal planes (after alignment). No
   revolve, chamfer, countersink or counterbore, 3D fillets, shells, patterns or angled planes.
-  Such features are approximated or left out, and the result does not yet say which.
-- Tested only on meshes we built (generator families and 14 hand-built parts). No real
-  downloaded STL has been run.
-- Noisy meshes: 33/48 at the benchmark's noise level. Fillets are often not recovered from a
-  mesh (the outline becomes a polygon).
-- The recovered program is a valid construction, not the designer's feature tree. Crossing holes
-  can come out as several operations, and a symmetric part can give a different program in a
-  different pose.
-- 64^3 voxels decide which candidate wins: details below about 1/60 of the part size are lost,
-  even though the dimensions of what is found come from the mesh.
-- `model.py` has only been compiled, never executed; no STEP file has been produced or checked.
-  `model.scad` has never been rendered by OpenSCAD. Both need tools that are not installed here.
-- One cold command is dominated by about 3 s of imports.
-- Track B is measured on synthetic drawings only; arc radii at the hardest level are within 3%
-  for 76% of arcs.
-- The neural policy is untrained. Its codec cannot encode polygons with more than 5 points or
-  rounded polygons.
+  Such features are approximated; `summary.json` lists the unexplained regions with their
+  volume but does not yet name their kind.
+- Half of the 40 real meshes do not reach exact IoU 0.97, and 8 of the 20 that do carry extra
+  bodies or near-coincident faces.
+- A file with several bodies: only the largest is converted by default (`--body all` converts
+  each into its own folder), and the status does not reflect the missing bodies.
+- Slow on real and noisy meshes (seconds, see above) and no limit on the time of one run.
+- The recovered program is a valid construction, not the designer's feature tree.
+- STEP and OpenSCAD outputs are verified on generated parts only.
+- The parameter names are generic (`hole_1_d`); sharing is detected for equal holes, depths,
+  bolt circles, rows and mirror pairs only.
+- Continuous integration has been written but has never run; the wheel was built and tried
+  locally only. Not on PyPI.
+- Track B is unchanged since M1 and measured on synthetic drawings only.
+- The learned ranker (`cadflash learn --ranker`) is an experiment: it did not reduce time and
+  it lowered success on noisy parts. The neural policy stub is untrained.
 
 ## Tests
 

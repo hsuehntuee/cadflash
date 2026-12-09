@@ -59,15 +59,17 @@ def test_codegen_rounded_and_rotated():
 
 def test_codegen_runs_in_cadquery(tmp_path):
     cq = pytest.importorskip("cadquery")
+    pytest.importorskip("manifold3d")
     from cadflash.track_a.export import run_cadquery_script
+    from cadflash.track_a.mesh_kernel import program_to_manifold
 
     for family in FAMILIES:
         smp = generate(0, family)
         res = run_cadquery_script(program_to_cadquery(smp.program))
         vol = res.val().Volume()
         assert vol > 0
-        vox = smp.target_grid.sum() * smp.pitch ** 3
-        assert abs(vol - vox) / vox < 0.1
+        exact = program_to_manifold(smp.program, segments=256).volume()
+        assert abs(vol - exact) / exact < 1e-3  # full check in test_step_cq.py
         cq.exporters.export(res, str(tmp_path / f"{family}.step"))
 
 
@@ -106,8 +108,8 @@ def test_codegen_cq_concave_and_hand_cases():
             src.index("def workplane")
     src = program_to_cadquery(cases["star16_rounded"])
     assert src.count("(") >= 16 and "base_corner_r = 1.5" in src
-    # the polygon helper rounds convex corners only (offset in, then out) and keeps concave ones sharp
-    assert 'offset2D(-corner_r, "intersection").offset2D(corner_r, "arc")' in src
+    # the polygon helper opens the polygon by a disk (decision 0021): convex corners round, concave stay sharp
+    assert "opened_polygon(points, corner_r)" in src and "def opened_polygon(points, corner_r):" in src
 
 
 def test_codegen_too_large_radius_stays_sharp():

@@ -13,9 +13,10 @@ PLANES = ("XY", "XZ", "YZ")
 PLANE_AXES = {"XY": (0, 1, 2), "XZ": (0, 2, 1), "YZ": (1, 2, 0)}
 NORMAL_TO_PLANE = {2: "XY", 1: "XZ", 0: "YZ"}
 PROFILE_TYPES = ("rect", "circle", "polygon")
-# Polygon profiles (decision 0017): 3..16 points, simple, counter-clockwise, concave allowed.
+# Polygon profiles (decisions 0017, M2): 3..64 points, simple, counter-clockwise, concave allowed.
+# corner_r on a polygon is the morphological opening by a disk of that radius (decision 0021).
 POLYGON_MIN_POINTS = 3
-POLYGON_MAX_POINTS = 16
+POLYGON_MAX_POINTS = 64
 
 REGISTRY = OpRegistry("a")
 REGISTRY.register(OpSpec("extrude", (
