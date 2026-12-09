@@ -5,13 +5,17 @@ import math
 
 from ..core.dsl import Action, OpRegistry, OpSpec, ParamSpec
 
-__all__ = ["REGISTRY", "PLANES", "PLANE_AXES", "PROFILE_TYPES", "validate_profile", "action_label"]
+__all__ = ["REGISTRY", "PLANES", "PLANE_AXES", "NORMAL_TO_PLANE", "PROFILE_TYPES", "POLYGON_MIN_POINTS",
+           "POLYGON_MAX_POINTS", "validate_profile", "polygon_is_simple", "action_label"]
 
 PLANES = ("XY", "XZ", "YZ")
 # plane -> (u axis, v axis, normal axis) as indices into (x, y, z)
 PLANE_AXES = {"XY": (0, 1, 2), "XZ": (0, 2, 1), "YZ": (1, 2, 0)}
 NORMAL_TO_PLANE = {2: "XY", 1: "XZ", 0: "YZ"}
 PROFILE_TYPES = ("rect", "circle", "polygon")
+# Polygon profiles (decision 0017): 3..16 points, simple, counter-clockwise, concave allowed.
+POLYGON_MIN_POINTS = 3
+POLYGON_MAX_POINTS = 16
 
 REGISTRY = OpRegistry("a")
 REGISTRY.register(OpSpec("extrude", (
@@ -43,6 +47,52 @@ def _num(d: dict, k: str, default=None) -> float:
     return float(v)
 
 
+def _orient(ax, ay, bx, by, cx, cy) -> float:
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+
+def _between(a, b, x) -> bool:
+    return (a <= x <= b) if a <= b else (b <= x <= a)
+
+
+def polygon_is_simple(pts) -> bool:
+    """True when the closed polygon has no repeated vertices, no edge that folds back onto its
+    neighbour, and no two non-adjacent edges that cross or touch. Exact orientation tests with a
+    bounding-box reject; about 10 to 40 us for 6 to 16 points."""
+    p = [(float(x), float(y)) for x, y in pts]
+    n = len(p)
+    if n < 3 or len(set(p)) != n:
+        return False
+    for i in range(n):
+        (ax, ay), (bx, by), (cx, cy) = p[i - 1], p[i], p[(i + 1) % n]
+        if _orient(ax, ay, bx, by, cx, cy) == 0 and (bx - ax) * (cx - bx) + (by - ay) * (cy - by) < 0:
+            return False  # adjacent edges collinear and pointing back: they overlap
+    if n == 3:
+        return True
+    for i in range(n):
+        ax, ay = p[i]
+        bx, by = p[(i + 1) % n]
+        minx, maxx = (ax, bx) if ax < bx else (bx, ax)
+        miny, maxy = (ay, by) if ay < by else (by, ay)
+        for j in range(i + 2, n if i else n - 1):
+            cx, cy = p[j]
+            dx, dy = p[(j + 1) % n]
+            if max(cx, dx) < minx or min(cx, dx) > maxx or max(cy, dy) < miny or min(cy, dy) > maxy:
+                continue
+            o1 = _orient(ax, ay, bx, by, cx, cy)
+            o2 = _orient(ax, ay, bx, by, dx, dy)
+            o3 = _orient(cx, cy, dx, dy, ax, ay)
+            o4 = _orient(cx, cy, dx, dy, bx, by)
+            if ((o1 > 0 > o2) or (o1 < 0 < o2)) and ((o3 > 0 > o4) or (o3 < 0 < o4)):
+                return False
+            if ((o1 == 0 and _between(ax, bx, cx) and _between(ay, by, cy))
+                    or (o2 == 0 and _between(ax, bx, dx) and _between(ay, by, dy))
+                    or (o3 == 0 and _between(cx, dx, ax) and _between(cy, dy, ay))
+                    or (o4 == 0 and _between(cx, dx, bx) and _between(cy, dy, by))):
+                return False
+    return True
+
+
 def validate_profile(p: dict) -> None:
     t = p.get("type")
     if t == "rect":
@@ -61,8 +111,8 @@ def validate_profile(p: dict) -> None:
     elif t == "polygon":
         allowed = {"type", "points", "corner_r"}
         pts = p.get("points")
-        if not isinstance(pts, (list, tuple)) or not 3 <= len(pts) <= 8:
-            raise ValueError("polygon: needs 3..8 points")
+        if not isinstance(pts, (list, tuple)) or not POLYGON_MIN_POINTS <= len(pts) <= POLYGON_MAX_POINTS:
+            raise ValueError(f"polygon: needs {POLYGON_MIN_POINTS}..{POLYGON_MAX_POINTS} points")
         for pt in pts:
             if not isinstance(pt, (list, tuple)) or len(pt) != 2:
                 raise ValueError(f"polygon: bad point {pt!r}")
@@ -75,6 +125,8 @@ def validate_profile(p: dict) -> None:
             area += x0 * y1 - x1 * y0
         if area <= 0:
             raise ValueError("polygon: points must be counter-clockwise with non-zero area")
+        if not polygon_is_simple(pts):
+            raise ValueError("polygon: edges must not cross or touch (simple polygon)")
         if _num(p, "corner_r", 0.0) < 0:
             raise ValueError("polygon: corner_r must be >= 0")
     else:

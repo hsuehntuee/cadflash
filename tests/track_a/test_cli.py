@@ -41,3 +41,23 @@ def test_gen_a(tmp_path):
     assert main(["gen", "a", "--n", "2", "--out", str(tmp_path)]) == 0
     assert (tmp_path / "index.json").exists()
     assert len(list(tmp_path.glob("*/target.stl"))) == 2
+
+
+def test_mesh2cad_help_lists_m1_flags():
+    r = subprocess.run([sys.executable, "-m", "cadflash", "mesh2cad", "--help"], capture_output=True, text=True,
+                       timeout=120)
+    assert r.returncode == 0
+    for flag in ("--no-align", "--beam", "--depth", "--res", "--policy"):
+        assert flag in r.stdout, flag
+
+
+def test_run_mesh2cad_keeps_positional_contract(tmp_path):
+    import inspect
+
+    from cadflash.track_a.cli import run_demo, run_mesh2cad
+
+    params = list(inspect.signature(run_mesh2cad).parameters)
+    assert params[:2] == ["path", "out_dir"]
+    for k in ("res", "max_steps", "policy", "iou_done", "align", "beam", "depth"):
+        assert k in params
+    assert list(inspect.signature(run_demo).parameters)[:3] == ["seed", "out_dir", "policy"]

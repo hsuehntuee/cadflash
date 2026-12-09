@@ -18,6 +18,13 @@ class Target:
     dist_to_ink: np.ndarray  # float32, px distance of every pixel to the nearest ink pixel
     scale: float            # working px per input px (<= 1)
     ms: float = 0.0
+    bridge: np.ndarray | None = None        # bool, straight strokes drawn over stroke gaps
+    dist_to_ink_b: np.ndarray | None = None  # distance to ink or bridge (= dist_to_ink if none)
+
+    @property
+    def loop_ink(self) -> np.ndarray:
+        """Ink with the gap bridges, for loop extraction."""
+        return self.ink if self.bridge is None else (self.ink | self.bridge)
 
     @property
     def shape(self):
@@ -82,6 +89,29 @@ def _ridge_width(ink: np.ndarray) -> float:
     return float(max(1.0, 2.0 * np.median(vals) - 1.0))
 
 
+DIST_PAD = 48  # px around the ink where distances are exact; farther pixels get >= DIST_PAD
+
+
+def _fields(ink: np.ndarray):
+    """Centreline ridge and distance-to-ink field, computed on the ink bounding box plus a
+    margin only (the loop metrics never need exact distances far from the ink)."""
+    H, W = ink.shape
+    dist_to_ink = np.full((H, W), float(DIST_PAD), np.float32)
+    centre = np.zeros((H, W), bool)
+    ys, xs = np.nonzero(ink)
+    if len(xs) == 0:
+        return centre, np.full((H, W), 1e6, np.float32)
+    y0, y1 = max(0, ys.min() - DIST_PAD), min(H, ys.max() + DIST_PAD + 1)
+    x0, x1 = max(0, xs.min() - DIST_PAD), min(W, xs.max() + DIST_PAD + 1)
+    roi = ink[y0:y1, x0:x1]
+    r8 = roi.view(np.uint8)
+    dt = cv2.distanceTransform(r8, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    centre[y0:y1, x0:x1] = roi & (dt >= cv2.dilate(dt, np.ones((3, 3), np.uint8)) - 1e-6) & (dt > 0.5)
+    d = cv2.distanceTransform(1 - r8, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    dist_to_ink[y0:y1, x0:x1] = d
+    return centre, dist_to_ink
+
+
 def preprocess(img: np.ndarray) -> Target:
     import time
 
@@ -107,9 +137,46 @@ def preprocess(img: np.ndarray) -> Target:
     keep = np.zeros(n, bool)
     keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= min_area
     ink = keep[lab]
-    sw = estimate_stroke_width(ink)
-    dt = cv2.distanceTransform(ink.astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
-    centre = ink & (dt >= cv2.dilate(dt, np.ones((3, 3), np.uint8)) - 1e-6) & (dt > 0.5)
-    dist_to_ink = cv2.distanceTransform((~ink).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    if not keep[1:].all():
+        removed = int(stats[1:, cv2.CC_STAT_AREA][~keep[1:]].sum())
+        if removed > 0.02 * max(int(stats[1:, cv2.CC_STAT_AREA].sum()), 1):
+            sw = estimate_stroke_width(ink)
+    centre, dist_to_ink = _fields(ink)
+    bridge, dist_b = None, dist_to_ink
+    open_mask = _open_components(ink, sw)
+    if open_mask is not None:
+        from .contours import bridge_gaps
+
+        bridged, pairs = bridge_gaps(open_mask, sw)
+        if pairs:
+            bridge = bridged & ~ink
+            dist_b = cv2.distanceTransform((~(ink | bridge)).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
     return Target(gray=flat, ink=ink, stroke_px=sw, centre=centre, dist_to_ink=dist_to_ink, scale=scale,
-                  ms=(time.perf_counter() - t0) * 1000.0)
+                  ms=(time.perf_counter() - t0) * 1000.0, bridge=bridge, dist_to_ink_b=dist_b)
+
+
+def _open_components(ink: np.ndarray, sw: float) -> np.ndarray | None:
+    """Mask of the sizeable ink components that enclose no hole (a stroke drawn with a gap),
+    or None when every component is a closed ring (the common case, found in ~1 ms)."""
+    ink8 = ink.view(np.uint8) if ink.dtype == bool else ink.astype(np.uint8)
+    cs, hier = cv2.findContours(ink8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if hier is None:
+        return None
+    hier = hier[0]
+    min_hole = max(12.0, (1.2 * sw) ** 2)
+    has_hole = set()
+    for i in range(len(cs)):
+        parent = hier[i][3]
+        if parent >= 0 and cv2.contourArea(cs[i]) >= min_hole:
+            has_hole.add(parent)
+    out = None
+    for i in range(len(cs)):
+        if hier[i][3] >= 0 or i in has_hole:
+            continue
+        x, y, w, h = cv2.boundingRect(cs[i])
+        if max(w, h) < 3 * sw + 4:
+            continue
+        if out is None:
+            out = np.zeros(ink.shape, np.uint8)
+        cv2.drawContours(out, cs, i, 1, -1)
+    return None if out is None else (out.astype(bool) & ink)

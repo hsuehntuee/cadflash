@@ -69,3 +69,52 @@ def test_codegen_runs_in_cadquery(tmp_path):
         vox = smp.target_grid.sum() * smp.pitch ** 3
         assert abs(vol - vox) / vox < 0.1
         cq.exporters.export(res, str(tmp_path / f"{family}.step"))
+
+
+def _hand_cases():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("_cadflash_hand_cases", Path(__file__).with_name("test_mesh_kernel.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.HAND_CASES
+
+
+def _star16():
+    import math
+
+    pts = []
+    for k in range(16):  # 16-point concave star, counter-clockwise
+        r = 30.0 if k % 2 == 0 else 14.0
+        a = 2 * math.pi * k / 16
+        pts.append([round(r * math.cos(a), 3), round(r * math.sin(a), 3)])
+    return pts
+
+
+def test_codegen_cq_concave_and_hand_cases():
+    pytest.importorskip("manifold3d")
+    cases = dict(_hand_cases())
+    cases["star16_rounded"] = [
+        Action("extrude", {"plane": "XY", "profile": {"type": "polygon", "points": _star16(), "corner_r": 1.5},
+                           "z0": 0, "z1": 5, "mode": "add"})]
+    for name, prog in cases.items():
+        src = program_to_cadquery(prog)
+        compile(src, "model.py", "exec")
+        # parameters are named at the top, before the helpers and features
+        assert src.index("# ---------------------------------------------------------------- parameters") < \
+            src.index("def workplane")
+    src = program_to_cadquery(cases["star16_rounded"])
+    assert src.count("(") >= 16 and "base_corner_r = 1.5" in src
+    # the polygon helper rounds convex corners only (offset in, then out) and keeps concave ones sharp
+    assert 'offset2D(-corner_r, "intersection").offset2D(corner_r, "arc")' in src
+
+
+def test_codegen_too_large_radius_stays_sharp():
+    """A radius whose inner polygon degenerates leaves the polygon sharp (as in the executor); the
+    generated script says so and passes corner_r = 0."""
+    thin = [Action("extrude", {"plane": "XY", "profile": {"type": "polygon", "points": [[0, 0], [10, 0], [10, 2], [0, 2]],
+                                                          "corner_r": 1.5}, "z0": 0, "z1": 1, "mode": "add"})]
+    src = program_to_cadquery(thin)
+    compile(src, "model.py", "exec")
+    assert "base_corner_r = 0.0  # too large for this polygon: cadflash keeps it sharp" in src

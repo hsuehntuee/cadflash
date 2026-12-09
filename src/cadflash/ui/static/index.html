@@ -3,49 +3,98 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>cadflash viewer</title>
 <link rel="stylesheet" href="style.css">
-<script type="importmap">
-{ "imports": {
-    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
-} }
-</script>
 </head>
 <body>
-<header>
-  <div class="brand">cad<span>flash</span></div>
-  <div id="runinfo" class="runinfo">Drop a <code>trace.jsonl</code> anywhere, or open one:</div>
-  <label class="btn">Open trace<input id="file" type="file" accept=".jsonl,.json" hidden></label>
+<header class="top">
+  <div class="brand" title="cadflash">
+    <svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><path d="M13.5 2 5 13.2h6.1L9.8 22l9.2-12.4h-6.3L13.5 2Z"/></svg>
+    <span>cad<b>flash</b></span>
+  </div>
+  <div class="run" id="run">
+    <span class="run-name" id="run-name">No trace loaded</span>
+    <span class="chip" id="run-track" hidden></span>
+    <span class="chip" id="run-size" hidden></span>
+    <span class="chip" id="run-policy" hidden></span>
+    <span class="chip status" id="run-status" hidden></span>
+  </div>
+  <div class="actions">
+    <a class="btn ghost server-only" id="outputs-btn" hidden>Outputs</a>
+    <label class="btn" id="open-btn" title="Open a trace.jsonl; with the local server also a mesh or an image">
+      <span class="local-only">Open trace</span><span class="server-only">Open trace, mesh or image</span>
+      <input id="file" type="file" accept=".jsonl,.json,.stl,.obj,.ply,.3mf,.png,.jpg,.jpeg" hidden>
+    </label>
+  </div>
 </header>
-<main>
-  <section class="views">
-    <div class="pane">
-      <div class="pane-title">Target</div>
-      <div id="view-target" class="view"></div>
+
+<main class="layout">
+  <section class="pane" id="pane-target">
+    <div class="pane-head">
+      <span class="pane-title">Target</span>
+      <span class="pane-sub" id="target-sub"></span>
     </div>
-    <div class="pane">
-      <div class="pane-title">Rebuild <span class="legend"><i class="sw cur"></i>current <i class="sw miss"></i>missing <i class="sw extra"></i>extra</span></div>
-      <div id="view-rebuild" class="view"></div>
+    <div class="view" id="view-target"></div>
+  </section>
+
+  <section class="pane" id="pane-rebuild">
+    <div class="pane-head">
+      <span class="pane-title">Rebuild</span>
+      <ol class="phases" id="phases" aria-label="step phases">
+        <li data-p="0">scan</li><li data-p="1">candidates</li><li data-p="2">chosen</li><li data-p="3">applied</li><li data-p="4">verified</li>
+      </ol>
+    </div>
+    <div class="view" id="view-rebuild">
+      <div class="badge" id="badge" hidden></div>
+      <div class="legend" id="legend"></div>
     </div>
   </section>
-  <aside>
-    <div class="metric-box">
-      <div class="metric-head"><span id="metric-name">IoU</span> <b id="metric-value">-</b></div>
-      <canvas id="curve" width="360" height="120"></canvas>
-      <div id="timing" class="timing"></div>
+
+  <aside class="side">
+    <div class="card metric">
+      <div class="metric-row">
+        <span class="metric-name" id="metric-name">IoU</span>
+        <span class="metric-value" id="metric-value">&ndash;</span>
+        <span class="metric-delta" id="metric-delta"></span>
+      </div>
+      <canvas id="curve" height="96"></canvas>
+      <div class="tbar" id="tbar" title="real time per phase, summed over the loop"></div>
+      <div class="tlegend" id="tlegend"></div>
+      <div class="summary" id="summary" hidden></div>
     </div>
-    <div id="feed" class="feed"></div>
+    <div class="feed" id="feed" aria-live="polite"></div>
+    <div class="card program" id="program" hidden></div>
   </aside>
 </main>
-<footer>
-  <button id="play" class="btn">Play</button>
-  <input id="slider" type="range" min="0" max="0" value="0">
-  <span id="frame-label" class="frame-label">-</span>
-  <label class="small">speed <select id="speed"><option value="1500">slow</option><option value="700" selected>normal</option><option value="250">fast</option></select></label>
-  <label class="small"><input id="ghost" type="checkbox" checked> target ghost</label>
+
+<footer class="transport">
+  <button id="play" class="btn icon" title="Play / pause (space)" aria-label="Play">
+    <svg viewBox="0 0 24 24" class="i-play"><path d="M7 4.5v15l12-7.5z"/></svg>
+    <svg viewBox="0 0 24 24" class="i-pause"><path d="M6.5 4.5h4v15h-4zM13.5 4.5h4v15h-4z"/></svg>
+  </button>
+  <input id="slider" type="range" min="0" max="0" value="0" step="1" aria-label="step">
+  <span class="frame-label" id="frame-label">&ndash;</span>
+  <label class="speed">speed
+    <select id="speed">
+      <option value="0.5">0.5x</option><option value="1" selected>1x</option><option value="2">2x</option><option value="4">4x</option>
+      <option value="8">8x</option><option value="16">16x</option>
+    </select>
+  </label>
+  <span class="realtime" id="realtime"></span>
 </footer>
-<div id="drop" class="drop hidden">Drop trace.jsonl</div>
+
+<div class="empty" id="empty">
+  <div class="empty-card">
+    <div class="empty-title">Replay a cadflash run</div>
+    <p>Drop a <code>trace.jsonl</code> anywhere on this page.</p>
+    <p class="server-only">The local server is running: drop a mesh (<code>.stl .obj .ply .3mf</code>) or a sketch image (<code>.png .jpg</code>) to run the pipeline and replay it.</p>
+    <p class="local-only">Running a mesh or an image needs the local server: <code>cadflash ui</code>.</p>
+  </div>
+</div>
+<div class="drop" id="drop" hidden><div>Drop to open</div></div>
+<div class="busy" id="busy" hidden><div class="spinner"></div><div id="busy-text">Running&hellip;</div></div>
+<div class="toast" id="toast" hidden></div>
 <script type="module" src="app.js"></script>
 </body>
 </html>

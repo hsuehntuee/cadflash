@@ -1,4 +1,4 @@
-"""cadflash command line: ``cadflash demo|gen|ui|validate`` plus the commands each track registers."""
+"""cadflash command line: ``cadflash demo|gen|ui|share|validate`` plus the commands each track registers."""
 from __future__ import annotations
 
 import argparse
@@ -102,7 +102,12 @@ def cmd_demo(args) -> int:
             continue
         out_dir = Path(args.out) / f"{t}-{args.seed}"
         print(f"== demo {t}  seed {args.seed}  policy {args.policy}  -> {out_dir}")
-        res = tracks[t].run_demo(args.seed, out_dir, args.policy)
+        try:
+            res = tracks[t].run_demo(args.seed, out_dir, args.policy)
+        except ValueError as e:  # e.g. a policy name the track does not know
+            print(f"demo {t}: {e}", file=sys.stderr)
+            rc = 2
+            continue
         res = dict(res)
         res.setdefault("trace", str(out_dir / "trace.jsonl"))
         print_run(res)
@@ -152,7 +157,22 @@ def cmd_gen(args) -> int:
 def cmd_ui(args) -> int:
     from .ui.server import serve
 
-    serve(args.trace, port=args.port, open_browser=not args.no_browser)
+    if args.trace and not Path(args.trace).is_file():
+        print(f"no such trace: {args.trace}", file=sys.stderr)
+        return 1
+    serve(args.trace, port=args.port, open_browser=not args.no_browser, out_dir=args.out)
+    return 0
+
+
+def cmd_share(args) -> int:
+    from .ui.share import write_share_html
+
+    if not Path(args.trace).is_file():
+        print(f"no such trace: {args.trace}", file=sys.stderr)
+        return 1
+    out = args.out or str(Path(args.trace).with_name("replay.html"))
+    size = write_share_html(args.trace, out, compress=not args.no_compress)
+    print(f"wrote {out} ({size / 1024:.0f} KB); open it in a browser, no server needed")
     return 0
 
 
@@ -180,7 +200,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("track", nargs="?", default="a", choices=["a", "b", "all"])
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out", default="cadflash_out")
-    p.add_argument("--policy", choices=["search", "neural-stub"], default="search")
+    p.add_argument("--policy", default="search", help="decision policy passed to the track (search, neural-stub, ...)")
     p.set_defaults(func=cmd_demo)
 
     p = sub.add_parser("gen", help="write generated samples for inspection")
@@ -191,11 +211,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--family", default=None, help="Track A family (default: cycle through all)")
     p.set_defaults(func=cmd_gen)
 
-    p = sub.add_parser("ui", help="serve the trace viewer")
+    p = sub.add_parser("ui", help="serve the viewer on 127.0.0.1; replays a trace or runs a dropped mesh/image")
     p.add_argument("trace", nargs="?", default=None)
     p.add_argument("--port", type=int, default=8642)
+    p.add_argument("--out", default="cadflash_out", help="where runs started from the page are written (DIR/ui-runs)")
     p.add_argument("--no-browser", action="store_true")
     p.set_defaults(func=cmd_ui)
+
+    p = sub.add_parser("share", help="write one self-contained replay.html for a trace (opens from file://)")
+    p.add_argument("trace")
+    p.add_argument("-o", "--out", default=None, help="output file (default: replay.html next to the trace)")
+    p.add_argument("--no-compress", action="store_true", help="embed the trace as plain text instead of gzip+base64")
+    p.set_defaults(func=cmd_share)
 
     p = sub.add_parser("validate", help="check a trace.jsonl against the event schema")
     p.add_argument("trace")

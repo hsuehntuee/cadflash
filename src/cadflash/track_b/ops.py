@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from ._compat import OpRegistry, OpSpec, ParamSpec
 
-SNAP_KINDS = ("axis", "weld", "tangent", "equal_radius", "concentric")
+SNAP_KINDS = ("axis", "weld", "tangent", "equal_radius", "concentric", "close")
 
 _F = lambda n, lo=None, hi=None: ParamSpec(n, "float", lo, hi)  # noqa: E731
 

@@ -61,3 +61,65 @@ def test_profile_bounds():
     assert profile_bounds({"type": "circle", "cx": 1, "cy": 2, "r": 3}) == (-2, -1, 4, 5)
     b = profile_bounds({"type": "rect", "cx": 0, "cy": 0, "w": 2, "h": 2, "rot": 45})
     assert b[2] == pytest.approx(2 ** 0.5)
+
+
+# ---------------------------------------------------------------- M1: concave polygons
+
+L_PTS = [[0, 0], [10, 0], [10, 3], [3, 3], [3, 10], [0, 10]]
+
+
+def test_concave_polygon_bounds_and_inside():
+    p = {"type": "polygon", "points": L_PTS}
+    assert profile_bounds(p) == (0, 0, 10, 10)
+    u, v = pts((1, 9), (9, 1), (5, 5), (2.9, 2.9), (3.1, 3.1))
+    assert inside(u, v, p).tolist() == [True, True, False, True, False]
+    # corner rounding only removes area: the bounds stay valid
+    assert profile_bounds(dict(p, corner_r=1.0)) == (0, 0, 10, 10)
+
+
+def test_corner_r_rounds_convex_corners_only():
+    """corner_r on a concave polygon = morphological opening by a disk: convex corners round,
+    the reflex corner at (3, 3) stays sharp."""
+    from scipy import ndimage
+
+    p = {"type": "polygon", "points": L_PTS, "corner_r": 1.0}
+    g = np.linspace(-0.5, 10.5, 441) + 1.234e-4  # off the edges: on-edge points are a convention
+    U, V = np.meshgrid(g, g, indexing="ij")
+    sharp = inside(U, V, {"type": "polygon", "points": L_PTS})
+    rounded = inside(U, V, p)
+    assert not (rounded & ~sharp).any()
+    # convex corner (10, 0): the corner point is cut off, a point 1.5 in is kept
+    u, v = pts((9.95, 0.05), (9.0, 1.0), (0.05, 9.95), (0.05, 0.05))
+    assert inside(u, v, p).tolist() == [False, True, False, False]
+    # reflex corner (3, 3): material right next to it is kept on both sides
+    u, v = pts((3.05, 2.95), (2.95, 3.05), (2.95, 2.95))
+    assert inside(u, v, p).tolist() == [True, True, True]
+    # raster opening with a disk of the same radius agrees almost everywhere
+    step = g[1] - g[0]
+    rr = int(round(1.0 / step))
+    yy, xx = np.mgrid[-rr:rr + 1, -rr:rr + 1]
+    disk = xx * xx + yy * yy <= rr * rr
+    opened = ndimage.binary_opening(sharp, structure=disk)
+    assert (opened != rounded).mean() < 0.003
+
+
+def test_crossing_fast_path_matches_general_path():
+    from cadflash.track_a.profiles import _crossing
+
+    rng = np.random.default_rng(3)
+    u = (np.arange(40) + 0.5)[:, None]
+    v = (np.arange(30) + 0.5)[None, :]
+    for _ in range(200):
+        n = rng.integers(3, 17)
+        P = rng.uniform(-3, 43, (n, 2)).round(int(rng.integers(0, 3)))
+        if rng.uniform() < 0.3:
+            P[:, 1] = np.round(P[:, 1]) + 0.5  # vertices exactly on sample rows
+        U, V = np.broadcast_arrays(u, v)
+        assert np.array_equal(_crossing(u, v, P), _crossing(U.copy(), V.copy(), P))
+
+
+def test_large_radius_keeps_polygon_sharp():
+    p = {"type": "polygon", "points": L_PTS, "corner_r": 4.0}  # inner polygon degenerates
+    g = np.linspace(0, 10, 101)
+    U, V = np.meshgrid(g, g, indexing="ij")
+    assert np.array_equal(inside(U, V, p), inside(U, V, {"type": "polygon", "points": L_PTS}))

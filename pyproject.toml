@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cadflash"
-version = "0.0.1"
+version = "0.1.0.dev0"
 description = "Rebuild editable CAD step by step with a small, fast, local decision model, and watch every decision."
 readme = "README.md"
 license = "Apache-2.0"
@@ -27,16 +27,20 @@ dependencies = [
 
 [project.optional-dependencies]
 sketch = ["opencv-python-headless>=4.9", "ezdxf>=1.3"]
+mesh = ["manifold3d>=2.5"]
 cad = ["cadquery>=2.5"]
 model = ["torch>=2.2"]
+browser-test = ["playwright"]
 dev = ["pytest", "ruff"]
-all = ["cadflash[sketch,cad,model]"]
+all = ["cadflash[sketch,mesh,cad,model]"]
 
 [project.scripts]
 cadflash = "cadflash.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/cadflash"]
+# the viewer's static files (HTML, CSS, JS) are package data; list them so no default filter drops them
+artifacts = ["src/cadflash/ui/static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

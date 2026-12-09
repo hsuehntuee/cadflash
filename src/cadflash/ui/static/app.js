@@ -1,412 +1,856 @@
-// cadflash trace viewer: replays a trace.jsonl (schema v1). No build step.
-import * as THREE from "three";
-import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+// cadflash viewer: replays a trace.jsonl (schema v1). Plain ES modules, no third-party code.
+import { actionLabel, buildFrames, decodeImage, decodeMesh, decodeVoxels, keyParams, parseTrace, primaryOf, traceTiming, b64ToBytes } from "./trace.js";
+import { actionOutline, boxLines, groundGrid, meshBounds, meshGeometry, occupiedBounds, regionBox, voxelSurface } from "./geometry.js";
+import { OrbitCamera, Viewport, measureFps } from "./viewport3d.js";
+import { SketchView } from "./sketch2d.js";
+import { Theme } from "./theme.js";
 
 const $ = (id) => document.getElementById(id);
-const COLORS = { cur: 0xc9d1e0, target: 0x9aa3b5, miss: 0xff4d5a, extra: 0x3d8bff };
+const PHASES = ["scan", "candidates", "chosen", "applied", "verified"];
+const PHASE_EDGES = [0, 0.2, 0.4, 0.58, 0.76, 1];
+const DUR = { start: 1.0, step: 1.5, end: 1.6 }; // seconds per frame at 1x
+const MESH_EXT = ["stl", "obj", "ply", "3mf"], IMAGE_EXT = ["png", "jpg", "jpeg"];
+const MAX_REGION_BOXES = 16, MAX_CANDIDATE_OUTLINES = 5;
 
-// ------------------------------------------------------------------ trace parsing
-function parseTrace(text) {
-  const events = [];
-  for (const line of text.split(/\r?\n/)) {
-    const s = line.trim();
-    if (!s) continue;
-    try { events.push(JSON.parse(s)); } catch (e) { console.warn("bad line", e); }
-  }
-  events.sort((a, b) => a.seq - b.seq);
-  return events;
+const theme = new Theme();
+const app = {
+  built: null, frames: [], timeline: [], total: 0, idx: 0, phase: 4, time: 0, speed: 1, playing: false,
+  track: null, server: false, embedded: false, runId: null, name: "", ready: false, error: null,
+  a: null, b: null, views: { a: null, b: null }, cam: null, shownKey: "", editSeq: 0, edited: null,
+};
+
+// ------------------------------------------------------------------ small helpers
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const ms = (x, d = 1) => (typeof x === "number" && isFinite(x) ? x.toFixed(x >= 100 ? 0 : d) : "-");
+const METRIC_NAMES = { iou: "IoU", f1: "F1", coverage: "coverage", score: "score" };
+const metricLabel = (k) => METRIC_NAMES[k] || String(k).replace(/_/g, " ");
+const fmtMetric = (v) => (typeof v === "number" ? v.toFixed(4) : "-");
+const basename = (p) => String(p || "").split(/[\\/]/).pop();
+const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+const thousands = (n) => Number(n).toLocaleString("en-US");
+
+function toast(msg, ttl = 6000) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { t.hidden = true; }, ttl);
 }
 
-function b64ToBytes(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+function fail(msg) {
+  app.error = String(msg);
+  console.error("cadflash viewer:", msg);
+  toast(String(msg), 10000);
+}
+
+// ------------------------------------------------------------------ views
+function viewsFor(track) {
+  const tEl = $("view-target"), rEl = $("view-rebuild");
+  if (app.track !== track) {
+    for (const el of [tEl, rEl]) for (const c of [...el.querySelectorAll("canvas")]) c.remove();
+    app.views.a = app.views.b = null;
+  }
+  if (track === "b") {
+    if (!app.views.b) app.views.b = { target: new SketchView(tEl, theme), rebuild: new SketchView(rEl, theme) };
+    return app.views.b;
+  }
+  if (!app.views.a) {
+    app.cam = app.cam || new OrbitCamera();
+    const t = new Viewport(tEl, app.cam, theme), r = new Viewport(rEl, app.cam, theme);
+    t.onRefit = r.onRefit = () => app.a && app.cam.fit(app.a.bounds);
+    app.views.a = { target: t, rebuild: r };
+  }
+  return app.views.a;
+}
+const currentViews = () => (app.track === "b" ? app.views.b : app.views.a);
+const afterRender = () => { const v = currentViews(); return v ? Promise.all([v.target.afterRender(), v.rebuild.afterRender()]) : Promise.resolve(); };
+
+theme.listeners.add(() => {
+  const v = currentViews();
+  if (v) { v.target.requestRender(); v.rebuild.requestRender(); }
+  drawCurve();
+});
+
+// ------------------------------------------------------------------ Track A scene
+const geoCache = new WeakMap();
+function voxGeo(src, which, grid, meta) {
+  let m = geoCache.get(src);
+  if (!m) { m = new Map(); geoCache.set(src, m); }
+  let g = m.get(which);
+  if (!g) { g = voxelSurface(grid, meta.shape, meta.origin, meta.pitch); m.set(which, g); }
+  return g;
+}
+
+// Show voxel grid `grid` (decoded from payload object `src`, part `which`) as layer `name`.
+function setVox(view, name, src, which, grid, meta, style = {}) {
+  const tag = name + ":src", prev = view[tag];
+  const same = prev ? src && prev[0] === src && prev[1] === which : !src;
+  if (same) return;
+  view[tag] = src ? [src, which] : null;
+  if (!src || !grid) { view.clear(name); view.clear(name + "-edges"); return; }
+  const g = voxGeo(src, which, grid, meta);
+  view.set(name, { type: "surface", pos: g.pos, nrm: g.nrm, uv: g.uv, index: g.index, color: style.color,
+    alpha: style.alpha ?? 1, edgeDark: style.edgeDark ?? 0.045, order: style.order || 0, spec: style.spec });
+  if (style.edges) view.set(name + "-edges", { type: "lines", pos: g.edges, color: "edge", alpha: style.edgeAlpha ?? 0.55, mode: "depth" });
+  else view.clear(name + "-edges");
+}
+
+function setMesh(view, name, geo, color) {
+  view.set(name, { type: "surface", pos: geo.pos, nrm: geo.nrm, color, alpha: 1, spec: 0.14 });
+  view.set(name + "-edges", { type: "lines", pos: geo.edges, color: "edge", alpha: 0.85, mode: "depth", width: 2 });
+}
+
+function setStatic(view, name, key, spec) {
+  const tag = name + ":src";
+  if (view[tag] === key) return;
+  view[tag] = key;
+  if (!spec) view.clear(name); else view.set(name, spec);
+}
+
+function prepareA(built) {
+  const st = (built.start && built.start.data) || {};
+  const target = decodeVoxels(st.target);
+  const tmesh = decodeMesh(st.target_mesh);
+  const fmesh = built.end ? decodeMesh(built.end.data.final_mesh) : null;
+  let bounds = tmesh ? meshBounds(tmesh.vertices) : target ? occupiedBounds(target.grid, target.shape, target.origin, target.pitch) : null;
+  const meta = target || built.frames.map((f) => decodeVoxels(f.state)).find(Boolean);
+  if (!bounds && meta) {
+    const o = meta.origin, p = meta.pitch, s = meta.shape;
+    bounds = [o[0], o[1], o[2], o[0] + s[0] * p, o[1] + s[1] * p, o[2] + s[2] * p];
+  }
+  if (!bounds) bounds = [-50, -50, -50, 50, 50, 50];
+  const ctx = { st, target, meta, tmesh, fmesh, bounds, grid: groundGrid(bounds) };
+  ctx.targetGeo = tmesh ? meshGeometry(tmesh.vertices, tmesh.faces) : null;
+  ctx.finalGeo = fmesh ? meshGeometry(fmesh.vertices, fmesh.faces) : null;
+  ctx.ghostEdges = ctx.targetGeo ? ctx.targetGeo.edges : target ? voxGeo(st.target, "grid", target.grid, target).edges : null;
+  return ctx;
+}
+
+function installA(views) {
+  const A = app.a;
+  for (const v of [views.target, views.rebuild]) {
+    v.clearAll();
+    for (const k of Object.keys(v)) if (k.endsWith(":src")) delete v[k];
+    v.set("grid-minor", { type: "lines", pos: A.grid.minor, color: "gridMinor", mode: "grid", fade: { center: A.grid.center, radius: A.grid.radius } });
+    v.set("grid-major", { type: "lines", pos: A.grid.major, color: "gridMajor", mode: "grid", fade: { center: A.grid.center, radius: A.grid.radius } });
+  }
+  if (A.targetGeo) setMesh(views.target, "target", A.targetGeo, "target");
+  else if (A.target) setVox(views.target, "target", A.st.target, "grid", A.target.grid, A.target, { color: "target", edges: true });
+  if (A.ghostEdges) views.rebuild.set("ghost", { type: "lines", pos: A.ghostEdges, color: "edge", alpha: 0.16, mode: "depth" });
+  app.cam.fit(A.bounds);
+}
+
+function regionBoxes(regions) {
+  const boxes = [];
+  for (const r of regions || []) {
+    const b = regionBox(r);
+    if (b) boxes.push(b);
+    if (boxes.length >= MAX_REGION_BOXES) break;
+  }
+  if (!boxes.length) return null;
+  const out = new Float32Array(boxes.length * 72);
+  boxes.forEach((b, i) => out.set(boxLines(b), i * 72));
   return out;
 }
 
-// np.packbits order: big-endian bits, C order (x slowest, z fastest)
-function unpackBits(b64, n) {
-  const bytes = b64ToBytes(b64);
-  const out = new Uint8Array(n);
-  for (let i = 0; i < n; i++) out[i] = (bytes[i >> 3] >> (7 - (i & 7))) & 1;
+function outlines(actions) {
+  const parts = actions.map((a) => actionOutline(a, app.a.bounds)).filter(Boolean);
+  if (!parts.length) return null;
+  const n = parts.reduce((s, p) => s + p.length, 0), out = new Float32Array(n);
+  let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
   return out;
 }
 
-const decodeCache = new WeakMap();
-function decodeVoxels(p) {
-  if (!p) return null;
-  if (decodeCache.has(p)) return decodeCache.get(p);
-  const [nx, ny, nz] = p.shape;
-  const n = nx * ny * nz;
-  let r;
-  if (p.kind === "voxels") r = { shape: p.shape, origin: p.origin, pitch: p.pitch, grid: unpackBits(p.data, n) };
-  else if (p.kind === "voxels_pair") r = { shape: p.shape, origin: p.origin, pitch: p.pitch,
-    missing: unpackBits(p.missing, n), extra: unpackBits(p.extra, n) };
-  decodeCache.set(p, r);
-  return r;
-}
-
-const imageCache = new Map();
-function decodeImage(p) {
-  if (!p || p.kind !== "image") return null;
-  if (imageCache.has(p.data)) return imageCache.get(p.data);
-  const img = new Image();
-  img.src = "data:image/png;base64," + p.data;
-  imageCache.set(p.data, img);
-  return img;
-}
-
-// ------------------------------------------------------------------ frames
-function primaryOf(metrics) {
-  if (!metrics) return ["metric", null];
-  for (const k of ["iou", "coverage", "f1"]) if (k in metrics) return [k, metrics[k]];
-  for (const [k, v] of Object.entries(metrics)) if (typeof v === "number") return [k, v];
-  return ["metric", null];
-}
-
-function buildFrames(events) {
-  const start = events.find((e) => e.type === "run.start");
-  const end = events.find((e) => e.type === "run.end");
-  const frames = [];
-  let state = null, error = null, metrics = null;
-  const bySteps = new Map();
-  for (const ev of events) {
-    if (ev.type === "verify.metrics" && ev.step < 0) { error = ev.data.error; metrics = ev.data.metrics; }
-    if (ev.step < 0) continue;
-    if (!bySteps.has(ev.step)) bySteps.set(ev.step, []);
-    bySteps.get(ev.step).push(ev);
+function renderA(f, phase) {
+  const views = app.views.a, A = app.a, R = views.rebuild, T = views.target;
+  let state = f.state, error = f.error, showErr = true, scan = null, cand = null, chosen = null, final = false;
+  if (f.kind === "step") {
+    if (phase < 3) { state = f.before.state; error = f.before.error; }
+    else if (phase === 3) { state = f.applied ? f.applied.state : f.state; showErr = false; }
+    if (phase === 0 && f.scan) scan = f.scan.regions;
+    if (phase === 1) cand = f.candidates.slice(0, MAX_CANDIDATE_OUTLINES).map((c) => c.action);
+    if ((phase === 2 || phase === 3) && f.chosen) chosen = [f.chosen.action];
+  } else if (f.kind === "end" && A.finalGeo) {
+    final = true;
   }
-  frames.push({ step: -1, state, error, metrics, decision: null, label: "start", reverted: false });
-  for (const step of [...bySteps.keys()].sort((a, b) => a - b)) {
-    const evs = bySteps.get(step);
-    const get = (t) => evs.find((e) => e.type === t);
-    const chosen = get("decision.chosen"), applied = get("exec.applied"), vm = get("verify.metrics");
-    const reverted = get("exec.reverted"), scan = get("observe.scan"), feats = get("feature.detected");
-    const cands = get("decision.candidates");
-    let fs = state, fe = error, fm = metrics;
-    if (applied && vm && !reverted) { fs = applied.data.state; fe = vm.data.error; fm = vm.data.metrics; }
-    frames.push({
-      step, state: fs, error: fe, metrics: fm, reverted: !!reverted,
-      attempted: reverted && applied ? applied.data.state : null,
-      decision: chosen ? chosen.data : null, label: chosen ? chosen.data.label : "",
-      exec_ms: applied ? applied.data.ms : null, verify_ms: vm ? vm.data.ms : null,
-      scan_ms: scan ? scan.data.ms : null, regions: scan ? scan.data.regions.length : 0,
-      features: feats ? feats.data.features.length : 0, candidates: cands ? cands.data.candidates.length : 0,
-      delta: vm ? vm.data.delta : null, t_ms: evs[evs.length - 1].t_ms,
-    });
-    state = fs; error = fe; metrics = fm;
-  }
-  if (end) frames.push({ step: "end", state, error, metrics: end.data.metrics, decision: null,
-    label: `end: ${end.data.status}`, reverted: false, end: end.data });
-  return { start, end, frames };
-}
-
-// ------------------------------------------------------------------ 3D view
-class VoxelView {
-  constructor(el) {
-    this.el = el;
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
-    this.renderer.setPixelRatio(window.devicePixelRatio);
-    el.appendChild(this.renderer.domElement);
-    this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(35, 1, 0.1, 1e5);
-    this.camera.up.set(0, 0, 1);
-    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
-    this.controls.enableDamping = true;
-    this.scene.add(new THREE.AmbientLight(0xffffff, 0.55));
-    const d1 = new THREE.DirectionalLight(0xffffff, 1.6); d1.position.set(1, -1.5, 2); this.scene.add(d1);
-    const d2 = new THREE.DirectionalLight(0xffffff, 0.5); d2.position.set(-1, 1, -0.5); this.scene.add(d2);
-    this.group = new THREE.Group();
-    this.scene.add(this.group);
-    this.peers = [];
-    this.syncing = false;
-    this.controls.addEventListener("change", () => this.sync());
-    new ResizeObserver(() => this.resize()).observe(el);
-    this.resize();
-    const loop = () => { this.controls.update(); this.renderer.render(this.scene, this.camera); requestAnimationFrame(loop); };
-    loop();
-  }
-  sync() {
-    if (this.syncing) return;
-    for (const p of this.peers) {
-      p.syncing = true;
-      p.camera.position.copy(this.camera.position); p.controls.target.copy(this.controls.target);
-      p.controls.update(); p.syncing = false;
+  if (app.edited && f.kind === "end") {
+    const E = app.edited;
+    setVox(R, "part", E.key, "grid", E.grid, A.meta, { color: "part", edges: true });
+    setVox(R, "missing", E.key, "missing", E.missing, A.meta, { color: "missing", alpha: 0.32, order: 1, edgeDark: 0 });
+    setVox(R, "extra", E.key, "extra", E.extra, A.meta, { color: "extra", alpha: 0.6, order: 2, edgeDark: 0 });
+    R.setVisible("final", false); R.setVisible("final-edges", false);
+  } else {
+    const sv = state ? decodeVoxels(state) : null;
+    if (final) {
+      setVox(R, "part", null, "grid", null, null);
+      if (R["final:src"] !== A.finalGeo) { R["final:src"] = A.finalGeo; setMesh(R, "final", A.finalGeo, "final"); }
+      R.setVisible("final", true); R.setVisible("final-edges", true);
+    } else {
+      setVox(R, "part", sv ? state : null, "grid", sv && sv.grid, sv, { color: "part", edges: true });
+      R.setVisible("final", false); R.setVisible("final-edges", false);
     }
+    const ev = showErr && error && !final ? decodeVoxels(error) : null;
+    setVox(R, "missing", ev ? error : null, "missing", ev && ev.missing, ev, { color: "missing", alpha: 0.32, order: 1, edgeDark: 0 });
+    setVox(R, "extra", ev ? error : null, "extra", ev && ev.extra, ev, { color: "extra", alpha: 0.6, order: 2, edgeDark: 0 });
   }
-  resize() {
-    const w = this.el.clientWidth || 300, h = this.el.clientHeight || 300;
-    this.renderer.setSize(w, h, false);
-    this.camera.aspect = w / h; this.camera.updateProjectionMatrix();
-    if (this.framed) this.frame(...this.framed);
-  }
-  frame(origin, shape, pitch) {
-    this.framed = [origin, shape, pitch];
-    const size = shape.map((s) => s * pitch);
-    const c = new THREE.Vector3(origin[0] + size[0] / 2, origin[1] + size[1] / 2, origin[2] + size[2] / 2);
-    const r = 0.5 * Math.hypot(...size) * 0.8;  // the part fills about 60/64 of the grid
-    const fov = (this.camera.fov * Math.PI) / 180;
-    const dist = r / Math.sin(fov / 2) / Math.min(1, this.camera.aspect);
-    const dir = new THREE.Vector3(0.55, -0.75, 0.5).normalize();
-    this.controls.target.copy(c);
-    this.camera.position.copy(c.clone().addScaledVector(dir, dist));
-    this.camera.near = dist / 100; this.camera.far = dist * 10; this.camera.updateProjectionMatrix();
-    this.controls.update();
-  }
-  clear() {
-    for (const m of [...this.group.children]) { m.geometry.dispose(); m.material.dispose(); this.group.remove(m); }
-  }
-  // layers: [{grid, color, opacity, surface}]
-  show(meta, layers) {
-    this.clear();
-    if (!meta) return;
-    const [nx, ny, nz] = meta.shape, p = meta.pitch, o = meta.origin;
-    const geo = new THREE.BoxGeometry(p * 0.97, p * 0.97, p * 0.97);
-    const m4 = new THREE.Matrix4();
-    for (const L of layers) {
-      if (!L.grid) continue;
-      const g = L.grid, idx = [];
-      const at = (i, j, k) => (i < 0 || j < 0 || k < 0 || i >= nx || j >= ny || k >= nz) ? 0 : g[(i * ny + j) * nz + k];
-      for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) for (let k = 0; k < nz; k++) {
-        if (!g[(i * ny + j) * nz + k]) continue;
-        if (L.surface !== false && at(i - 1, j, k) && at(i + 1, j, k) && at(i, j - 1, k) && at(i, j + 1, k) &&
-            at(i, j, k - 1) && at(i, j, k + 1)) continue;
-        idx.push(i, j, k);
-      }
-      const n = idx.length / 3;
-      if (!n) continue;
-      const mat = new THREE.MeshStandardMaterial({ color: L.color, transparent: L.opacity < 1, opacity: L.opacity,
-        depthWrite: L.opacity >= 1, roughness: 0.6, metalness: 0.1 });
-      const mesh = new THREE.InstancedMesh(geo.clone(), mat, n);
-      for (let q = 0; q < n; q++) {
-        m4.makeTranslation(o[0] + (idx[3 * q] + 0.5) * p, o[1] + (idx[3 * q + 1] + 0.5) * p, o[2] + (idx[3 * q + 2] + 0.5) * p);
-        mesh.setMatrixAt(q, m4);
-      }
-      mesh.renderOrder = L.opacity < 1 ? 2 : 1;
-      this.group.add(mesh);
-    }
-    geo.dispose();
-  }
+  const scanKey = scan ? f.scan : null;
+  const sb = scan ? regionBoxes(scan) : null;
+  setStatic(R, "scan", scanKey, sb && { type: "lines", pos: sb, color: "scan", alpha: 0.9, mode: "xray", order: 1, width: 2 });
+  setStatic(T, "scan", scanKey, sb && { type: "lines", pos: sb, color: "scan", alpha: 0.9, mode: "xray", order: 1, width: 2 });
+  const cKey = cand ? f.candidates : null;
+  const co = cand ? outlines(cand) : null;
+  setStatic(R, "cands", cKey, co && { type: "lines", pos: co, color: "scan", alpha: 0.8, mode: "xray", width: 2 });
+  const chKey = chosen ? f.chosen : null;
+  const cut = chosen && (chosen[0].op === "hole" || (chosen[0].params && chosen[0].params.mode === "cut"));
+  const cho = chosen ? outlines(chosen) : null;
+  setStatic(R, "chosen", chKey, cho && { type: "lines", pos: cho, color: cut ? "cut" : "accent", alpha: 1, mode: "xray", order: 2, width: 3 });
+  R.requestRender(); T.requestRender();
 }
 
-// ------------------------------------------------------------------ 2D view (Track B)
-class SketchView {
-  constructor(el) {
-    this.el = el;
-    this.canvas = document.createElement("canvas");
-    el.appendChild(this.canvas);
-    new ResizeObserver(() => this.redraw()).observe(el);
-    this.args = null;
+// ------------------------------------------------------------------ Track B scene
+async function prepareB(built) {
+  const st = (built.start && built.start.data) || {};
+  const cfg = st.config || {};
+  const pending = [st.target, ...built.frames.map((f) => f.error), ...built.frames.map((f) => f.before && f.before.error)];
+  const bitmaps = new Map();
+  await Promise.all(pending.filter((p) => p && p.kind === "image").map(async (p) => { bitmaps.set(p, await decodeImage(p)); }));
+  let extent = null;
+  const s = cfg.mm_per_px, wp = cfg.work_px;
+  if (typeof s === "number" && Array.isArray(wp) && wp.length === 2) extent = [0, 0, wp[0] * s, wp[1] * s];
+  if (!extent) {
+    const withBounds = built.frames.find((f) => f.state && Array.isArray(f.state.bounds));
+    if (withBounds) extent = withBounds.state.bounds.slice(0, 4);
   }
-  draw(image, entities, bounds, fade) { this.args = [image, entities, bounds, fade]; this.redraw(); }
-  redraw() {
-    const c = this.canvas, dpr = window.devicePixelRatio || 1;
-    const W = this.el.clientWidth || 300, H = this.el.clientHeight || 300;
-    c.width = W * dpr; c.height = H * dpr; c.style.width = W + "px"; c.style.height = H + "px";
-    const ctx = c.getContext("2d");
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, W, H);
-    if (!this.args) return;
-    const [image, entities, bounds, fade] = this.args;
-    let b = bounds;
-    if (!b && image) b = [0, 0, image.naturalWidth || 1, image.naturalHeight || 1];
-    if (!b) return;
-    const bw = b[2] - b[0], bh = b[3] - b[1];
-    const s = Math.min((W - 20) / bw, (H - 20) / bh);
-    const ox = (W - bw * s) / 2, oy = (H - bh * s) / 2;
-    const X = (x) => ox + (x - b[0]) * s, Y = (y) => oy + (b[3] - y) * s; // Y up
-    if (image) {
-      const paint = () => { ctx.globalAlpha = fade ? 0.35 : 1; ctx.drawImage(image, ox, oy, bw * s, bh * s); ctx.globalAlpha = 1; };
-      if (image.complete) paint(); else image.onload = () => this.redraw();
-    }
-    ctx.lineWidth = 2; ctx.lineCap = "round";
-    for (const e of entities || []) {
-      const p = e.params || {};
-      ctx.strokeStyle = e.op === "line" ? "#ffb020" : e.op === "arc" ? "#3dd6ff" : "#5ee07a";
-      ctx.beginPath();
-      if (e.op === "line") { ctx.moveTo(X(p.x1), Y(p.y1)); ctx.lineTo(X(p.x2), Y(p.y2)); }
-      else if (e.op === "circle") ctx.arc(X(p.cx), Y(p.cy), p.r * s, 0, 2 * Math.PI);
-      else if (e.op === "arc") {
-        // CCW from a0 to a1 in degrees with Y up == clockwise on the Y-down canvas
-        const a0 = -p.a0 * Math.PI / 180, a1 = -p.a1 * Math.PI / 180;
-        ctx.arc(X(p.cx), Y(p.cy), p.r * s, a0, a1, true);
-      }
-      ctx.stroke();
-    }
-  }
+  if (!extent && st.target && st.target.w) extent = [0, 0, st.target.w, st.target.h];
+  if (!extent) extent = [0, 0, 100, 100];
+  return { st, bitmaps, extent, target: bitmaps.get(st.target) || null };
 }
 
-// ------------------------------------------------------------------ app state
-const app = { trace: null, frames: [], idx: 0, timer: null, views: null, track: null, metricName: "IoU" };
+const ents = (state) => (state && state.kind === "entities2d" && Array.isArray(state.entities) ? state.entities : []);
+const GEOMETRIC = new Set(["line", "arc", "circle"]);
 
-function ensureViews(track) {
-  if (app.views && app.track === track) return app.views;
-  for (const id of ["view-target", "view-rebuild"]) $(id).innerHTML = "";
-  if (track === "b") app.views = { target: new SketchView($("view-target")), rebuild: new SketchView($("view-rebuild")) };
-  else {
-    const t = new VoxelView($("view-target")), r = new VoxelView($("view-rebuild"));
-    t.peers = [r]; r.peers = [t];
-    app.views = { target: t, rebuild: r };
+function renderB(f, phase) {
+  const B = app.b, views = app.views.b;
+  let state = f.state, error = f.error, boxes = [], ghosts = [], highlight = [];
+  if (f.kind === "step") {
+    if (phase < 3) { state = f.before.state; error = f.before.error; }
+    else if (phase === 3 && f.applied) state = f.applied.state;
+    if (phase === 0 && f.scan) boxes = f.scan.regions.map((r) => r.bbox).filter((b) => Array.isArray(b) && b.length === 4);
+    if (phase === 1) ghosts = f.candidates.slice(0, 12).map((c) => c.action).filter((a) => a && GEOMETRIC.has(a.op));
+    if (phase === 2 && f.chosen && GEOMETRIC.has(f.chosen.action.op)) ghosts = [f.chosen.action];
   }
-  app.track = track;
-  document.querySelector(".legend").style.display = track === "b" ? "none" : "";
-  return app.views;
+  const list = ents(state);
+  if (f.kind === "step" && phase >= 3) {
+    const old = new Set(ents(f.before.state).map((e) => JSON.stringify(e)));
+    highlight = list.filter((e) => !old.has(JSON.stringify(e)));
+  }
+  views.target.set({ extent: B.extent, image: B.target, boxes });
+  views.rebuild.set({ extent: B.extent, errorMap: B.bitmaps.get(error) || null, entities: list, highlight, ghosts, boxes });
 }
 
-function load(text, name) {
-  const events = parseTrace(text);
-  if (!events.length) { $("runinfo").textContent = "No events in " + name; return; }
-  const built = buildFrames(events);
-  app.trace = { events, ...built, name };
-  app.frames = built.frames;
-  const st = built.start ? built.start.data : {};
-  const track = events[0].track;
-  const views = ensureViews(track);
-  const inp = st.input || {};
-  const desc = [name, `track ${track}`, `policy ${st.policy || "?"}`, inp.family ? `family ${inp.family}` : "",
-    inp.path ? inp.path : "", inp.triangles ? `${inp.triangles} triangles` : ""].filter(Boolean).join("  |  ");
-  $("runinfo").textContent = desc;
-  const [mname] = primaryOf(app.frames.find((f) => f.metrics)?.metrics);
-  app.metricName = mname;
-  $("metric-name").textContent = mname.toUpperCase();
-  if (track !== "b" && st.target && st.target.kind === "voxels") {
-    const tgt = decodeVoxels(st.target);
-    views.target.frame(tgt.origin, tgt.shape, tgt.pitch);
-    views.rebuild.frame(tgt.origin, tgt.shape, tgt.pitch);
-    views.target.show(tgt, [{ grid: tgt.grid, color: COLORS.target, opacity: 1 }]);
-  } else if (track === "b") {
-    views.target.draw(decodeImage(st.target), [], null, false);
-  }
-  buildFeed();
-  const end = built.end ? built.end.data : null;
-  if (end) {
-    const t = end.timing || {};
-    const f = (k) => (t[k] ? t[k].sum.toFixed(1) : "-");
-    $("timing").innerHTML = `status <b>${end.status}</b>, ${end.steps} steps. Real time: observe ${f("observe_ms")} ms, ` +
-      `decide ${f("decide_ms")} ms, exec ${f("exec_ms")} ms, verify ${f("verify_ms")} ms, loop ${f("total_ms")} ms`;
-  }
-  $("slider").max = String(app.frames.length - 1);
-  setFrame(0);
-}
-
-function buildFeed() {
-  const feed = $("feed");
-  feed.innerHTML = "";
-  app.frames.forEach((f, i) => {
-    if (!f.decision) return;
-    const d = f.decision;
-    const card = document.createElement("div");
-    card.className = "card" + (f.reverted ? " reverted" : "");
-    card.dataset.frame = i;
-    const fb = d.meta && d.meta.fallback ? '<span class="tag">fallback</span>' : "";
-    const conf = Math.max(0, Math.min(1, d.confidence || 0));
-    const delta = f.delta && f.delta[app.metricName] !== undefined ? f.delta[app.metricName] : null;
-    card.innerHTML = `<div class="top"><span class="label">${escapeHtml(f.label || d.action.op)}</span>` +
-      `<span class="step">#${f.step}${fb}</span></div>` +
-      `<div class="bar"><i style="width:${(conf * 100).toFixed(0)}%"></i></div>` +
-      `<div class="meta">conf ${conf.toFixed(2)} | decide ${num(d.ms)} ms | exec ${num(f.exec_ms)} ms` +
-      (delta !== null ? ` | &Delta;${app.metricName} ${delta >= 0 ? "+" : ""}${delta.toFixed(4)}` : "") +
-      `<br>scan ${f.regions} regions, ${f.features} features, ${f.candidates} candidates` +
-      (f.reverted ? " | reverted" : "") + `</div>`;
-    card.onclick = () => { stop(); setFrame(i); };
-    feed.appendChild(card);
+// ------------------------------------------------------------------ timeline and playback
+function buildTimeline() {
+  let t = 0;
+  app.timeline = app.frames.map((f) => {
+    const dur = DUR[f.kind] || DUR.step;
+    const e = { start: t, dur, kind: f.kind, step: f.step };
+    t += dur;
+    return e;
   });
+  app.total = t;
 }
 
-const num = (x) => (typeof x === "number" ? x.toFixed(2) : "-");
-const escapeHtml = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+function position(t) {
+  const tl = app.timeline;
+  if (!tl.length) return [0, 4];
+  t = Math.max(0, Math.min(app.total, t));
+  let i = tl.findIndex((e) => t < e.start + e.dur);
+  if (i < 0) i = tl.length - 1;
+  const frac = (t - tl[i].start) / tl[i].dur;
+  if (app.frames[i].kind !== "step") return [i, 4];
+  let p = 0;
+  while (p < 4 && frac >= PHASE_EDGES[p + 1]) p++;
+  return [i, p];
+}
 
-function setFrame(i) {
+function show(i, phase, force = false) {
   if (!app.frames.length) return;
   i = Math.max(0, Math.min(app.frames.length - 1, i));
-  app.idx = i;
-  $("slider").value = String(i);
   const f = app.frames[i];
-  const st = app.trace.start ? app.trace.start.data : {};
-  const views = app.views;
-  if (app.track === "b") {
-    const ents = f.state && f.state.kind === "entities2d" ? f.state.entities : [];
-    const bounds = f.state && f.state.bounds ? f.state.bounds : null;
-    const img = decodeImage(f.error && f.error.kind === "image" ? f.error : st.target);
-    views.rebuild.draw(img, ents, bounds, true);
-    views.target.draw(decodeImage(st.target), [], bounds, false);
-  } else {
-    const tgt = st.target ? decodeVoxels(st.target) : null;
-    const cur = f.state ? decodeVoxels(f.state) : null;
-    const err = f.error ? decodeVoxels(f.error) : null;
-    const layers = [];
-    if (cur) layers.push({ grid: cur.grid, color: COLORS.cur, opacity: 1 });
-    if (err) {
-      layers.push({ grid: err.missing, color: COLORS.miss, opacity: 0.55 });
-      layers.push({ grid: err.extra, color: COLORS.extra, opacity: 0.85 });
-    }
-    if ($("ghost").checked && tgt && !err) layers.push({ grid: tgt.grid, color: COLORS.target, opacity: 0.12 });
-    views.rebuild.show(tgt, layers);
+  if (f.kind !== "step") phase = 4;
+  const key = `${i}:${phase}`;
+  app.idx = i; app.phase = phase;
+  if (key === app.shownKey && !force) { updateRealtime(); return; }
+  app.shownKey = key;
+  if (app.track === "b") renderB(f, phase); else renderA(f, phase);
+  updatePanels(f, phase);
+}
+
+function goto(i) {
+  pause();
+  i = Math.max(0, Math.min(app.frames.length - 1, i | 0));
+  const e = app.timeline[i];
+  if (e) app.time = e.start + e.dur * 0.999;
+  show(i, 4);
+  return afterRender();
+}
+
+function seek(t) {
+  app.time = Math.max(0, Math.min(app.total, t));
+  const [i, p] = position(app.time);
+  show(i, p);
+  return afterRender();
+}
+
+let lastTick = 0;
+function tick(now) {
+  if (!app.playing) return;
+  const dt = Math.min(0.1, (now - lastTick) / 1000);
+  lastTick = now;
+  app.time += dt * app.speed;
+  if (app.time >= app.total) { app.time = app.total; seek(app.total); pause(); return; }
+  const [i, p] = position(app.time);
+  show(i, p);
+  requestAnimationFrame(tick);
+}
+
+function play() {
+  if (!app.frames.length || app.playing) return;
+  if (app.time >= app.total - 1e-6) app.time = 0;
+  app.playing = true;
+  document.body.classList.add("playing");
+  $("play").setAttribute("aria-label", "Pause");
+  lastTick = performance.now();
+  requestAnimationFrame(tick);
+}
+
+function pause() {
+  app.playing = false;
+  document.body.classList.remove("playing");
+  $("play").setAttribute("aria-label", "Play");
+}
+
+// ------------------------------------------------------------------ panels
+function metricAt(f, phase) {
+  if (f.kind === "step" && phase < 4) return f.before.metrics;
+  return f.metrics;
+}
+
+function updatePanels(f, phase) {
+  const i = app.idx;
+  $("slider").value = String(i);
+  const nSteps = app.frames.filter((x) => x.kind === "step").length;
+  $("frame-label").textContent = f.kind === "start" ? `start  ·  ${plural(nSteps, "step")}` : f.kind === "end" ? "final" : `step ${f.step + 1} of ${nSteps}`;
+  const [mname, mval] = primaryOf(metricAt(f, phase));
+  $("metric-name").textContent = metricLabel(mname);
+  $("metric-value").textContent = fmtMetric(mval);
+  const dEl = $("metric-delta");
+  const d = f.kind === "step" && phase === 4 && f.verify && f.verify.delta ? f.verify.delta[app.metricName] : null;
+  dEl.textContent = typeof d === "number" && !f.reverted ? `${d >= 0 ? "+" : ""}${d.toFixed(4)}` : f.reverted && phase === 4 ? "reverted" : "";
+  dEl.classList.toggle("neg", (typeof d === "number" && d < 0) || (!!f.reverted && phase === 4));
+  const ph = $("phases");
+  ph.classList.toggle("idle", f.kind !== "step");
+  for (const li of ph.children) {
+    const p = Number(li.dataset.p);
+    li.classList.toggle("on", f.kind === "step" && p === phase);
+    li.classList.toggle("done", f.kind === "step" && p < phase);
   }
-  const [, v] = primaryOf(f.metrics);
-  $("metric-value").textContent = v === null || v === undefined ? "-" : v.toFixed(4);
-  $("frame-label").textContent = `frame ${i + 1}/${app.frames.length}  ${f.step === -1 ? "start" : f.step === "end" ? "end" : "step " + f.step}`;
-  document.querySelectorAll(".card").forEach((c) => {
-    const fi = Number(c.dataset.frame);
-    c.classList.toggle("done", fi <= i);
-    c.classList.toggle("active", fi === i);
-    if (fi === i) c.scrollIntoView({ block: "nearest" });
-  });
+  updateBadge(f, phase);
+  updateFeed(i, phase);
+  $("summary").hidden = f.kind !== "end";
+  $("program").hidden = !(f.kind === "end" && app.built.end);
   drawCurve();
+  updateRealtime();
+}
+
+function updateBadge(f, phase) {
+  const el = $("badge");
+  const [mname, mval] = primaryOf(metricAt(f, phase));
+  let html = "", cls = "";
+  if (f.kind === "start") html = `<span class="k">start</span>  ${esc(metricLabel(mname))} ${fmtMetric(mval)}`;
+  else if (f.kind === "end") {
+    const st = app.built.end.data.status;
+    html = app.edited ? `<span class="k">edited program</span>  voxel IoU ${fmtMetric(app.edited.iou)}`
+      : `<span class="k">${app.a && app.a.finalGeo ? "result (model.stl)" : "final"}</span>  ${esc(st)}  ${esc(metricLabel(mname))} ${fmtMetric(mval)}`;
+    cls = "final";
+  } else {
+    const s = `<span class="k">step ${f.step + 1}</span>  `;
+    if (phase === 0) html = s + (f.scan ? `scan: ${plural(f.scan.regions.length, "region")}, ${plural(f.features.length, "feature")}` : "observe");
+    else if (phase === 1) html = s + `${plural(f.candidates.length, "candidate")} scored in ${ms(f.candidatesMs, 2)} ms`;
+    else if (phase === 2) html = s + esc(f.label || "chosen");
+    else if (phase === 3) html = s + (f.applied ? `applied in ${ms(f.applied.ms, 2)} ms` : f.stop ? "stop" : "not executed");
+    else if (f.reverted) { html = s + `reverted: ${esc(f.reverted.reason || "")}`; cls = "reverted"; }
+    else html = s + `${esc(metricLabel(mname))} ${fmtMetric(mval)}`;
+  }
+  el.innerHTML = html;
+  el.className = "badge " + cls;
+  el.hidden = !html;
+}
+
+const OP_ICONS = {
+  extrude: '<path d="M4 15l8 4 8-4M4 15V9l8-4 8 4v6M12 19v-6M4 9l8 4 8-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>',
+  hole: '<ellipse cx="12" cy="7" rx="6" ry="2.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M6 7v9c0 1.4 2.7 2.6 6 2.6s6-1.2 6-2.6V7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-dasharray="2 2"/>',
+  fillet: '<path d="M5 19V11a6 6 0 0 1 6-6h8" fill="none" stroke="currentColor" stroke-width="1.6"/>',
+  line: '<path d="M5 18L19 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="5" cy="18" r="1.8" fill="currentColor"/><circle cx="19" cy="6" r="1.8" fill="currentColor"/>',
+  arc: '<path d="M5 18A12 12 0 0 1 18 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  circle: '<circle cx="12" cy="12" r="7" fill="none" stroke="currentColor" stroke-width="1.8"/>',
+  stop: '<rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor"/>',
+  other: '<path d="M7 12l3 3 7-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+};
+
+function stepCard(fi) {
+  const f = app.frames[fi];
+  const card = document.createElement("div");
+  card.className = "card step" + (f.reverted ? " reverted" : "");
+  card.dataset.frame = String(fi);
+  const a = f.chosen ? f.chosen.action : null;
+  const icon = OP_ICONS[a && a.op] || OP_ICONS.other;
+  const tags = (f.reverted ? '<span class="tag rev">reverted</span>' : "") + (f.fallback ? '<span class="tag fb">fallback</span>' : "");
+  const params = keyParams(a).map(([k, v]) => `${esc(k)} <b>${esc(v)}</b>`).join("  ");
+  const conf = Math.max(0, Math.min(1, (f.chosen && f.chosen.confidence) || 0));
+  card.innerHTML =
+    `<div class="row1"><span class="num">${String(f.step + 1).padStart(2, "0")}</span>` +
+    `<svg class="icon" viewBox="0 0 24 24">${icon}</svg><span class="label">${esc(f.label || (a ? actionLabel(a) : "step"))}</span>${tags}</div>` +
+    (params ? `<div class="params">${params}</div>` : "") +
+    `<div class="dyn"></div>` +
+    `<div class="row3"><span class="conf" title="confidence ${conf.toFixed(2)}"><i style="width:${(conf * 100).toFixed(0)}%"></i></span>` +
+    `<span class="times">decide ${ms(f.chosen && f.chosen.ms, 1)} ms  exec ${ms(f.applied && f.applied.ms, 1)} ms</span>` +
+    `<span class="dm"></span></div>`;
+  card.addEventListener("click", () => goto(fi));
+  return card;
+}
+
+function updateFeed(i, phase) {
+  const feed = $("feed");
+  const want = app.frames.map((f, k) => (f.kind === "step" && (k < i || (k === i))) ? k : -1).filter((k) => k >= 0);
+  const have = new Map([...feed.children].map((c) => [Number(c.dataset.frame), c]));
+  for (const [k, c] of have) if (!want.includes(k)) c.remove();
+  for (const k of want) {
+    if (have.has(k)) continue;
+    const card = stepCard(k);
+    if (app.playing) card.classList.add("enter");
+    feed.appendChild(card);
+  }
+  for (const c of feed.children) {
+    const k = Number(c.dataset.frame), f = app.frames[k];
+    const active = k === i;
+    const p = active ? phase : 4;
+    c.classList.toggle("active", active && app.frames[i].kind === "step");
+    const dyn = c.querySelector(".dyn");
+    let html = "";
+    if (active && p === 0 && f.scan) html = `<div class="scanline">scan <b>${f.scan.regions.length}</b> regions, <b>${f.features.length}</b> features in ${ms(f.scan.ms, 1)} ms</div>`;
+    else if (active && (p === 1 || p === 2) && f.candidates.length) {
+      const top = f.candidates.slice(0, 4);
+      const smax = Math.max(...top.map((c) => (typeof c.score === "number" ? c.score : 0)), 1e-9);
+      const chosenKey = f.chosen ? JSON.stringify(f.chosen.action) : "";
+      html = '<ul class="cands">' + top.map((c) => {
+        const isC = p === 2 && JSON.stringify(c.action) === chosenKey;
+        const w = Math.max(4, (100 * (c.score || 0)) / smax);
+        return `<li class="${isC ? "chosen" : ""}"><span>${esc(actionLabel(c.action))}</span><i style="width:${w.toFixed(0)}%"></i></li>`;
+      }).join("") + (f.candidates.length > 4 ? `<li><span>+ ${f.candidates.length - 4} more</span></li>` : "") + "</ul>";
+    }
+    if (dyn.dataset.html !== html) { dyn.innerHTML = html; dyn.dataset.html = html; }
+    const dm = c.querySelector(".dm");
+    const d = f.verify && f.verify.delta ? f.verify.delta[app.metricName] : null;
+    const showD = p === 4 && typeof d === "number";
+    dm.textContent = showD ? (f.reverted ? `Δ ${d.toFixed(4)}` : `Δ ${d >= 0 ? "+" : ""}${d.toFixed(4)}`) : f.stop && p === 4 ? "stop" : "";
+    dm.className = "dm" + (showD && d < 0 ? " neg" : showD && Math.abs(d) < 5e-5 ? " zero" : "");
+  }
+  const active = feed.querySelector(".step.active") || feed.lastElementChild;
+  if (active) {
+    const top = active.offsetTop - feed.offsetTop, bottom = top + active.offsetHeight;
+    if (bottom > feed.scrollTop + feed.clientHeight) feed.scrollTop = bottom - feed.clientHeight;
+    else if (top < feed.scrollTop) feed.scrollTop = top;
+  }
 }
 
 function drawCurve() {
-  const c = $("curve"), ctx = c.getContext("2d");
-  const W = (c.width = c.clientWidth * (window.devicePixelRatio || 1)), H = (c.height = 120 * (window.devicePixelRatio || 1));
+  const c = $("curve");
+  if (!c || !app.frames.length) return;
+  const dpr = window.devicePixelRatio || 1;
+  const W = c.clientWidth, H = c.clientHeight;
+  c.width = Math.round(W * dpr); c.height = Math.round(H * dpr);
+  const ctx = c.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, W, H);
+  const css = getComputedStyle(document.documentElement);
+  const line = css.getPropertyValue("--line").trim(), dim = css.getPropertyValue("--faint").trim();
+  const acc = css.getPropertyValue("--accent").trim(), miss = css.getPropertyValue("--miss").trim();
+  const n = app.frames.length;
   const vals = app.frames.map((f) => primaryOf(f.metrics)[1]);
-  const n = vals.length;
-  if (n < 2) return;
-  const X = (i) => 8 + (i / (n - 1)) * (W - 16), Y = (v) => H - 10 - (v || 0) * (H - 20);
-  ctx.strokeStyle = "#262b36"; ctx.lineWidth = 1;
-  for (const g of [0, 0.5, 1]) { ctx.beginPath(); ctx.moveTo(8, Y(g)); ctx.lineTo(W - 8, Y(g)); ctx.stroke(); }
-  ctx.strokeStyle = "#ffb020"; ctx.lineWidth = 2 * (window.devicePixelRatio || 1);
-  ctx.beginPath();
-  vals.forEach((v, i) => (i ? ctx.lineTo(X(i), Y(v)) : ctx.moveTo(X(i), Y(v))));
-  ctx.stroke();
-  ctx.fillStyle = "#fff";
-  ctx.beginPath(); ctx.arc(X(app.idx), Y(vals[app.idx]), 4 * (window.devicePixelRatio || 1), 0, 2 * Math.PI); ctx.fill();
-}
-
-// ------------------------------------------------------------------ playback + loading
-function play() {
-  if (app.timer) return stop();
-  $("play").textContent = "Pause";
-  if (app.idx >= app.frames.length - 1) setFrame(0);
-  app.timer = setInterval(() => {
-    if (app.idx >= app.frames.length - 1) return stop();
-    setFrame(app.idx + 1);
-  }, Number($("speed").value));
-}
-function stop() { clearInterval(app.timer); app.timer = null; $("play").textContent = "Play"; }
-
-$("play").onclick = play;
-$("slider").oninput = (e) => { stop(); setFrame(Number(e.target.value)); };
-$("ghost").onchange = () => setFrame(app.idx);
-$("file").onchange = async (e) => { const f = e.target.files[0]; if (f) load(await f.text(), f.name); };
-window.addEventListener("dragover", (e) => { e.preventDefault(); $("drop").classList.remove("hidden"); });
-window.addEventListener("dragleave", (e) => { if (e.target === $("drop")) $("drop").classList.add("hidden"); });
-window.addEventListener("drop", async (e) => {
-  e.preventDefault(); $("drop").classList.add("hidden");
-  const f = e.dataTransfer.files[0]; if (f) load(await f.text(), f.name);
-});
-window.addEventListener("keydown", (e) => {
-  if (e.key === "ArrowRight") { stop(); setFrame(app.idx + 1); }
-  if (e.key === "ArrowLeft") { stop(); setFrame(app.idx - 1); }
-  if (e.key === " ") { e.preventDefault(); play(); }
-});
-
-(async () => {
-  if (location.protocol.startsWith("http")) {
-    try {
-      const r = await fetch("/api/trace");
-      if (r.ok) { load(await r.text(), r.headers.get("x-trace-name") || "trace.jsonl"); if (new URLSearchParams(location.search).has("autoplay")) play(); }
-    } catch (e) { /* no server trace */ }
+  const finite = vals.filter((v) => typeof v === "number");
+  let lo = Math.min(0, ...finite), hi = Math.max(1, ...finite);
+  const L = 30, Rr = 8, T = 6, Bm = 14;
+  const X = (k) => L + (n > 1 ? (k / (n - 1)) * (W - L - Rr) : 0), Y = (v) => T + (1 - (v - lo) / (hi - lo || 1)) * (H - T - Bm);
+  ctx.font = "10px " + css.getPropertyValue("--mono");
+  ctx.fillStyle = dim; ctx.strokeStyle = line; ctx.lineWidth = 1;
+  ctx.textAlign = "right"; ctx.textBaseline = "middle";
+  for (const g of [0, 0.5, 1]) {
+    const y = Math.round(Y(lo + g * (hi - lo))) + 0.5;
+    ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(W - Rr, y); ctx.stroke();
+    ctx.fillText((lo + g * (hi - lo)).toFixed(1), L - 5, y);
   }
-})();
-window.cadflash = app;
+  ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+  ctx.fillText("steps →", L, H - 2);
+  const upto = app.idx + (app.frames[app.idx].kind === "step" && app.phase < 4 ? -1 : 0);
+  const pts = [];
+  for (let k = 0; k <= Math.min(upto, n - 1); k++) if (typeof vals[k] === "number") pts.push([X(k), Y(vals[k]), app.frames[k].reverted]);
+  if (pts.length) {
+    const grad = ctx.createLinearGradient(0, T, 0, H - Bm);
+    grad.addColorStop(0, acc + "55"); grad.addColorStop(1, acc + "00");
+    ctx.beginPath(); ctx.moveTo(pts[0][0], Y(lo));
+    for (const [x, y] of pts) ctx.lineTo(x, y);
+    ctx.lineTo(pts[pts.length - 1][0], Y(lo)); ctx.closePath();
+    ctx.fillStyle = grad; ctx.fill();
+    ctx.beginPath();
+    pts.forEach(([x, y], k) => (k ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+    ctx.strokeStyle = acc; ctx.lineWidth = 2; ctx.lineJoin = "round"; ctx.stroke();
+    for (const [x, y, rev] of pts) {
+      if (!rev) continue;
+      ctx.fillStyle = miss; ctx.beginPath(); ctx.arc(x, y, 3, 0, 2 * Math.PI); ctx.fill();
+    }
+    const [x, y] = pts[pts.length - 1];
+    ctx.fillStyle = acc; ctx.beginPath(); ctx.arc(x, y, 4, 0, 2 * Math.PI); ctx.fill();
+    ctx.strokeStyle = css.getPropertyValue("--panel").trim(); ctx.lineWidth = 1.5; ctx.stroke();
+  }
+}
+
+function setupTiming() {
+  const t = app.timing;
+  const parts = [["observe", t.observe], ["decide", t.decide], ["exec", t.exec], ["verify", t.verify]];
+  const total = parts.reduce((s, [, v]) => s + (v || 0), 0);
+  $("tbar").innerHTML = total > 0 ? parts.map(([k, v]) => `<i class="${k}" style="flex:${Math.max(v || 0, total * 0.004)}" title="${k} ${ms(v, 2)} ms"></i>`).join("") : "";
+  $("tlegend").innerHTML = parts.map(([k, v]) => `<span class="tl"><i class="${k}"></i>${k} <b>${ms(v, 1)}</b></span>`).join("") +
+    `<span class="tl total">${t.loop !== null ? `loop <b>${ms(t.loop, 1)}</b> ms` : "ms"}</span>`;
+}
+
+function stepShownSeconds() {
+  return app.timeline.filter((e) => e.kind === "step").reduce((s, e) => s + e.dur, 0) / app.speed;
+}
+
+function realAt() {
+  const fr = app.frames, i = app.idx, f = fr[i];
+  const base = fr[0].t;
+  if (f.kind === "start") return 0;
+  if (f.kind === "end") return app.timing.stepsWall;
+  const prev = fr[i - 1] ? fr[i - 1].t : base;
+  const e = app.timeline[i];
+  const frac = app.playing || app.phase < 4 ? Math.max(0, Math.min(1, (app.time - e.start) / e.dur)) : 1;
+  return Math.max(0, prev - base + (f.t - prev) * frac);
+}
+
+function updateRealtime() {
+  if (!app.frames.length) { $("realtime").textContent = ""; return; }
+  const wall = app.timing.stepsWall;
+  const slow = wall > 0 ? (stepShownSeconds() * 1000) / wall : null;
+  $("realtime").innerHTML = `real time <b>${ms(realAt(), 1)} ms</b> of ${ms(wall, 1)} ms` +
+    (slow ? `, shown ${slow >= 10 ? Math.round(slow) : slow.toFixed(1)}x slower` : "");
+}
+
+function setupHeader() {
+  const st = (app.built.start && app.built.start.data) || {};
+  const inp = st.input || {};
+  let name = inp.path ? basename(inp.path) : inp.family ? `${inp.family} (generated, seed ${inp.seed ?? "?"})` : app.name;
+  if (app.name && app.name !== "trace.jsonl" && !inp.path) name = `${name}  ·  ${app.name}`;
+  $("run-name").textContent = name;
+  $("run-name").title = app.name;
+  const chip = (id, text) => { const el = $(id); el.textContent = text || ""; el.hidden = !text; };
+  chip("run-track", app.track === "b" ? "Track B  sketch → DXF" : "Track A  mesh → CAD");
+  let size = "";
+  const tm = st.target_mesh;
+  const tris = inp.triangles ?? inp.n_faces ?? (tm && tm.n_faces);
+  if (typeof tris === "number") size = `${thousands(tris)} triangles`;
+  else if (inp.w && inp.h) size = `${inp.w} × ${inp.h} px`;
+  else if (st.target && st.target.shape) size = `voxels ${st.target.shape.join("×")}`;
+  chip("run-size", size);
+  chip("run-policy", st.policy ? `policy ${st.policy}` : "");
+  const end = app.built.end ? app.built.end.data : null;
+  chip("run-status", end ? end.status : "incomplete");
+  $("run-status").className = "chip status " + (end ? end.status : "");
+  let sub = "";
+  if (app.track === "b") sub = st.target ? `sketch ${st.target.w}×${st.target.h} px` + (st.config && st.config.mm_per_px ? `, ${st.config.mm_per_px.toFixed(3)} mm/px` : "") : "";
+  else if (app.a.tmesh) sub = `input mesh, ${thousands(app.a.tmesh.nFaces)} triangles`;
+  else if (app.a.target) sub = `voxel target ${app.a.target.shape.join("×")}, pitch ${app.a.target.pitch.toFixed(2)} mm, ${thousands(app.a.target.count)} voxels`;
+  $("target-sub").textContent = sub;
+  const sw = (cls, text) => `<span><i class="sw ${cls}"></i>${text}</span>`;
+  $("legend").innerHTML = app.track === "b"
+    ? sw("miss", "missing ink") + sw("extra", "extra") + sw("chosen", "new entity")
+    : sw("part", "part") + sw("miss", "missing") + sw("extra", "extra") + sw("scan", "scan region");
+}
+
+function setupSummary() {
+  const end = app.built.end ? app.built.end.data : null;
+  const el = $("summary");
+  if (!end) { el.innerHTML = ""; return; }
+  const [mname, mval] = primaryOf(end.metrics);
+  const t = app.timing;
+  el.innerHTML = `<b>${esc(metricLabel(mname))} ${fmtMetric(mval)}</b>  ·  ${plural(end.steps ?? 0, "step")}  ·  ` +
+    `real time <b>${ms(t.loop ?? t.stepsWall, 1)} ms</b>` +
+    (t.run > 0 ? `<div class="sub">decision loop only; the whole run incl. loading and export took ${ms(t.run, 0)} ms</div>` : "");
+}
+
+// ------------------------------------------------------------------ final program, editing, outputs
+function numInput(ai, path, v) {
+  const w = Math.max(4, String(Number(v)).length + 2.5);
+  return `<input type="number" step="0.1" value="${Number(v)}" style="width:${w}ch" data-a="${ai}" data-path="${esc(path)}" aria-label="${esc(path)}">`;
+}
+
+function setupProgram() {
+  const el = $("program");
+  const end = app.built.end ? app.built.end.data : null;
+  if (!end) { el.innerHTML = ""; return; }
+  const prog = Array.isArray(end.program) ? end.program : [];
+  const editable = app.server && !app.embedded && app.track === "a" && app.a && app.a.meta;
+  const item = (a, ai) => {
+    const p = a.params || {};
+    const bits = [`<span class="n">${ai + 1}</span><span class="op">${esc(a.op)}</span>`];
+    const field = (k, v, path) => {
+      if (typeof v === "number") bits.push(`<span class="f"><span class="k">${esc(k)}</span>${editable ? numInput(ai, path, v) : `<span class="v">${esc(+v.toFixed(3))}</span>`}</span>`);
+      else if (typeof v === "string") bits.push(`<span class="s">${esc(v)}</span>`);
+    };
+    const entries = Object.entries(p).sort(([ka, va], [kb, vb]) => (typeof va === "string" ? 0 : ka === "profile" ? 1 : 2) - (typeof vb === "string" ? 0 : kb === "profile" ? 1 : 2));
+    for (const [k, v] of entries) {
+      if (k === "profile" && v && typeof v === "object") {
+        bits.push(`<span class="s">${esc(v.type || "profile")}</span>`);
+        for (const [pk, pv] of Object.entries(v)) if (pk !== "type" && pk !== "points") field(pk, pv, `profile.${pk}`);
+        if (Array.isArray(v.points)) bits.push(`<span class="k">${v.points.length} points</span>`);
+      } else field(k, v, k);
+    }
+    return `<div class="act">${bits.join("")}</div>`;
+  };
+  const outs = Object.entries(end.outputs || {});
+  const links = outs.map(([k, p]) => app.server && app.runId
+    ? `<a href="/api/file?run=${encodeURIComponent(app.runId)}&name=${encodeURIComponent(basename(p))}" download="${esc(basename(p))}">${esc(basename(p))}</a>`
+    : `<a title="${esc(p)}">${esc(k)}: ${esc(basename(p))}</a>`).join("");
+  el.innerHTML = `<h3>Program <span class="hint">${editable ? "edit a number to re-run the executor" : `${plural(prog.length, "operation")}`}</span></h3>` +
+    `<div class="acts">${prog.map(item).join("")}</div>` + (editable ? '<div class="edit-status" id="edit-status"></div>' : "") +
+    (outs.length ? `<div class="outputs">${links}</div>` : "");
+  if (editable) {
+    el.querySelectorAll("input").forEach((inp) => inp.addEventListener("input", () => { inp.classList.add("dirty"); scheduleEdit(); }));
+  }
+}
+
+let editTimer = null;
+function scheduleEdit() { clearTimeout(editTimer); editTimer = setTimeout(runEdit, 220); }
+
+async function runEdit() {
+  const prog = JSON.parse(JSON.stringify(app.built.end.data.program));
+  for (const inp of $("program").querySelectorAll("input")) {
+    const v = parseFloat(inp.value);
+    if (!isFinite(v)) continue;
+    let o = prog[Number(inp.dataset.a)].params;
+    const path = inp.dataset.path.split(".");
+    for (const k of path.slice(0, -1)) o = o[k];
+    o[path[path.length - 1]] = v;
+  }
+  const meta = app.a.meta, seq = ++app.editSeq;
+  const status = $("edit-status");
+  const t0 = performance.now();
+  try {
+    const r = await fetch("/api/execute", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ program: prog, shape: meta.shape, origin: meta.origin, pitch: meta.pitch }),
+    });
+    const body = await r.json();
+    if (seq !== app.editSeq) return;
+    if (!r.ok) { status.textContent = body.error || body.detail || `error ${r.status}`; status.style.color = "var(--miss)"; return; }
+    const v = decodeVoxels(body);
+    const tg = app.a.target ? app.a.target.grid : null;
+    const n = v.grid.length, missing = new Uint8Array(n), extra = new Uint8Array(n);
+    let inter = 0, uni = 0;
+    for (let k = 0; k < n; k++) {
+      const a = v.grid[k], b = tg ? tg[k] : 0;
+      inter += a & b; uni += a | b;
+      missing[k] = b & (a ^ 1); extra[k] = a & (b ^ 1);
+    }
+    app.edited = { key: body, grid: v.grid, missing, extra, iou: uni ? inter / uni : 0 };
+    status.style.color = "";
+    status.innerHTML = `edited: IoU <b>${app.edited.iou.toFixed(4)}</b> vs target, ${thousands(v.count)} voxels, round trip ${ms(performance.now() - t0, 0)} ms`;
+    app.shownKey = "";
+    show(app.idx, app.phase, true);
+  } catch (e) {
+    if (seq === app.editSeq) { status.textContent = String(e); status.style.color = "var(--miss)"; }
+  }
+}
+
+// ------------------------------------------------------------------ loading
+async function load(text, name, opts = {}) {
+  pause();
+  app.ready = false;
+  app.error = null;
+  app.edited = null;
+  try {
+    const { events } = parseTrace(text);
+    if (!events.length) throw new Error(`no events in ${name}`);
+    const built = buildFrames(events);
+    const track = (built.start && built.start.track) || events[0].track || "a";
+    const views = viewsFor(track === "b" ? "b" : "a");
+    app.track = track === "b" ? "b" : "a";
+    app.built = built;
+    app.frames = built.frames;
+    app.name = name;
+    app.runId = opts.runId || null;
+    app.timing = traceTiming(built);
+    app.metricName = primaryOf((app.frames.find((f) => f.metrics) || {}).metrics)[0];
+    if (app.track === "b") { app.b = await prepareB(built); app.a = null; }
+    else { app.a = prepareA(built); app.b = null; installA(views); }
+    buildTimeline();
+    $("slider").max = String(Math.max(0, app.frames.length - 1));
+    $("feed").innerHTML = "";
+    $("empty").hidden = true;
+    setupHeader();
+    setupTiming();
+    setupSummary();
+    setupProgram();
+    $("outputs-btn").hidden = true;
+    app.shownKey = "";
+    app.time = 0;
+    show(0, 4, true);
+    await afterRender();
+    app.ready = true;
+    if (opts.autoplay) play();
+  } catch (e) {
+    fail(e && e.message ? e.message : e);
+  }
+}
+
+async function inflate(b64) {
+  const bytes = b64ToBytes(b64);
+  if (typeof DecompressionStream === "undefined") throw new Error("this browser cannot inflate the embedded trace (no DecompressionStream); re-export with cadflash share --no-compress");
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return await new Response(stream).text();
+}
+
+async function handleFile(file) {
+  if (!file) return;
+  const ext = file.name.toLowerCase().split(".").pop();
+  if (ext === "jsonl" || ext === "json") return load(await file.text(), file.name);
+  const kind = MESH_EXT.includes(ext) ? "mesh" : IMAGE_EXT.includes(ext) ? "image" : null;
+  if (!kind) return toast(`cannot open ${file.name}: expected .jsonl, a mesh (${MESH_EXT.join(", ")}) or an image (${IMAGE_EXT.join(", ")})`);
+  if (!app.server) return toast(`running ${file.name} needs the local server: start it with  cadflash ui`);
+  pause();
+  $("busy").hidden = false;
+  $("busy-text").textContent = kind === "mesh" ? `Rebuilding ${file.name} as CAD…` : `Tracing ${file.name} to DXF…`;
+  try {
+    const r = await fetch(`/api/run?kind=${kind}&name=${encodeURIComponent(file.name)}`, {
+      method: "POST", headers: { "content-type": "application/octet-stream" }, body: file,
+    });
+    if (!r.ok) {
+      let msg = `server error ${r.status}`;
+      try { const j = await r.json(); msg = j.error || j.detail || msg; } catch (e) { /* not JSON */ }
+      throw new Error(msg);
+    }
+    const text = await r.text();
+    await load(text, r.headers.get("x-trace-name") || file.name, { runId: r.headers.get("x-run-id"), autoplay: true });
+  } catch (e) {
+    fail(e && e.message ? e.message : e);
+  } finally {
+    $("busy").hidden = true;
+  }
+}
+
+// ------------------------------------------------------------------ wiring
+function wire() {
+  $("play").addEventListener("click", () => (app.playing ? pause() : play()));
+  $("slider").addEventListener("input", (e) => goto(Number(e.target.value)));
+  $("speed").addEventListener("change", (e) => { app.speed = Number(e.target.value) || 1; updateRealtime(); });
+  $("file").addEventListener("change", (e) => { handleFile(e.target.files[0]); e.target.value = ""; });
+  let depth = 0;
+  window.addEventListener("dragenter", (e) => { e.preventDefault(); depth++; $("drop").hidden = false; });
+  window.addEventListener("dragover", (e) => e.preventDefault());
+  window.addEventListener("dragleave", () => { depth = Math.max(0, depth - 1); if (!depth) $("drop").hidden = true; });
+  window.addEventListener("drop", (e) => {
+    e.preventDefault(); depth = 0; $("drop").hidden = true;
+    const f = e.dataTransfer && e.dataTransfer.files[0];
+    if (f) handleFile(f);
+  });
+  window.addEventListener("keydown", (e) => {
+    const tag = (e.target && e.target.tagName) || "";
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+    if (!app.frames.length) return;
+    if (e.key === " ") { e.preventDefault(); app.playing ? pause() : play(); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); goto(app.idx + (app.phase < 4 ? 0 : 1)); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); goto(app.idx - 1); }
+    else if (e.key === "Home") { e.preventDefault(); goto(0); }
+    else if (e.key === "End") { e.preventDefault(); goto(app.frames.length - 1); }
+  });
+  window.addEventListener("resize", () => drawCurve());
+  window.addEventListener("error", (e) => { app.error = String(e.message || e); });
+  window.addEventListener("unhandledrejection", (e) => { app.error = String((e.reason && e.reason.message) || e.reason); });
+}
+
+const hook = {
+  get ready() { return app.ready; },
+  get error() { return app.error; },
+  get frames() { return app.frames.length; },
+  get frame() { return app.idx; },
+  get phase() { return PHASES[app.phase]; },
+  get track() { return app.track; },
+  get server() { return app.server; },
+  get embedded() { return app.embedded; },
+  get duration() { return app.total; },
+  get time() { return app.time; },
+  get speed() { return app.speed; },
+  goto, play, pause, seek,
+  setSpeed(x) {
+    app.speed = Number(x) || 1;
+    const sel = $("speed");
+    if (![...sel.options].some((o) => Number(o.value) === app.speed)) sel.add(new Option(`${app.speed}x`, String(app.speed)));
+    sel.value = [...sel.options].find((o) => Number(o.value) === app.speed).value;
+    updateRealtime();
+  },
+  timeline() { return app.timeline.map((e) => ({ ...e })); },
+  orbit(azDeg, elDeg) {
+    if (!app.cam) return Promise.resolve();
+    app.cam.az = (azDeg * Math.PI) / 180;
+    if (typeof elDeg === "number") app.cam.el = (elDeg * Math.PI) / 180;
+    app.cam.changed();
+    return afterRender();
+  },
+  view() { return app.cam ? { az: (app.cam.az * 180) / Math.PI, el: (app.cam.el * 180) / Math.PI } : null; },
+  load(text, name = "trace.jsonl") { return load(text, name); },
+  setTheme(name) { theme.set(name); app.shownKey = ""; if (app.frames.length) show(app.idx, app.phase, true); return afterRender(); },
+  measureFps(ms = 2000) { const v = currentViews(); return v && app.track === "a" ? measureFps([v.target, v.rebuild], ms) : Promise.resolve(null); },
+  get internals() { return app; },
+  info() {
+    return { name: app.name, runId: app.runId, track: app.track, steps: app.frames.filter((f) => f.kind === "step").length,
+      timing: app.timing, finalMesh: !!(app.a && app.a.fmesh), targetMesh: !!(app.a && app.a.tmesh) };
+  },
+};
+window.__cadflash = hook;
+
+async function boot() {
+  wire();
+  const params = new URLSearchParams(location.search);
+  if (params.get("theme")) theme.set(params.get("theme"));
+  const embedded = document.getElementById("cadflash-trace");
+  if (embedded) {
+    app.embedded = true;
+    const enc = embedded.dataset.encoding || "text";
+    const raw = embedded.textContent.trim();
+    try {
+      const text = enc === "gzip-b64" ? await inflate(raw) : raw;
+      await load(text, embedded.dataset.name || "trace.jsonl", { autoplay: params.has("autoplay") });
+    } catch (e) { fail(e && e.message ? e.message : e); }
+    return;
+  }
+  if (location.protocol === "http:" || location.protocol === "https:") {
+    let health = null;
+    try {
+      const h = await fetch("/api/health", { cache: "no-store" });
+      if (h.ok) { health = await h.json(); app.server = !!health.ok; }
+    } catch (e) { app.server = false; }
+    document.body.classList.toggle("server", app.server);
+    if (app.server && health.trace) {
+      const r = await fetch("/api/trace", { cache: "no-store" });
+      if (r.ok) {
+        await load(await r.text(), r.headers.get("x-trace-name") || "trace.jsonl", { runId: r.headers.get("x-run-id"), autoplay: params.has("autoplay") });
+        return;
+      }
+    }
+  }
+  $("empty").hidden = false;
+}
+
+boot();

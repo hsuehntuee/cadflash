@@ -225,7 +225,110 @@ def _smooth_field(rng, size, sigma, amp):
     return f * amp
 
 
-def generate(seed: int, family: str | None = None, level: int = 0, size: int = 512) -> Sample:
+def generate(seed: int, family: str | None = None, level: int = 0, size: int = 512,
+             sheet: str | None = None, sheet_tilt: float = 30.0) -> Sample:
+    """See the module docstring. ``sheet`` (``"a4"``, ``"a5"`` or ``"letter"``) places the
+    drawing on a paper sheet of that size, photographed in perspective on a dark desk (see
+    :func:`place_on_sheet`); the default ``None`` leaves every existing output unchanged."""
+    sample = _generate(seed, family, level, size)
+    if sheet is not None:
+        sample = place_on_sheet(sample, sheet, tilt=sheet_tilt)
+    return sample
+
+
+def _rot(ax: str, deg: float) -> np.ndarray:
+    c, s_ = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    if ax == "x":
+        return np.array([[1, 0, 0], [0, c, -s_], [0, s_, c]])
+    if ax == "y":
+        return np.array([[c, 0, s_], [0, 1, 0], [-s_, 0, c]])
+    return np.array([[c, -s_, 0], [s_, c, 0], [0, 0, 1]])
+
+
+def place_on_sheet(sample: Sample, paper: str = "a4", tilt: float = 30.0, seed: int | None = None) -> Sample:
+    """Photo of the drawing on a paper sheet: the drawing is pasted (true scale, centred) on a
+    white sheet of ``paper`` size, seen by a pinhole camera (square pixels, principal point at
+    the image centre, 53 degree field of view) tilted by ``0.6 * tilt`` to ``tilt`` degrees about
+    both sheet axes and up to 6 degrees in plane, over a darker, slightly uneven desk. The
+    homography is therefore camera-consistent (the sheet's aspect ratio is recoverable).
+
+    Ground truth is given in the sheet frame: millimetres from the sheet's bottom-left corner
+    (Y up), the frame ``rectify(..., paper=...)`` recovers. ``meta["sheet"]`` holds the
+    corners (TL, TR, BR, BL, photo pixels), the homography (sheet raster -> photo) and the
+    sheet raster scale.
+    """
+    from .rectify import PAPERS
+
+    pw, ph = PAPERS[paper.lower()]
+    s = sample.mm_per_px
+    size = sample.image.shape[0]
+    rng = np.random.default_rng([int(sample.seed if seed is None else seed), int(sample.level), int(size), 4242])
+    Ws, Hs = int(round(pw / s)), int(round(ph / s))
+    paper_level = 245.0 if sample.level >= 1 else 255.0
+    sheet = np.full((Hs, Ws), paper_level, np.float32)
+    ox, oy = (Ws - size) // 2, (Hs - size) // 2
+    # paste the drawing (cropped if wider than the sheet; the part itself always fits)
+    sx0, sy0 = max(0, -ox), max(0, -oy)
+    dx0, dy0 = max(0, ox), max(0, oy)
+    w = min(size - sx0, Ws - dx0)
+    h = min(size - sy0, Hs - dy0)
+    patch = sample.image[sy0:sy0 + h, sx0:sx0 + w].astype(np.float32)
+    sheet[dy0:dy0 + h, dx0:dx0 + w] = np.minimum(patch * (paper_level / 255.0), paper_level)
+    # ground truth: drawing frame -> sheet frame (mm from the sheet's bottom-left corner)
+    shift = np.array([ox * s, (Hs - size - oy) * s])
+    ents = [geom.map_entity(e, lambda q: q + shift, 1.0) for e in sample.entities]
+    # camera: sheet plane z = 0 centred at the origin (raster px units), tilted, at distance D
+    S = int(round(1.15 * max(Ws, Hs)))
+    f = 1.0 * S
+    R = (_rot("z", rng.uniform(-6, 6)) @ _rot("y", rng.choice([-1, 1]) * rng.uniform(0.6, 1.0) * tilt)
+         @ _rot("x", rng.choice([-1, 1]) * rng.uniform(0.6, 1.0) * tilt))
+    src = np.array([[-0.5, -0.5], [Ws - 0.5, -0.5], [Ws - 0.5, Hs - 0.5], [-0.5, Hs - 0.5]])
+    plane = np.c_[src - [Ws / 2.0, Hs / 2.0], np.zeros(4)]
+
+    def project(t):
+        cam = plane @ R.T + t
+        return f * cam[:, :2] / cam[:, 2:3] + S / 2.0
+
+    t = np.array([0.0, 0.0, 1.2 * f])
+    for _ in range(40):  # move the camera so the sheet is centred and fills ~84% of the photo
+        q = project(t)
+        span = max(np.ptp(q[:, 0]), np.ptp(q[:, 1]))
+        off = 0.5 * (q.min(axis=0) + q.max(axis=0)) - S / 2.0
+        t[:2] -= off * t[2] / f
+        t[2] *= span / (0.84 * S)
+    dst = project(t)
+    D = float(t[2])
+    Hm = cv2.getPerspectiveTransform(src.astype(np.float32), dst.astype(np.float32))
+    gx, gy = np.meshgrid(np.linspace(-1, 1, S), np.linspace(-1, 1, S))
+    desk = rng.uniform(45, 85) + 12.0 * (gx * rng.uniform(-1, 1) + gy * rng.uniform(-1, 1))
+    desk = desk.astype(np.float32) + _smooth_field(rng, S, 3.0, 6.0)
+    warped = cv2.warpPerspective(sheet, Hm, (S, S), flags=cv2.INTER_LINEAR, borderValue=0.0)
+    mask = cv2.warpPerspective(np.ones((Hs, Ws), np.float32), Hm, (S, S), flags=cv2.INTER_LINEAR, borderValue=0.0)
+    photo = desk * (1.0 - mask) + warped
+    if sample.level >= 1:
+        photo = cv2.GaussianBlur(photo, (0, 0), 0.6) + rng.normal(0, 3.0, photo.shape).astype(np.float32)
+    image = np.clip(np.round(photo), 0, 255).astype(np.uint8)
+    meta = dict(sample.meta)
+    meta["sheet"] = {"paper": paper.lower(), "corners": dst.tolist(), "homography": Hm.tolist(),
+                     "sheet_px": [Ws, Hs], "mm_per_px": float(s), "offset_px": [int(ox), int(oy)],
+                     "camera": {"f_px": f, "t_px": t.tolist(), "R": R.tolist()}}
+    return Sample(image=image, entities=ents, loops=sample.loops, mm_per_px=float(s), family=sample.family,
+                  level=sample.level, seed=sample.seed, stroke_px=sample.stroke_px, meta=meta)
+
+
+def corner_displacement(sample: Sample) -> float:
+    """Largest corner offset of the photographed sheet from a fronto-parallel placement of the
+    same area and centre (fraction of the photo size): how strong the perspective is."""
+    q = np.array(sample.meta["sheet"]["corners"])
+    Ws, Hs = sample.meta["sheet"]["sheet_px"]
+    area = 0.5 * abs(np.dot(q[:, 0], np.roll(q[:, 1], -1)) - np.dot(q[:, 1], np.roll(q[:, 0], -1)))
+    k = math.sqrt(area / (Ws * Hs))
+    c = q.mean(axis=0)
+    rect = c + k * np.array([[-Ws / 2, -Hs / 2], [Ws / 2, -Hs / 2], [Ws / 2, Hs / 2], [-Ws / 2, Hs / 2]])
+    return float(np.linalg.norm(q - rect, axis=1).max()) / sample.image.shape[0]
+
+
+def _generate(seed: int, family: str | None, level: int, size: int) -> Sample:
     rng = np.random.default_rng([int(seed), int(level), int(size), 7919])
     if family is None:
         family = FAMILIES[int(rng.integers(0, len(FAMILIES)))]

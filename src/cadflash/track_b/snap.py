@@ -9,6 +9,8 @@ a new entity list (the input is never modified), so the environment can undo it.
   becomes the half circle that fits them).
 * equal_radius: near-equal radii (within 3%) are set to their mean (circles, or fillet arcs).
 * concentric: near-coincident centres are merged (circles move onto arcs, arcs stay).
+* close: joints still open after the others are closed by moving the line end onto its
+  neighbour (last resort, a kink far below the joint tolerance).
 """
 from __future__ import annotations
 
@@ -24,9 +26,10 @@ AXIS_DEG = 2.0
 TAN_DEG = 5.0
 FRAME_MIN_DEG = 0.5  # smaller common rotations snap to true horizontal / vertical
 WELD_TAN_DEG = 8.0   # line-arc joints closer than this to tangent are welded at the touch point
-RAD_REL = 0.03
+RAD_REL = 0.05      # radii within this fraction are made equal (fillets, holes)
+PARALLEL_SIN = 0.1  # lines closer than ~6 deg to parallel use the bisector fillet
 EXACT = 1e-9
-KINDS_ORDER = ("axis", "weld", "tangent", "equal_radius", "concentric")
+KINDS_ORDER = ("axis", "weld", "tangent", "equal_radius", "concentric", "close")
 
 
 @dataclass
@@ -119,8 +122,9 @@ def _weld_pair(ents, i, ei, j, ej, max_move):
         t = np.array([-math.sin(math.radians(ang)), math.cos(math.radians(ang))])
         if abs(float(t @ d)) >= math.cos(math.radians(WELD_TAN_DEG)):
             # near-tangent joint: the secant intersection is ill-conditioned (it can slide far
-            # along the line), so join at the touch point instead. Both ends land on their own
-            # primitive; the remaining gap |dist(c, line) - r| is closed exactly by `tangent`.
+            # along the line), so join at the touch point (the foot of the centre on the line).
+            # Both ends land on their own primitive (the line keeps its direction); the gap
+            # |dist(c, line) - r| left is closed exactly by `tangent`, or else by `close`.
             foot = p + float((c - p) @ d) * d
             ents[j], ents[i] = _set_end(B, ej, foot), _set_end(A, ei, foot)
             if abs(np.linalg.norm(foot - c) - r) < 1e-9 * max(1.0, r):
@@ -131,6 +135,8 @@ def _weld_pair(ents, i, ei, j, ej, max_move):
             foot = p + float((c - p) @ d) * d
             v = foot - c
             J = c + r * v / max(np.linalg.norm(v), 1e-12)
+            if np.linalg.norm(J - mid) > max_move:
+                J = mid  # never move a joint far: the arc end turns towards the gap instead
         nb = _set_end(B, ej, J)
         P = endpoints(nb)[ej]
         ents[j], ents[i] = nb, _set_end(A, ei, P)
@@ -170,11 +176,19 @@ def _fillet(ents, k, nb, r_new=None):
         n1, n2 = np.array([-d1[1], d1[0]]), np.array([-d2[1], d2[0]])
         s1 = 1.0 if float(n1 @ (c - p1)) >= 0 else -1.0
         s2 = 1.0 if float(n2 @ (c - p2)) >= 0 else -1.0
-        if abs(_cross(d1, d2)) < 0.03:  # parallel: half circle between them
-            dist = abs(float(n1 @ (p2 - p1)))
-            r = dist / 2
-            mid_p = p1 + s1 * r * n1
-            c = mid_p + float((c - mid_p) @ d1) * d1
+        if abs(_cross(d1, d2)) < PARALLEL_SIN:
+            # (nearly) parallel lines: the offset-line intersection is ill-conditioned, so the
+            # centre is the current centre projected onto the bisector of the two lines (the
+            # mid line for exactly parallel ones) and r its distance to them
+            e1 = d1 if float(d1 @ d2) >= 0 else -d1
+            b = e1 + d2
+            b /= max(float(np.linalg.norm(b)), 1e-12)
+            # a point on the bisector: the midpoint of the feet of c on both lines
+            f1 = p1 + float((c - p1) @ d1) * d1
+            f2 = p2 + float((c - p2) @ d2) * d2
+            m = 0.5 * (f1 + f2)
+            c = m + float((c - m) @ b) * b
+            r = 0.5 * (abs(float(n1 @ (c - p1))) + abs(float(n2 @ (c - p2))))
         else:
             q1, q2 = p1 + s1 * r * n1, p2 + s2 * r * n2
             den = _cross(d1, d2)
@@ -306,8 +320,30 @@ def snap_concentric(ents, ids, ctx, value=None):
     return out
 
 
+def snap_close(ents, ids, ctx, value=None):
+    """Last resort for joints still open after weld and tangent (a line a few degrees off
+    tangent to its arc, e.g. in perspective): the line end moves onto the arc end, a kink
+    below the joint tolerance, so every loop is closed. Line-line gaps meet at their midpoint.
+    (Bending the arc through the line ends instead keeps the lines exact but lowered the
+    closed-loop rate on the development seeds; see docs/results/m1-E-trackb.md.)"""
+    out = list(ents)
+    ids = [i for i in ids if out[i].op in ("line", "arc")]
+    for (i, ei), (j, ej), d in geom.endpoint_pairs(out, ctx.join_tol, ids):
+        if d <= EXACT:
+            continue
+        A, B = out[i], out[j]
+        if A.op == "arc" and B.op == "line":
+            i, ei, j, ej, A, B = j, ej, i, ei, B, A
+        if A.op == "line" and B.op == "arc":
+            out[i] = _set_end(A, ei, endpoints(B)[ej])
+        elif A.op == "line" and B.op == "line":
+            m = 0.5 * (endpoints(A)[ei] + endpoints(B)[ej])
+            out[i], out[j] = _set_end(A, ei, m), _set_end(B, ej, m)
+    return out
+
+
 SNAPS = {"axis": snap_axis, "weld": snap_weld, "tangent": snap_tangent,
-         "equal_radius": snap_equal_radius, "concentric": snap_concentric}
+         "equal_radius": snap_equal_radius, "concentric": snap_concentric, "close": snap_close}
 
 
 def apply_snap(ents, kind: str, ids, ctx: SnapContext, value=None) -> list:
@@ -352,6 +388,8 @@ def find_pending(ents, ctx: SnapContext) -> dict:
     pairs = geom.endpoint_pairs(ents, ctx.join_tol, curves)
     if any(d > EXACT for _, _, d in pairs):
         out["weld"].append({"ids": curves, "value": None})
+        if any(d > EXACT and "line" in (ents[a[0]].op, ents[b[0]].op) for a, b, d in pairs):
+            out["close"].append({"ids": curves, "value": None})
     tan = []
     for k, e in enumerate(ents):
         if e.op == "arc":

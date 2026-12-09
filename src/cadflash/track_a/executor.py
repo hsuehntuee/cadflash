@@ -1,7 +1,16 @@
 """Fast voxel executor for Track A programs (numpy only).
 
 The grid has shape (nx, ny, nz), indexed [i, j, k] for x, y, z. Voxel centres are
-``origin + (index + 0.5) * pitch``. A voxel belongs to a feature when its centre is inside it.
+``origin + (index + 0.5) * pitch``. A voxel belongs to a feature when its *sample point*, the
+centre plus ``SAMPLE_OFFSET`` (a tiny fixed offset in voxel units, about 1e-4), is inside it.
+
+Why the offset: real parts have round dimensions, and with a round pitch a face often lies
+exactly on a plane of voxel centres (the M1 bracket's rib top at z = 36 mm, or a hole whose
+circle passes through a centre). A closed inside test then disagrees with the mesh voxeliser,
+which casts its rays through the same offset points (``voxelize._NUDGE3``), and the exact
+program scores worse than a wrong one. With the same sample points on both sides, an exact
+program reproduces the voxelised mesh voxel for voxel (up to tessellation), and every boundary
+case is decided half-open in the +x, +y, +z direction.
 """
 from __future__ import annotations
 
@@ -16,7 +25,10 @@ from ..core.dsl import Action
 from .ops import PLANE_AXES
 from .profiles import inside, profile_bounds
 
-__all__ = ["VoxelExecutor", "resolve_fillets", "grid_frame"]
+__all__ = ["VoxelExecutor", "resolve_fillets", "grid_frame", "SAMPLE_OFFSET"]
+
+# Sample-point offset in voxel units, per axis. Must equal ``voxelize._NUDGE3`` (tested).
+SAMPLE_OFFSET = (1.234567e-4, 2.718281e-4, 1.414213e-4)
 
 
 def grid_frame(lo, hi, res: int = 64, pad: int = 2):
@@ -61,7 +73,9 @@ class VoxelExecutor:
         self.shape = tuple(int(s) for s in grid_shape)
         self.origin = np.asarray(origin, dtype=np.float64)
         self.pitch = float(pitch)
-        self.centres = [self.origin[a] + (np.arange(self.shape[a]) + 0.5) * self.pitch for a in range(3)]
+        # sample coordinates (mm) per axis: centre + SAMPLE_OFFSET
+        self.centres = [self.origin[a] + (np.arange(self.shape[a]) + (0.5 + SAMPLE_OFFSET[a])) * self.pitch
+                        for a in range(3)]
         self.cache_size = cache_size
         self._cache: OrderedDict = OrderedDict()
         self.timings: dict[str, list[float]] = defaultdict(list)
@@ -71,9 +85,11 @@ class VoxelExecutor:
         return np.zeros(self.shape, dtype=bool)
 
     def _irange(self, axis: int, lo: float, hi: float) -> tuple[int, int]:
+        """Index range of the samples with lo <= sample <= hi along ``axis``."""
         o, p, n = self.origin[axis], self.pitch, self.shape[axis]
-        a = min(max((lo - o) / p - 0.5, -1.0), n + 1.0)  # clamp first: lo/hi may be infinite
-        b = min(max((hi - o) / p - 0.5, -2.0), n + 1.0)
+        c = 0.5 + SAMPLE_OFFSET[axis]
+        a = min(max((lo - o) / p - c, -1.0), n + 1.0)  # clamp first: lo/hi may be infinite
+        b = min(max((hi - o) / p - c, -2.0), n + 1.0)
         i0 = max(0, math.ceil(a - 1e-9))
         i1 = min(n - 1, math.floor(b + 1e-9))
         return i0, i1
@@ -152,6 +168,50 @@ class VoxelExecutor:
         if any(a.op == "fillet" for a in program):
             self.timings["fillet"].append((time.perf_counter() - t) * 1000.0)
         return grid
+
+    def execute_window(self, program: list[Action], window) -> np.ndarray:
+        """``execute(program)[window]`` computed only inside ``window`` (a tuple of three slices
+        with explicit start/stop): each action's inside test runs on the window's samples only.
+        Used to score a fillet, whose effect is confined to the corners it rounds, without
+        replaying the whole grid. Identical to slicing the full result (tested)."""
+        eff = resolve_fillets(program)
+        w = [(int(sl.start), int(sl.stop)) for sl in window]
+        out = np.zeros(tuple(b - a for a, b in w), dtype=bool)
+        for a in eff:
+            if a is None or a.op not in ("extrude", "hole"):
+                continue
+            p = a.params
+            ua, va, na = PLANE_AXES[p["plane"]]
+            if a.op == "extrude":
+                prof = p["profile"]
+                z0, z1 = float(p["z0"]), float(p["z1"])
+            else:
+                prof = {"type": "circle", "cx": p["cx"], "cy": p["cy"], "r": p["r"]}
+                z0 = -math.inf if p.get("z0") is None else float(p["z0"])
+                z1 = math.inf if p.get("z1") is None else float(p["z1"])
+            umin, vmin, umax, vmax = profile_bounds(prof)
+            i0, i1 = self._irange(ua, umin, umax)
+            j0, j1 = self._irange(va, vmin, vmax)
+            k0, k1 = self._irange(na, z0, z1)
+            i0, i1 = max(i0, w[ua][0]), min(i1, w[ua][1] - 1)
+            j0, j1 = max(j0, w[va][0]), min(j1, w[va][1] - 1)
+            k0, k1 = max(k0, w[na][0]), min(k1, w[na][1] - 1)
+            if i1 < i0 or j1 < j0 or k1 < k0:
+                continue
+            m2 = inside(self.centres[ua][i0:i1 + 1, None], self.centres[va][None, j0:j1 + 1], prof)
+            if not m2.any():
+                continue
+            sl = [None, None, None]
+            sl[ua] = slice(i0 - w[ua][0], i1 + 1 - w[ua][0])
+            sl[va] = slice(j0 - w[va][0], j1 + 1 - w[va][0])
+            sl[na] = slice(k0 - w[na][0], k1 + 1 - w[na][0])
+            sub = np.broadcast_to(m2[:, :, None], (m2.shape[0], m2.shape[1], k1 - k0 + 1))
+            sub = np.transpose(sub, np.argsort((ua, va, na)))
+            if a.op == "extrude" and p["mode"] == "add":
+                out[tuple(sl)] |= sub
+            else:
+                out[tuple(sl)] &= ~sub
+        return out
 
     def op_ms(self) -> dict:
         return {op: {"n": len(v), "mean": float(np.mean(v)), "median": float(np.median(v))}

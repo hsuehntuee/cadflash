@@ -2,7 +2,8 @@
 
 Measured on 2026-12-09 (RTX 4050 laptop, Windows 11, CPU only path): over seeds 0..3 of every
 family with the CLI default iou_done=0.998 and snapping, mean final IoU 0.9988, min 0.9944
-(see the README table). Floors below leave a margin.
+(see the README table; M1 numbers for seeds 0..7 are in docs/results/m1-A-search.md). Floors
+below leave a margin.
 """
 import numpy as np
 import pytest
@@ -78,6 +79,11 @@ def test_mesh_input_path(tmp_path):
     assert res["metrics"]["iou"] >= 0.98
 
 
-def test_beam_not_implemented():
-    with pytest.raises(NotImplementedError):
-        GreedyResidualPolicy(beam=2)
+def test_beam_is_lookahead_not_an_error():
+    """M1 (decision 0017): beam > 1 is a lookahead over the best verified candidates."""
+    smp = generate(1, "l_bracket")
+    env = MeshToCadEnv(smp.target_grid, smp.origin, smp.pitch, iou_done=DEFAULT_IOU_DONE)
+    tw = TraceWriter(track="a")
+    res = run_loop(env, GreedyResidualPolicy(beam=2, depth=2), tw)
+    validate_trace(tw.events)
+    assert res["status"] in ("converged", "stopped") and res["metrics"]["iou"] >= 0.98

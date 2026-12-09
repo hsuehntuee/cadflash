@@ -10,9 +10,10 @@ import cv2
 import numpy as np
 
 from . import geom
-from ._compat import Action, Metrics, StepResult, action_key, entities2d_payload, image_payload
-from .metrics import downscale, error_image, loop_metrics
+from ._compat import Action, Metrics, StepResult, action_key, entities2d_payload
+from .metrics import LoopScorer, downscale
 from .ops import make_registry
+from .payload import image_payload
 from .preprocess import Target, preprocess
 from .raster import render
 from .snap import KINDS_ORDER, SnapContext, apply_snap, find_pending
@@ -38,17 +39,33 @@ class Observation:
     loops: list                     # chains/loops of the current entities (geom.chain_loops)
     segments: list | None           # left for policies (the search policy caches its own)
     mm_per_px: float
-    pending_snaps: dict = field(default_factory=dict)  # {kind: [{"ids", "value"}]} not banned
     snap_ctx: SnapContext | None = None
     image_shape: tuple = ()
+    pending_fn: object = None       # computes pending_snaps on first access (snap phase only)
+    _pending: dict | None = field(default=None, repr=False)
+
+    @property
+    def pending_snaps(self) -> dict:
+        """{kind: [{"ids", "value"}]} of snaps that would change something and are not banned."""
+        if self._pending is None:
+            self._pending = self.pending_fn() if self.pending_fn is not None else {}
+        return self._pending
 
 
 class SketchToDxfEnv:
     track = "b"
 
     def __init__(self, image: np.ndarray, mm_per_px: float | None = None, width_mm: float | None = None,
-                 input_info: dict | None = None, polyline: bool = False, name: str = "part"):
+                 input_info: dict | None = None, polyline: bool = False, name: str = "part",
+                 rectify: str = "auto", paper: str | None = None):
+        if rectify not in ("auto", "off"):
+            raise ValueError(f"rectify must be 'auto' or 'off', not {rectify!r}")
         self.image = image
+        self.rectify_mode = rectify
+        self.paper = paper
+        self.rect_info: dict = {"applied": False, "mode": rectify}
+        self.rectify_ms = 0.0
+        self.logs: list[dict] = []
         self.req_mm_per_px = mm_per_px
         self.width_mm = width_mm
         self.input_info = dict(input_info or {"kind": "image"})
@@ -65,8 +82,31 @@ class SketchToDxfEnv:
     def _prepare(self):
         if self.target is not None:
             return
-        self.target = preprocess(self.image)
+        import time
+
+        img = self.image
+        t0 = time.perf_counter()
+        if self.rectify_mode == "auto":
+            from .rectify import rectify
+
+            img, info = rectify(self.image, paper=self.paper)
+            info = {k: v for k, v in info.items() if k != "homography"} | {"mode": "auto"}
+            self.rect_info = info
+            if info["applied"]:
+                msg = (f"rectified a {info.get('paper') or 'paper'} sheet seen in perspective to "
+                       f"{info['size'][0]}x{info['size'][1]} px")
+                if info.get("mm_per_px"):
+                    msg += f", scale {info['mm_per_px']:.5f} mm/px from the paper size"
+                self.logs.append({"level": "info", "msg": msg, "rectify": info})
+            elif self.paper:
+                self.warnings.append(f"--paper {self.paper} given but no sheet was found: scale not set by the paper")
+        self.rectify_ms = (time.perf_counter() - t0) * 1000.0
+        self.work_image = img
+        self.target = preprocess(img)
         t = self.target
+        paper_scale = self.rect_info.get("mm_per_px") if self.rect_info.get("applied") else None
+        if paper_scale and not self.width_mm and not self.req_mm_per_px:
+            self.req_mm_per_px = float(paper_scale)
         if self.width_mm:
             ys, xs = np.nonzero(t.ink)
             wpx = float(xs.max() - xs.min()) if len(xs) else 1.0
@@ -81,6 +121,7 @@ class SketchToDxfEnv:
         self.diag_mm = math.hypot(H, W) * self.s
         w = t.stroke_px
         self.ctx = SnapContext(join_tol=max(3.0 * w, 6.0) * self.s, centre_tol=max(2.0 * w, 0.01 * math.hypot(H, W)) * self.s)
+        self.scorer = LoopScorer(t, self.s, join_tol=self.ctx.join_tol)
 
     def reset(self):
         self._prepare()
@@ -114,7 +155,7 @@ class SketchToDxfEnv:
         return Observation(
             target=self.target, current=list(ents), program=self.program(), step=self.n_steps,
             banned=set(self.banned), loops=geom.chain_loops(ents, self.ctx.join_tol), segments=None,
-            mm_per_px=self.s, pending_snaps=self.pending_snaps(), snap_ctx=self.ctx,
+            mm_per_px=self.s, pending_fn=self.pending_snaps, snap_ctx=self.ctx,
             image_shape=(self.H, self.W))
 
     def state_payload(self) -> dict:
@@ -158,7 +199,7 @@ class SketchToDxfEnv:
     # ---------------------------------------------------------------- verify
     def _vals(self, h: dict):
         if h["vals"] is None:
-            h["vals"], h["buf"] = loop_metrics(self.target, h["ents"], self.s)
+            h["vals"], h["buf"] = self.scorer.evaluate(h["ents"])
         return h["vals"], h["buf"]
 
     def metrics(self) -> Metrics:
@@ -168,7 +209,7 @@ class SketchToDxfEnv:
             delta = {k: float(vals[k] - prev[k]) for k in vals}
         else:
             delta = {k: 0.0 for k in vals}
-        return Metrics(values=dict(vals), delta=delta, error_payload=image_payload(error_image(self.target, buf)),
+        return Metrics(values=dict(vals), delta=delta, error_payload=image_payload(self.scorer.error_image(buf)),
                        primary="score")
 
     def done(self, m) -> bool:
@@ -181,9 +222,10 @@ class SketchToDxfEnv:
         t = self.target
         g = downscale(cv2.cvtColor(t.gray, cv2.COLOR_GRAY2RGB), 512)
         inp = dict(self.input_info)
-        inp.update({"w": int(self.image.shape[1]), "h": int(self.image.shape[0])})
+        inp.update({"w": int(self.image.shape[1]), "h": int(self.image.shape[0]), "rectify": self.rect_info})
         cfg = {"mm_per_px": self.s, "stroke_px": t.stroke_px, "work_px": [self.W, self.H],
-               "preprocess_ms": t.ms, "join_tol_mm": self.ctx.join_tol, "warnings": list(self.warnings)}
+               "preprocess_ms": t.ms, "rectify_ms": self.rectify_ms, "join_tol_mm": self.ctx.join_tol,
+               "rectify": self.rectify_mode, "paper": self.paper, "warnings": list(self.warnings)}
         return {"input": inp, "config": cfg, "target": image_payload(g), "units": "mm"}
 
     def overlay(self) -> np.ndarray:

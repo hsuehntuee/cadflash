@@ -21,6 +21,14 @@ try:  # optional, exact marching squares
     from skimage.measure import find_contours as _sk_find_contours
 except Exception:  # noqa: BLE001
     _sk_find_contours = None
+try:  # optional, used to find stroke end points for gap bridging
+    from skimage.morphology import skeletonize as _sk_skeletonize
+except Exception:  # noqa: BLE001
+    _sk_skeletonize = None
+
+BRIDGE_MAX_W = 8.0    # bridge stroke gaps up to this many stroke widths ...
+BRIDGE_MAX_PX = 30.0  # ... and at least this many px
+BRIDGE_DIR_COS = -0.2  # an end must not point away from its partner by more than ~100 deg
 
 
 @dataclass
@@ -125,12 +133,81 @@ def refine_centreline(pts: np.ndarray, gray: np.ndarray, sw: float) -> np.ndarra
     dark = 255.0 - gray.astype(np.float32)
     vals = cv2.remap(dark, S[:, :, 0].astype(np.float32), S[:, :, 1].astype(np.float32), cv2.INTER_LINEAR,
                      borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
-    base = np.percentile(vals, 20, axis=1, keepdims=True)  # local paper level
+    kq = max(0, int(0.2 * (vals.shape[1] - 1)))
+    base = np.partition(vals, kq, axis=1)[:, kq:kq + 1]  # local paper level (20th percentile)
     wgt = np.maximum(vals - base, 0.0)
     tot = wgt.sum(axis=1)
     off = (wgt * ts[None, :]).sum(axis=1) / np.maximum(tot, 1e-6)
     off = np.where(tot > 1e-3, np.clip(off, -0.5 * sw, 0.5 * sw), 0.0)
     return pts + off[:, None] * nrm
+
+
+_NB = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+
+
+def stroke_ends(mask: np.ndarray, walk: int = 8) -> list[tuple[np.ndarray, np.ndarray]]:
+    """End points of the skeleton of ``mask`` as [(point (col, row), outward unit direction)].
+    The direction points from ``walk`` skeleton pixels back towards the end."""
+    if _sk_skeletonize is None or not mask.any():
+        return []
+    sk = _sk_skeletonize(mask.astype(bool))
+    nb = cv2.filter2D(sk.astype(np.uint8), -1, np.ones((3, 3), np.float32), borderType=cv2.BORDER_CONSTANT) - sk
+    ys, xs = np.nonzero(sk & (nb == 1))
+    H, W = sk.shape
+    out = []
+    for y, x in zip(ys, xs):
+        prev, cur = None, (int(y), int(x))
+        for _ in range(walk):
+            nxt = None
+            for dy, dx in _NB:
+                q = (cur[0] + dy, cur[1] + dx)
+                if 0 <= q[0] < H and 0 <= q[1] < W and sk[q] and q != prev and q != (int(y), int(x)):
+                    nxt = q
+                    break
+            if nxt is None:
+                break
+            prev, cur = cur, nxt
+        d = np.array([x - cur[1], y - cur[0]], float)
+        nrm = float(np.linalg.norm(d))
+        if nrm > 0:
+            out.append((np.array([float(x), float(y)]), d / nrm))
+    return out
+
+
+def bridge_gaps(mask: np.ndarray, sw: float) -> tuple[np.ndarray, list]:
+    """Join stroke ends that face each other across a small gap with a straight stroke.
+
+    Pairs are chosen greedily by a cost of gap length plus a penalty for the ends not
+    pointing at each other; an end is used once. Returns (bridged mask, [(p, q), ...])."""
+    ends = stroke_ends(mask)
+    if len(ends) < 2:
+        return mask, []
+    dmax = max(BRIDGE_MAX_W * sw, BRIDGE_MAX_PX)
+    cands = []
+    for i in range(len(ends)):
+        for j in range(i + 1, len(ends)):
+            (p, dp), (q, dq) = ends[i], ends[j]
+            v = q - p
+            d = float(np.linalg.norm(v))
+            if d < 1e-6 or d > dmax:
+                continue
+            u = v / d
+            ci, cj = float(dp @ u), float(-(dq @ u))
+            if ci < BRIDGE_DIR_COS or cj < BRIDGE_DIR_COS:
+                continue
+            cands.append((d * (2.0 - 0.5 * (ci + cj)), i, j))
+    cands.sort()
+    used, pairs = set(), []
+    out = mask.astype(np.uint8).copy()
+    th = max(1, int(round(sw)))
+    for _, i, j in cands:
+        if i in used or j in used:
+            continue
+        used.update((i, j))
+        p, q = ends[i][0], ends[j][0]
+        cv2.line(out, (int(round(p[0])), int(round(p[1]))), (int(round(q[0])), int(round(q[1]))), 1, th, cv2.LINE_8)
+        pairs.append((p, q))
+    return out.astype(bool), pairs
 
 
 def extract_loops(ink: np.ndarray, stroke_px: float, gray: np.ndarray | None = None) -> list[Loop]:
@@ -161,6 +238,13 @@ def extract_loops(ink: np.ndarray, stroke_px: float, gray: np.ndarray | None = N
                                   area=float(abs(cv2.contourArea(pts.astype(np.float32))))))
 
     run(lab, stats, n, pending)
+    if pending.any():  # stroke gaps: bridge facing stroke ends first
+        bridged, pairs = bridge_gaps(pending, sw)
+        if pairs:
+            n2, lab2, stats2, _ = cv2.connectedComponentsWithStats(bridged.astype(np.uint8), connectivity=8)
+            still = np.zeros(ink.shape, bool)
+            run(lab2, stats2, n2, still)
+            pending = still & ink
     ksz = int(np.ceil(sw)) * 2 + 1
     for _ in range(3):  # close gaps among the hole-less components only, growing the kernel
         if not pending.any():

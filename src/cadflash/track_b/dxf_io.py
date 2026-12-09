@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
+
 from . import geom
 from .geom import arc, circle, line, sweep_deg
 
@@ -82,3 +84,74 @@ def read_dxf(path, explode: bool = True) -> list:
         else:
             conv(d)
     return out
+
+
+def bulge_to_arc(p0, p1, bulge: float):
+    """Arc (cx, cy, r, a0, a1 degrees, counter-clockwise a0 -> a1) of an LWPOLYLINE segment
+    from ``p0`` to ``p1`` with ``bulge`` = tan(sweep / 4), positive = counter-clockwise."""
+    p0, p1 = np.asarray(p0, float)[:2], np.asarray(p1, float)[:2]
+    chord = p1 - p0
+    c = float(np.linalg.norm(chord))
+    if abs(bulge) < 1e-15 or c < 1e-15:
+        return None
+    theta = 4.0 * math.atan(bulge)  # signed sweep
+    r = c / (2.0 * math.sin(abs(theta) / 2.0))
+    mid = 0.5 * (p0 + p1)
+    n = np.array([-chord[1], chord[0]]) / c  # left normal of the chord
+    h = r * math.cos(theta / 2.0)  # centre offset (signed by the sweep)
+    centre = mid + n * h * (1.0 if theta > 0 else -1.0)
+    a_s = math.degrees(math.atan2(p0[1] - centre[1], p0[0] - centre[0]))
+    a_e = math.degrees(math.atan2(p1[1] - centre[1], p1[0] - centre[0]))
+    if theta > 0:
+        return float(centre[0]), float(centre[1]), float(r), geom.norm_deg(a_s), geom.norm_deg(a_e)
+    return float(centre[0]), float(centre[1]), float(r), geom.norm_deg(a_e), geom.norm_deg(a_s)
+
+
+def audit_dxf(path, weld_tol: float = 1e-6) -> dict:
+    """Re-read a written DXF and report what a CAM tool will see: entity counts per type,
+    layer names, units, closed loops (end points coincide within ``weld_tol`` mm; closed
+    LWPOLYLINEs and CIRCLEs count as closed loops), open chains and the bounding box."""
+    import ezdxf
+
+    doc = ezdxf.readfile(str(path))
+    msp = doc.modelspace()
+    counts: dict = {}
+    layers = set()
+    curves, n_closed_poly, n_open_poly, n_circles = [], 0, 0, 0
+    for d in msp:
+        t = d.dxftype()
+        counts[t] = counts.get(t, 0) + 1
+        layers.add(d.dxf.layer)
+        if t == "LWPOLYLINE":
+            if d.closed:
+                n_closed_poly += 1
+            else:
+                n_open_poly += 1
+        elif t == "CIRCLE":
+            n_circles += 1
+        elif t in ("LINE", "ARC"):
+            curves.append(d)
+    ents = read_dxf(path, explode=True)
+    loose = []
+    for d in curves:
+        if d.dxftype() == "LINE":
+            s, e = d.dxf.start, d.dxf.end
+            loose.append(line(s.x, s.y, e.x, e.y))
+        else:
+            c = d.dxf.center
+            loose.append(arc(c.x, c.y, d.dxf.radius, d.dxf.start_angle, d.dxf.end_angle))
+    chains = geom.chain_loops(loose, weld_tol) if loose else []
+    closed_chains = sum(1 for lp in chains if lp["closed"])
+    if ents:
+        x0, y0, x1, y1 = geom.bounds(ents)
+        bbox = [round(x0, 6), round(y0, 6), round(x1, 6), round(y1, 6)]
+    else:
+        bbox = None
+    loops = len(chains) + n_closed_poly + n_open_poly + n_circles
+    closed = closed_chains + n_closed_poly + n_circles
+    return {
+        "path": str(path), "dxfversion": doc.dxfversion, "units": int(doc.units),
+        "entities": dict(sorted(counts.items())), "layers": sorted(layers),
+        "loops": loops, "closed_loops": closed, "open_chains": loops - closed,
+        "all_closed": loops > 0 and closed == loops, "bbox_mm": bbox, "weld_tol_mm": weld_tol,
+    }

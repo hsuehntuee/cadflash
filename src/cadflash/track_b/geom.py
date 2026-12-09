@@ -136,7 +136,7 @@ def point_to_entity_dist(pts: np.ndarray, e) -> np.ndarray:
     if e.op == "circle":
         return dc
     ang = np.degrees(np.arctan2(v[:, 1], v[:, 0]))
-    inside = np.array([norm_deg(a - p["a0"]) <= sweep_deg(p["a0"], p["a1"]) + 1e-9 for a in ang])
+    inside = np.mod(ang - p["a0"], 360.0) <= sweep_deg(p["a0"], p["a1"]) + 1e-9
     s, t = endpoints(e)
     de = np.minimum(np.linalg.norm(pts - s, axis=1), np.linalg.norm(pts - t, axis=1))
     return np.where(inside, dc, de)
