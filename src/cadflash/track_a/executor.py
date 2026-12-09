@@ -1,0 +1,158 @@
+"""Fast voxel executor for Track A programs (numpy only).
+
+The grid has shape (nx, ny, nz), indexed [i, j, k] for x, y, z. Voxel centres are
+``origin + (index + 0.5) * pitch``. A voxel belongs to a feature when its centre is inside it.
+"""
+from __future__ import annotations
+
+import copy
+import math
+import time
+from collections import OrderedDict, defaultdict
+
+import numpy as np
+
+from ..core.dsl import Action
+from .ops import PLANE_AXES
+from .profiles import inside, profile_bounds
+
+__all__ = ["VoxelExecutor", "resolve_fillets", "grid_frame"]
+
+
+def grid_frame(lo, hi, res: int = 64, pad: int = 2):
+    """Cubic-pitch frame for a part with bounding box lo..hi: pitch from the longest side,
+    ``pad`` empty voxels on each side of the longest axis, the part centred in the grid."""
+    lo = np.asarray(lo, dtype=np.float64)
+    hi = np.asarray(hi, dtype=np.float64)
+    size = float(np.max(hi - lo))
+    if size <= 0:
+        raise ValueError("empty bounding box")
+    pitch = size / (res - 2 * pad)
+    centre = (lo + hi) / 2.0
+    origin = centre - res * pitch / 2.0
+    return (res, res, res), origin, pitch
+
+
+def resolve_fillets(program: list[Action]) -> list[Action | None]:
+    """Return the effective program: each fillet writes its radius into the profile of the
+    referenced extrude and becomes ``None`` (no geometry of its own)."""
+    eff: list[Action | None] = []
+    for i, a in enumerate(program):
+        if a.op == "fillet":
+            s = int(a.params["step"])
+            if not 0 <= s < i or eff[s] is None or eff[s].op != "extrude":
+                raise ValueError(f"fillet at {i}: step {s} is not an earlier extrude")
+            prof = eff[s].params["profile"]
+            if prof["type"] not in ("rect", "polygon"):
+                raise ValueError(f"fillet at {i}: step {s} has a {prof['type']} profile")
+            params = copy.deepcopy(eff[s].params)
+            params["profile"]["corner_r"] = float(a.params["r"])
+            eff[s] = Action("extrude", params)
+            eff.append(None)
+        elif a.op == "stop":
+            eff.append(None)
+        else:
+            eff.append(a)
+    return eff
+
+
+class VoxelExecutor:
+    def __init__(self, grid_shape=(64, 64, 64), origin=(0.0, 0.0, 0.0), pitch: float = 1.0, cache_size: int = 96):
+        self.shape = tuple(int(s) for s in grid_shape)
+        self.origin = np.asarray(origin, dtype=np.float64)
+        self.pitch = float(pitch)
+        self.centres = [self.origin[a] + (np.arange(self.shape[a]) + 0.5) * self.pitch for a in range(3)]
+        self.cache_size = cache_size
+        self._cache: OrderedDict = OrderedDict()
+        self.timings: dict[str, list[float]] = defaultdict(list)
+
+    # ------------------------------------------------------------ geometry
+    def empty(self) -> np.ndarray:
+        return np.zeros(self.shape, dtype=bool)
+
+    def _irange(self, axis: int, lo: float, hi: float) -> tuple[int, int]:
+        o, p, n = self.origin[axis], self.pitch, self.shape[axis]
+        a = min(max((lo - o) / p - 0.5, -1.0), n + 1.0)  # clamp first: lo/hi may be infinite
+        b = min(max((hi - o) / p - 0.5, -2.0), n + 1.0)
+        i0 = max(0, math.ceil(a - 1e-9))
+        i1 = min(n - 1, math.floor(b + 1e-9))
+        return i0, i1
+
+    def region(self, action: Action):
+        """Solid of an extrude/hole action, restricted to its bounding box.
+
+        Returns ``(slices, mask)`` where ``grid[slices]`` has the shape of ``mask``,
+        or ``None`` when the solid covers no voxel centre."""
+        p = action.params
+        ua, va, na = PLANE_AXES[p["plane"]]
+        if action.op == "extrude":
+            prof = p["profile"]
+            z0, z1 = float(p["z0"]), float(p["z1"])
+        elif action.op == "hole":
+            prof = {"type": "circle", "cx": p["cx"], "cy": p["cy"], "r": p["r"]}
+            z0 = -math.inf if p.get("z0") is None else float(p["z0"])
+            z1 = math.inf if p.get("z1") is None else float(p["z1"])
+        else:
+            raise ValueError(f"op {action.op!r} has no region")
+        umin, vmin, umax, vmax = profile_bounds(prof)
+        i0, i1 = self._irange(ua, umin, umax)
+        j0, j1 = self._irange(va, vmin, vmax)
+        k0, k1 = self._irange(na, z0, z1)
+        if i1 < i0 or j1 < j0 or k1 < k0:
+            return None
+        m2 = inside(self.centres[ua][i0 : i1 + 1, None], self.centres[va][None, j0 : j1 + 1], prof)
+        if not m2.any():
+            return None
+        sl = [None, None, None]
+        sl[ua], sl[va], sl[na] = slice(i0, i1 + 1), slice(j0, j1 + 1), slice(k0, k1 + 1)
+        sub = np.broadcast_to(m2[:, :, None], (m2.shape[0], m2.shape[1], k1 - k0 + 1))
+        order = np.argsort((ua, va, na))  # sub axes are (u, v, n); reorder to (x, y, z)
+        return tuple(sl), np.transpose(sub, order)
+
+    def apply(self, grid: np.ndarray, action: Action) -> np.ndarray:
+        """Apply one extrude/hole (or no-op stop) to a copy of ``grid``. Fillets need the
+        program context; use :meth:`execute` for them."""
+        t = time.perf_counter()
+        out = np.array(grid, dtype=bool, copy=True)
+        if action.op in ("extrude", "hole"):
+            reg = self.region(action)
+            if reg is not None:
+                sl, sub = reg
+                if action.op == "extrude" and action.params["mode"] == "add":
+                    out[sl] |= sub
+                else:
+                    out[sl] &= ~sub
+        elif action.op == "fillet":
+            raise ValueError("fillet needs the program: use execute(program)")
+        elif action.op != "stop":
+            raise ValueError(f"unknown op {action.op!r}")
+        self.timings[action.op].append((time.perf_counter() - t) * 1000.0)
+        return out
+
+    def execute(self, program: list[Action]) -> np.ndarray:
+        """Evaluate a whole program, reusing cached prefixes. The returned array is read-only."""
+        t = time.perf_counter()
+        eff = resolve_fillets(program)
+        grid = self.empty()
+        grid.flags.writeable = False
+        key = ()
+        for a in eff:
+            key = (hash(key), a.key() if a is not None else "-")
+            hit = self._cache.get(key)
+            if hit is not None:
+                self._cache.move_to_end(key)
+                grid = hit
+                continue
+            if a is not None:
+                grid = self.apply(grid, a)
+                grid.flags.writeable = False
+            self._cache[key] = grid
+            if len(self._cache) > self.cache_size:
+                self._cache.popitem(last=False)
+        if any(a.op == "fillet" for a in program):
+            self.timings["fillet"].append((time.perf_counter() - t) * 1000.0)
+        return grid
+
+    def op_ms(self) -> dict:
+        return {op: {"n": len(v), "mean": float(np.mean(v)), "median": float(np.median(v))}
+                for op, v in self.timings.items() if v}

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cadflash viewer</title>
+<link rel="stylesheet" href="style.css">
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<header>
+  <div class="brand">cad<span>flash</span></div>
+  <div id="runinfo" class="runinfo">Drop a <code>trace.jsonl</code> anywhere, or open one:</div>
+  <label class="btn">Open trace<input id="file" type="file" accept=".jsonl,.json" hidden></label>
+</header>
+<main>
+  <section class="views">
+    <div class="pane">
+      <div class="pane-title">Target</div>
+      <div id="view-target" class="view"></div>
+    </div>
+    <div class="pane">
+      <div class="pane-title">Rebuild <span class="legend"><i class="sw cur"></i>current <i class="sw miss"></i>missing <i class="sw extra"></i>extra</span></div>
+      <div id="view-rebuild" class="view"></div>
+    </div>
+  </section>
+  <aside>
+    <div class="metric-box">
+      <div class="metric-head"><span id="metric-name">IoU</span> <b id="metric-value">-</b></div>
+      <canvas id="curve" width="360" height="120"></canvas>
+      <div id="timing" class="timing"></div>
+    </div>
+    <div id="feed" class="feed"></div>
+  </aside>
+</main>
+<footer>
+  <button id="play" class="btn">Play</button>
+  <input id="slider" type="range" min="0" max="0" value="0">
+  <span id="frame-label" class="frame-label">-</span>
+  <label class="small">speed <select id="speed"><option value="1500">slow</option><option value="700" selected>normal</option><option value="250">fast</option></select></label>
+  <label class="small"><input id="ghost" type="checkbox" checked> target ghost</label>
+</footer>
+<div id="drop" class="drop hidden">Drop trace.jsonl</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

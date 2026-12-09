@@ -1,0 +1,131 @@
+"""Track A op table: extrude, hole, fillet, stop (units: mm)."""
+from __future__ import annotations
+
+import math
+
+from ..core.dsl import Action, OpRegistry, OpSpec, ParamSpec
+
+__all__ = ["REGISTRY", "PLANES", "PLANE_AXES", "PROFILE_TYPES", "validate_profile", "action_label"]
+
+PLANES = ("XY", "XZ", "YZ")
+# plane -> (u axis, v axis, normal axis) as indices into (x, y, z)
+PLANE_AXES = {"XY": (0, 1, 2), "XZ": (0, 2, 1), "YZ": (1, 2, 0)}
+NORMAL_TO_PLANE = {2: "XY", 1: "XZ", 0: "YZ"}
+PROFILE_TYPES = ("rect", "circle", "polygon")
+
+REGISTRY = OpRegistry("a")
+REGISTRY.register(OpSpec("extrude", (
+    ParamSpec("plane", "enum", choices=PLANES),
+    ParamSpec("profile", "profile", choices=PROFILE_TYPES),
+    ParamSpec("z0", "float"),
+    ParamSpec("z1", "float"),
+    ParamSpec("mode", "enum", choices=("add", "cut")),
+), "Sketch a profile on a principal plane and extrude it from z0 to z1 along the normal; union or subtract."))
+REGISTRY.register(OpSpec("hole", (
+    ParamSpec("plane", "enum", choices=PLANES),
+    ParamSpec("cx", "float"),
+    ParamSpec("cy", "float"),
+    ParamSpec("r", "float", lo=0.0),
+    ParamSpec("z0", "float", optional=True),
+    ParamSpec("z1", "float", optional=True),
+), "Circular cut, through all unless z0/z1 are given."))
+REGISTRY.register(OpSpec("fillet", (
+    ParamSpec("step", "int", lo=0),
+    ParamSpec("r", "float", lo=0.0),
+), "Round the profile corners of an earlier rect/polygon extrude (vertical-edge fillet)."))
+REGISTRY.register(OpSpec("stop", (), "End the episode."))
+
+
+def _num(d: dict, k: str, default=None) -> float:
+    v = d.get(k, default)
+    if v is None or isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        raise ValueError(f"profile.{k}: expected a finite number, got {v!r}")
+    return float(v)
+
+
+def validate_profile(p: dict) -> None:
+    t = p.get("type")
+    if t == "rect":
+        allowed = {"type", "cx", "cy", "w", "h", "rot", "corner_r"}
+        _num(p, "cx"), _num(p, "cy")
+        if _num(p, "w") <= 0 or _num(p, "h") <= 0:
+            raise ValueError("rect: w and h must be > 0")
+        _num(p, "rot", 0.0)
+        if _num(p, "corner_r", 0.0) < 0:
+            raise ValueError("rect: corner_r must be >= 0")
+    elif t == "circle":
+        allowed = {"type", "cx", "cy", "r"}
+        _num(p, "cx"), _num(p, "cy")
+        if _num(p, "r") <= 0:
+            raise ValueError("circle: r must be > 0")
+    elif t == "polygon":
+        allowed = {"type", "points", "corner_r"}
+        pts = p.get("points")
+        if not isinstance(pts, (list, tuple)) or not 3 <= len(pts) <= 8:
+            raise ValueError("polygon: needs 3..8 points")
+        for pt in pts:
+            if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                raise ValueError(f"polygon: bad point {pt!r}")
+            for c in pt:
+                if isinstance(c, bool) or not isinstance(c, (int, float)) or not math.isfinite(c):
+                    raise ValueError(f"polygon: bad coordinate {c!r}")
+        area = 0.0
+        for i in range(len(pts)):
+            (x0, y0), (x1, y1) = pts[i], pts[(i + 1) % len(pts)]
+            area += x0 * y1 - x1 * y0
+        if area <= 0:
+            raise ValueError("polygon: points must be counter-clockwise with non-zero area")
+        if _num(p, "corner_r", 0.0) < 0:
+            raise ValueError("polygon: corner_r must be >= 0")
+    else:
+        raise ValueError(f"unknown profile type {t!r}")
+    extra = set(p) - allowed
+    if extra:
+        raise ValueError(f"{t}: unknown profile keys {sorted(extra)}")
+
+
+def _check_extrude(a: Action) -> None:
+    validate_profile(a.params["profile"])
+    if not float(a.params["z0"]) < float(a.params["z1"]):
+        raise ValueError("extrude: z0 must be < z1")
+
+
+def _check_hole(a: Action) -> None:
+    if float(a.params["r"]) <= 0:
+        raise ValueError("hole: r must be > 0")
+    z0, z1 = a.params.get("z0"), a.params.get("z1")
+    if z0 is not None and z1 is not None and not float(z0) < float(z1):
+        raise ValueError("hole: z0 must be < z1")
+
+
+REGISTRY.add_check("extrude", _check_extrude)
+REGISTRY.add_check("hole", _check_hole)
+
+
+def _f(x) -> str:
+    return f"{float(x):.1f}"
+
+
+def action_label(a: Action) -> str:
+    """Short human text for the UI, e.g. ``cut circle r=3.0 on XY``."""
+    p = a.params
+    if a.op == "extrude":
+        pr = p["profile"]
+        t = pr["type"]
+        verb = "add" if p["mode"] == "add" else "cut"
+        if t == "rect":
+            dims = f"{_f(pr['w'])}x{_f(pr['h'])}"
+            if pr.get("rot"):
+                dims += f" @{float(pr['rot']):.0f}deg"
+            desc = f"rect {dims}"
+        elif t == "circle":
+            desc = f"circle r={_f(pr['r'])}"
+        else:
+            desc = f"polygon {len(pr['points'])}pts"
+        return f"{verb} {desc} on {p['plane']} [{_f(p['z0'])}..{_f(p['z1'])}]"
+    if a.op == "hole":
+        depth = "thru" if p.get("z0") is None else f"[{_f(p['z0'])}..{_f(p['z1'])}]"
+        return f"hole r={_f(p['r'])} on {p['plane']} {depth}"
+    if a.op == "fillet":
+        return f"fillet step {int(p['step'])} r={_f(p['r'])}"
+    return a.op

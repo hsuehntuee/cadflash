@@ -1,0 +1,218 @@
+"""cadflash command line: ``cadflash demo|gen|ui|validate`` plus the commands each track registers."""
+from __future__ import annotations
+
+import argparse
+import importlib
+import sys
+from pathlib import Path
+
+TRACKS = ("track_a", "track_b")
+
+
+def available_tracks() -> dict:
+    """Map track letter -> imported cli module, for tracks that import cleanly."""
+    found = {}
+    for name in TRACKS:
+        try:
+            mod = importlib.import_module(f"cadflash.{name}.cli")
+        except ImportError:
+            continue
+        except Exception as e:  # a broken track must not take the whole CLI down
+            print(f"warning: cadflash.{name} failed to load: {type(e).__name__}: {e}", file=sys.stderr)
+            continue
+        found[name[-1]] = mod
+    return found
+
+
+def _primary_value(metrics: dict):
+    for k in ("iou", "coverage", "f1"):
+        if k in metrics:
+            return k, metrics[k]
+    for k, v in metrics.items():
+        if isinstance(v, (int, float)):
+            return k, v
+    return "-", None
+
+
+def step_rows(events: list[dict]) -> list[dict]:
+    rows: dict[int, dict] = {}
+    for ev in events:
+        s = ev["step"]
+        if s < 0:
+            continue
+        d = ev["data"]
+        r = rows.setdefault(s, {"step": s, "label": "", "conf": None, "metric": None, "metric_name": "-",
+                                "decide_ms": None, "exec_ms": None, "reverted": False, "fallback": False})
+        if ev["type"] == "decision.chosen":
+            r["label"] = d.get("label", "")
+            r["conf"] = d.get("confidence")
+            r["decide_ms"] = d.get("ms")
+            r["fallback"] = bool((d.get("meta") or {}).get("fallback"))
+        elif ev["type"] == "exec.applied":
+            r["exec_ms"] = d.get("ms")
+        elif ev["type"] == "verify.metrics":
+            r["metric_name"], r["metric"] = _primary_value(d.get("metrics", {}))
+        elif ev["type"] == "exec.reverted":
+            r["reverted"] = True
+    return [rows[k] for k in sorted(rows)]
+
+
+def _f(x, fmt):
+    return format(x, fmt) if isinstance(x, (int, float)) else "-"
+
+
+def print_run(res: dict, out=None) -> None:
+    from .core.events import read_trace
+
+    out = out or sys.stdout
+    trace = res.get("trace")
+    events = read_trace(trace) if trace and Path(trace).exists() else []
+    rows = step_rows(events)
+    mname = next((r["metric_name"] for r in rows if r["metric_name"] != "-"), "metric")
+    print(f"{'step':>4}  {'action':<46} {'conf':>5} {mname:>8} {'decide ms':>10} {'exec ms':>8}", file=out)
+    for r in rows:
+        label = r["label"] + (" [reverted]" if r["reverted"] else "") + (" [fallback]" if r["fallback"] else "")
+        print(f"{r['step']:>4}  {label[:46]:<46} {_f(r['conf'], '5.2f'):>5} {_f(r['metric'], '8.4f'):>8} "
+              f"{_f(r['decide_ms'], '10.2f'):>10} {_f(r['exec_ms'], '8.2f'):>8}", file=out)
+    t = res.get("timing", {})
+
+    def s(k):
+        return t.get(k, {}).get("sum", 0.0)
+
+    _, final = _primary_value(res.get("metrics", {}))
+    print(f"status={res.get('status')} steps={res.get('steps')} {mname}={_f(final, '.4f')} | "
+          f"observe {s('observe_ms'):.1f} ms, decide {s('decide_ms'):.1f} ms, exec {s('exec_ms'):.1f} ms, "
+          f"verify {s('verify_ms'):.1f} ms, loop total {s('total_ms'):.1f} ms", file=out)
+    if res.get("outputs"):
+        print("outputs: " + ", ".join(f"{k}={v}" for k, v in res["outputs"].items()), file=out)
+    if trace:
+        print(f"trace: {trace}", file=out)
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_demo(args) -> int:
+    tracks = available_tracks()
+    which = list(tracks) if args.track == "all" else [args.track]
+    rc = 0
+    for t in which:
+        if t not in tracks:
+            print(f"track {t} is not available (its module failed to import)", file=sys.stderr)
+            rc = 1
+            continue
+        out_dir = Path(args.out) / f"{t}-{args.seed}"
+        print(f"== demo {t}  seed {args.seed}  policy {args.policy}  -> {out_dir}")
+        res = tracks[t].run_demo(args.seed, out_dir, args.policy)
+        res = dict(res)
+        res.setdefault("trace", str(out_dir / "trace.jsonl"))
+        print_run(res)
+        if res.get("status") == "failed":
+            rc = 1
+    return rc
+
+
+def cmd_gen(args) -> int:
+    if args.track == "b":
+        tracks = available_tracks()
+        mod = tracks.get("b")
+        fn = getattr(mod, "gen", None) if mod else None
+        if fn is None:
+            print("track b does not provide a generator command", file=sys.stderr)
+            return 1
+        fn(args.n, args.out)
+        return 0
+    import json
+
+    import numpy as np
+
+    from .core.dsl import program_to_json
+    from .track_a.codegen_cq import program_to_cadquery
+    from .track_a.generator import generate
+    from .track_a.voxelize import grid_to_blocky_mesh
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    index = []
+    for i in range(args.n):
+        seed = args.seed + i
+        smp = generate(seed, args.family)
+        d = out / f"{smp.family}-{seed:05d}"
+        d.mkdir(exist_ok=True)
+        (d / "program.json").write_text(program_to_json(smp.program), encoding="utf-8")
+        (d / "model.py").write_text(program_to_cadquery(smp.program), encoding="utf-8")
+        np.savez_compressed(d / "target.npz", grid=np.packbits(smp.target_grid), shape=smp.target_grid.shape,
+                            origin=smp.origin, pitch=smp.pitch)
+        grid_to_blocky_mesh(smp.target_grid, smp.origin, smp.pitch).export(str(d / "target.stl"))
+        index.append({"dir": d.name, "family": smp.family, "seed": seed, "ops": len(smp.program)})
+        print(f"{d}  {smp.family}  {len(smp.program)} ops")
+    (out / "index.json").write_text(json.dumps(index, indent=1), encoding="utf-8")
+    return 0
+
+
+def cmd_ui(args) -> int:
+    from .ui.server import serve
+
+    serve(args.trace, port=args.port, open_browser=not args.no_browser)
+    return 0
+
+
+def cmd_validate(args) -> int:
+    from .core.events import read_trace, validate_trace
+
+    try:
+        events = read_trace(args.trace)
+        validate_trace(events)
+    except (ValueError, OSError) as e:
+        print(f"INVALID: {e}")
+        return 1
+    print(f"OK: {len(events)} events, run {events[0]['run_id']}, status {events[-1]['data']['status']}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    from . import __version__
+
+    ap = argparse.ArgumentParser(prog="cadflash", description="Rebuild editable CAD step by step and watch every decision.")
+    ap.add_argument("--version", action="version", version=f"cadflash {__version__}")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("demo", help="generate a target, run the loop, write outputs and trace.jsonl")
+    p.add_argument("track", nargs="?", default="a", choices=["a", "b", "all"])
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--out", default="cadflash_out")
+    p.add_argument("--policy", choices=["search", "neural-stub"], default="search")
+    p.set_defaults(func=cmd_demo)
+
+    p = sub.add_parser("gen", help="write generated samples for inspection")
+    p.add_argument("track", choices=["a", "b"])
+    p.add_argument("--n", type=int, default=6)
+    p.add_argument("--out", default="cadflash_out/gen")
+    p.add_argument("--seed", type=int, default=0, help="first seed")
+    p.add_argument("--family", default=None, help="Track A family (default: cycle through all)")
+    p.set_defaults(func=cmd_gen)
+
+    p = sub.add_parser("ui", help="serve the trace viewer")
+    p.add_argument("trace", nargs="?", default=None)
+    p.add_argument("--port", type=int, default=8642)
+    p.add_argument("--no-browser", action="store_true")
+    p.set_defaults(func=cmd_ui)
+
+    p = sub.add_parser("validate", help="check a trace.jsonl against the event schema")
+    p.add_argument("trace")
+    p.set_defaults(func=cmd_validate)
+
+    for mod in available_tracks().values():
+        reg = getattr(mod, "register", None)
+        if reg is not None:
+            reg(sub)
+    return ap
+
+
+def main(argv=None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    return int(args.func(args) or 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

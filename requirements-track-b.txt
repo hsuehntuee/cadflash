@@ -1,0 +1,10 @@
+# Track B (sketch/photo -> DXF) runtime requirements.
+# Any OpenCV build satisfies the cv2 requirement (opencv-python, opencv-contrib-python,
+# or opencv-python-headless); the headless wheel is listed because it is the smallest.
+opencv-python-headless>=4.9
+ezdxf>=1.3
+numpy
+scipy
+# Optional:
+# scikit-image   # sub-pixel marching-squares contours (faster, slightly more exact); a cv2 fallback is built in
+# potracer       # pure-Python Potrace, used only by the optional tracer baseline
