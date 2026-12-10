@@ -13,6 +13,9 @@ Endpoints:
     POST /api/unlink     ``{params, name}`` -> ``{params, names}``: a shared parameter split into one
                          parameter per feature it drives
     GET  /api/file       ``?run=<id>&name=<file>``: an output file of an uploaded run
+    GET  /showcase       the showcase player (``static/showcase.html``, decision 0046)
+    GET  /api/reel       the reel of the served trace's run folder (built once, then cached); 404
+                         ``{"error": ...}`` without a trace or when the reel cannot be built
 """
 # no `from __future__ import annotations`: FastAPI resolves the Request annotation at runtime
 
@@ -346,6 +349,43 @@ def create_app(trace_path: str | Path | None = None, out_dir: str | Path = "cadf
         if not p.is_relative_to(base) or not p.is_file():
             return err(404, "no such file in this run")
         return FileResponse(p, filename=p.name)
+
+    reel_lock = threading.Lock()
+    app.state.reel = None  # (trace path, reel or None, error or None) once built
+
+    def build_served_reel():
+        p = app.state.trace_path
+        with reel_lock:
+            cached = app.state.reel
+            if cached is None or cached[0] != p:
+                from .reel import build_reel
+
+                try:
+                    cached = (p, build_reel(p.parent), None)
+                except Exception as e:  # remembered too: a failed build is not retried per request
+                    cached = (p, None, f"{type(e).__name__}: {e}")
+                app.state.reel = cached
+            if cached[2] is not None:
+                raise ValueError(cached[2])
+            return cached[1]
+
+    @app.get("/showcase")
+    def showcase():
+        page = STATIC / "showcase.html"
+        if not page.is_file():
+            return err(404, "the showcase page (showcase.html) is not installed")
+        return FileResponse(page, media_type="text/html", headers={"cache-control": "no-store"})
+
+    @app.get("/api/reel")
+    async def reel():
+        p = app.state.trace_path
+        if p is None or not p.is_file():
+            return err(404, "no trace loaded: start the server with a run's trace.jsonl")
+        try:
+            data = await run_in_threadpool(build_served_reel)
+        except ValueError as e:  # not a mesh/sketch run, no manifold3d, a broken run folder
+            return err(404, f"no reel for this run: {e}")
+        return JSONResponse(data, headers={"cache-control": "no-store"})
 
     app.mount("/", StaticFiles(directory=STATIC), name="static")
     return app

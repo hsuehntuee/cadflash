@@ -1,4 +1,4 @@
-"""cadflash command line: ``cadflash demo|gen|ui|share|validate`` plus the commands each track registers
+"""cadflash command line: ``cadflash demo|gen|ui|share|reel|showcase|validate`` plus the commands each track registers
 (Track A: converting a mesh, editing a result's parameters, learning a profile; Track B: sketches)."""
 from __future__ import annotations
 
@@ -103,8 +103,17 @@ def cmd_demo(args) -> int:
             continue
         out_dir = Path(args.out) / f"{t}-{args.seed}"
         print(f"== demo {t}  seed {args.seed}  policy {args.policy}  -> {out_dir}")
+        kw = {}
+        if args.family is not None:
+            kw["family"] = args.family
+        if args.level is not None:
+            if t != "b":
+                print("--level applies to track b only (sketch degradation level)", file=sys.stderr)
+                rc = 2
+                continue
+            kw["level"] = args.level
         try:
-            res = tracks[t].run_demo(args.seed, out_dir, args.policy)
+            res = tracks[t].run_demo(args.seed, out_dir, args.policy, **kw)
         except ValueError as e:  # e.g. a policy name the track does not know
             print(f"demo {t}: {e}", file=sys.stderr)
             rc = 2
@@ -177,6 +186,51 @@ def cmd_share(args) -> int:
     return 0
 
 
+def cmd_reel(args) -> int:
+    from .ui.reel import MAX_EMBEDDED, build_reel, embedded_size, write_reel
+
+    try:
+        reel = build_reel(args.run_dir, name=args.name, title=args.title, credit=args.credit, license=args.license,
+                          url=args.url, sweeps=False if args.no_sweep else (args.sweep or "auto"))
+    except (ValueError, RuntimeError, OSError) as e:
+        print(f"reel: {e}", file=sys.stderr)
+        return 1
+    emb = embedded_size(reel)
+    what = (f"{len(reel['steps'])} steps, {len(reel['edit']['sweeps'])} sweeps" if reel["kind"] == "mesh"
+            else f"{len(reel['events'])} events")
+    if emb > MAX_EMBEDDED and not args.allow_large:
+        print(f"reel: {emb:,} bytes embedded (gzip + base64) is over the {MAX_EMBEDDED:,} byte limit; "
+              "nothing written (pass --allow-large to write it anyway, or --no-sweep)", file=sys.stderr)
+        return 1
+    n = write_reel(reel, args.out)
+    print(f"wrote {Path(args.out).name}: {reel['kind']} reel {reel['name']!r}, {what}; "
+          f"{n:,} bytes plain, {emb:,} bytes embedded")
+    return 0
+
+
+def cmd_showcase(args) -> int:
+    from .ui.reel import build_reel, read_reel
+    from .ui.showcase import write_showcase_html
+
+    reels = []
+    try:
+        for item in args.inputs:
+            p = Path(item)
+            if p.is_file() and p.name.endswith(".json"):
+                reels.append(read_reel(p))
+            elif p.exists():
+                reels.append(build_reel(p))
+            else:
+                raise ValueError(f"no such run folder or reel: {item}")
+        size = write_showcase_html(reels, args.out, title=args.title)
+    except (ValueError, RuntimeError, OSError) as e:
+        print(f"showcase: {e}", file=sys.stderr)
+        return 1
+    print(f"wrote {args.out} ({size:,} bytes, {len(reels)} reel{'s' if len(reels) != 1 else ''}); "
+          "open it in a browser, no server needed")
+    return 0
+
+
 def cmd_validate(args) -> int:
     from .core.events import read_trace, validate_trace
 
@@ -207,6 +261,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out", default="cadflash_out")
     p.add_argument("--policy", default="search", help="decision policy passed to the track (search, neural-stub, ...)")
+    p.add_argument("--family", default=None, help="generator family (default: chosen by the seed)")
+    p.add_argument("--level", type=int, default=None, help="track b only: degradation level of the sketch (default 1)")
     p.set_defaults(func=cmd_demo)
 
     p = sub.add_parser("gen", help="write generated samples for inspection")
@@ -229,6 +285,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--out", default=None, help="output file (default: replay.html next to the trace)")
     p.add_argument("--no-compress", action="store_true", help="embed the trace as plain text instead of gzip+base64")
     p.set_defaults(func=cmd_share)
+
+    p = sub.add_parser("reel", help="write the showcase reel (.reel.json) of a run folder")
+    p.add_argument("run_dir", help="run folder written by cadflash convert, demo or sketch2dxf")
+    p.add_argument("-o", "--out", required=True, help="output file, e.g. part.reel.json")
+    p.add_argument("--name", default=None, help="short id, [a-z0-9_]+ (default: from the input file name)")
+    p.add_argument("--title", default=None, help="title shown in the part picker")
+    p.add_argument("--credit", default=None, help="credit line shown on screen (author, licence, source)")
+    p.add_argument("--license", default=None, help="licence of the input file")
+    p.add_argument("--url", default=None, help="source page of the input file")
+    p.add_argument("--sweep", action="append", default=None, metavar="NAME[=LO:HI]",
+                   help="parameter to sweep in the edit segment (at most two; default: a hole diameter and a "
+                        "thickness or depth that give one watertight body at every stop)")
+    p.add_argument("--no-sweep", action="store_true", help="no edit sweeps")
+    p.add_argument("--allow-large", action="store_true", help="write the reel even when it is over 1.5 MB embedded")
+    p.set_defaults(func=cmd_reel)
+
+    p = sub.add_parser("showcase", help="write one self-contained showcase.html from run folders or reels")
+    p.add_argument("inputs", nargs="+", metavar="INPUT", help="run folder or .reel.json, in picker order")
+    p.add_argument("-o", "--out", required=True, help="output file, e.g. showcase.html")
+    p.add_argument("--title", default="cadflash", help="page title")
+    p.set_defaults(func=cmd_showcase)
 
     p = sub.add_parser("validate", help="check a trace.jsonl against the event schema")
     p.add_argument("trace")

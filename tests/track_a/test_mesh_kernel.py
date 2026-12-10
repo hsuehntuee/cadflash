@@ -434,3 +434,25 @@ def test_exact_judge_speed_smoke():
         judge.iou(variant)
         ts.append(time.perf_counter() - t)
     assert sorted(ts)[4] < 0.25
+
+
+def test_cut_flush_with_the_top_face_leaves_no_sheet():
+    """A cavity cut whose profile ends exactly on the block's top face must open the top. Before
+    the fix the 2D profile's quantised coordinates missed the block's top by about 1e-9 mm and the
+    exported STL kept a zero-thickness lid over the cavity (thingi_65004, demo milestone)."""
+    import numpy as np
+    from cadflash.track_a.mesh_kernel import program_to_trimesh
+
+    top = 24.7239
+    block = {"op": "extrude", "params": {"plane": "XY", "profile": {"type": "rect", "cx": 0.0, "cy": 0.0,
+             "w": 81.929, "h": 60.0}, "z0": 0.0, "z1": top, "mode": "add"}}
+    cavity = {"op": "extrude", "params": {"plane": "XZ", "profile": {"type": "polygon", "points": [
+        [-39.3645, 1.0], [39.3645, 1.0], [39.3645, top], [-39.3645, top]]}, "z0": -28.4, "z1": 28.4,
+        "mode": "cut"}}
+    m = program_to_trimesh([block, cavity])
+    assert m.is_watertight
+    expect = 81.929 * 60.0 * top - 2 * 39.3645 * 2 * 28.4 * (top - 1.0)
+    assert abs(m.volume - expect) < 1e-6 * expect
+    at_top = np.abs(m.triangles_center[:, 2] - top) < 1e-4
+    rim = 81.929 * 60.0 - 2 * 39.3645 * 2 * 28.4
+    assert m.area_faces[at_top].sum() < rim + 1e-3  # the rim only, no lid

@@ -1,8 +1,9 @@
 # cadflash: specification
 
-Status: v0.4 (2026-12-10), updated after M2 and the first CI run (decisions 0035 to 0042;
-measured results: `docs/results/m2-report.md` and `docs/results/m2-numbers.md`; current plan:
-`docs/plan-m3.md`). The decision records in `docs/decisions/` take precedence over this
+Status: v0.5 (2026-12-11), updated for the demo milestone that runs between M3 and M4 (decisions
+0044 to 0053; plan: `docs/plan-demo.md`). Before that: v0.4 (2026-12-10), after M2 and the first
+CI run (decisions 0035 to 0042). Measured results: `docs/results/m3-report.md` and
+`docs/results/m3-numbers.md`; next engineering plan: `docs/plan-next.md`. The decision records in `docs/decisions/` take precedence over this
 document where they differ. Name: `cadflash` (decision 0001, availability checked).
 License of the project: Apache-2.0 (decision 0002).
 
@@ -65,18 +66,27 @@ number and is never quoted without the total.
 Claims we may make only after measuring them: per-step decision latency, total time per part,
 IoU/Chamfer against mesh2cad on the same parts, DXF entity count against potrace.
 
-### 1.4 Hero demo (the README GIF, 12 seconds, recorded from the real UI)
+### 1.4 Hero demo (the README clip, about 16 seconds, computed frame by frame from one real run)
 
-| Time | Left pane (target) | Centre pane (rebuild) | Right pane (decision feed) |
-|---|---|---|---|
-| 0.0-1.0 s | A grey STL bracket drops in and spins a quarter turn. | Empty grid. | Title line: `bracket.stl  12,480 triangles`. |
-| 1.0-2.5 s | Three scan planes sweep the part along X, Y, Z; detected slabs light up in colour. | Ghost outline of the target appears in red (everything is "missing"). | `scan: 3 axes, 5 slabs` then `features: 1 plate, 1 rib, 4 holes, 1 slot`. Error bar at 100%. |
-| 2.5-7.0 s | Static. | Each step: a sketch outline flashes on its plane, extrudes or cuts, the red "missing" and blue "extra" regions shrink. Playback is slowed about 30x; a counter shows the real elapsed time. | One card per step: tool icon, parameters, confidence bar, `decide 2.1 ms  exec 1.4 ms`, IoU delta. Error curve drops step by step. |
-| 7.0-8.5 s | Static. | Final part turns solid; heatmap is nearly empty. | `IoU 0.99  9 steps  real time 41 ms` (whatever is measured). |
-| 8.5-10.5 s | The CadQuery script scrolls in, then a STEP icon; a dimension is edited (hole diameter 6 to 8) and the part updates. | | |
-| 10.5-12.0 s | Cut to Track B: a phone photo of a pencil sketch; lines and arcs snap on top of it in green; a DXF opens in nestcut. | | End card: `pip install cadflash` and `cadflash demo`. |
+Rewritten for the demo milestone (decisions 0045, 0048, 0049, 0050); the M1 storyboard that stood
+here (a generated bracket, Track B as the last shot) is superseded. Full shot list with times:
+`docs/plan-demo.md` section 3.
 
-The real-time figure is shown next to the slowed playback so the GIF is honest about speed.
+| Segment | Length | What is on screen |
+|---|---|---|
+| intro | 1.2 s | A real STL (`thingi_65004`, an Arduino case, CC0) fades in and turns; file name, triangle count and credit. |
+| scan | 1.3 s | Three cyan planes sweep it along X, Y and Z; region boxes pop; the surface turns hot: everything is residual. |
+| build | about 8 s | One beat per loop step: a short sweep, up to six ghost candidates flash in with their scores, one locks in with its confidence and decide time, the solid grows or is cut, the residual on the target cools. IoU, operation count and the real clock run in a strip; the program is typed line by line. |
+| clean-up | 1.2 s | Removed operations are struck from the list; the exact solid replaces the step solids; the exact IoU replaces the loop's. |
+| edit | 3 s | A slider of a named parameter (a hole diameter first) is dragged and the exact solid follows, live from the local server, with the measured round trip. |
+| export | 0.8 s | Badges of the files that were written (STEP, STL, OpenSCAD, CadQuery script) and the head of the script. |
+| end card | 0.8 s | The command, `no LLM, no cloud, laptop CPU`, and the run's own figures. |
+
+Rules (decision 0049): one run, no step dropped or added; the clock is the trace's; the line at
+the bottom says how much slower than real the playback is, computed, not typed; the figure
+during the loop is the loop's voxel IoU and the final one is the exact IoU; solids are drawn by
+the exact kernel from the trace's actions. Track B has its own 6.5 s clip. Media, budgets and
+the recording command: decision 0050.
 
 ### 1.5 Why this can be popular, and what limits it
 
@@ -313,6 +323,16 @@ Payloads (the only geometry encodings in version 1):
 
 A 64^3 grid is 32 KB packed, about 44 KB as base64; a 20-step Track A trace is about 2 MB. If
 that becomes a problem, version 2 adds run-length encoding.
+
+**Reel (demo milestone, decision 0047).** The trace of a real file at resolution 160 is 22 to
+33 MB [M], too large to embed several in one page. The showcase page therefore reads a second,
+derived file, the reel (version 1, JSON, at most about 900 KB embedded for a real file [E]),
+built after the run from the run folder by `cadflash reel`: per step the regions, up to six
+candidates with a ghost solid each, the chosen action, the times, the exact solid of the
+program so far and one residual byte per point of the target surface; then the cleaned program,
+the parameter table, the written solid and up to two recorded parameter sweeps. Every field is
+copied from the run or computed from it by a stated rule; the trace schema is unchanged. Field
+list: `docs/plan-demo.md` section 5.
 
 ---
 
@@ -689,13 +709,20 @@ cadflash/
       ops.py  preprocess.py  contours.py  fitting.py  raster.py  env.py  metrics.py
       search_policy.py  snap.py  generator.py  dxf_io.py  baseline.py  cli.py  _compat.py
     ui/
-      server.py       # FastAPI: static files, /api/trace, /ws
-      static/index.html  static/app.js  static/style.css
+      server.py       # FastAPI: static files, /api/trace, /api/execute, /showcase, /api/reel
+      static/index.html  static/app.js  static/style.css   # the analysis viewer
+      reel.py         # (demo) build_reel, validate_reel: the compact file the showcase plays
+      showcase.py     # (demo) one self-contained showcase or gallery HTML from reels
+      static/showcase.html  showcase.css  showcase.js      # (demo) the showcase shell
+      static/showcase_stage3d.js  showcase_fx.js  showcase_sketch.js   # (demo) its stages
   tests/
     core/  model/  track_a/  track_b/
   bench/              # seed lists and benchmark runners (M1)
   examples/           # small generated traces checked in for the UI (under 1 MB each)
-  docs/               # README images, GIF recording script (M1)
+  docs/               # decisions, plans, results
+    media/            # hero.gif, hero.mp4, hero.webm, hero.png, sketch.gif, hero.json (demo)
+    gallery/          # index.html: one-file replay gallery (demo, decision 0051)
+  tools/              # record_demo.py, check_frames.py, build_gallery.py (demo); make_results.py
 ```
 
 Ownership rule for parallel work: `core/`, `model/`, `track_a/`, `ui/`, `cli.py`, `pyproject.toml`
@@ -729,6 +756,8 @@ Commands:
 | `cadflash sketch2dxf photo.png -o out/ [--mm-per-px F] [--polyline]` | Track B on a real image. |
 | `cadflash ui [trace.jsonl] [--port 8642]` | Serves the viewer; replays a trace, or (M1) runs the pipeline on a mesh or image dropped on the page and replays the result. |
 | `cadflash share trace.jsonl -o replay.html` | (M1) Writes one self-contained HTML file with the viewer and the trace; opens from `file://`. |
+| `cadflash reel RUN_DIR -o part.reel.json [--sweep NAME[=LO:HI]] [--credit TEXT]` | (demo) Builds the reel of a finished run (decision 0047). Needs the `[mesh]` extra for a mesh run. |
+| `cadflash showcase INPUT... -o showcase.html` | (demo) Writes one self-contained showcase page from run folders or reels; several inputs give a gallery with a picker (decisions 0046, 0051). `cadflash ui RUN_DIR/trace.jsonl` serves the same page at `/showcase`, with live editing. |
 | `cadflash bench a\|b [--n 100]` | Runs the synthetic benchmark and prints metrics and latency (M1 for the full version). |
 | `cadflash gen a\|b --n N --out DIR` | Writes generated samples for inspection. |
 
@@ -739,6 +768,12 @@ curve, timing bar. The page opens a trace by drag and drop; with the local serve
 a mesh or an image and runs the pipeline. There is no WebSocket stream: a run takes a fraction of
 a second, so the viewer runs first and replays. Additional outputs in M1: `model.scad`
 (OpenSCAD, experimental) and `frame.json` (decision 0014).
+
+Showcase (demo milestone, decision 0046): a second page beside the viewer, dark, built to be
+watched rather than inspected. Same constraints (no build step, no third-party JavaScript, no
+external request). Its one structural rule is that every pixel is a function of the reel and
+the time `t`, so that playing and frame-by-frame recording are the same code. The viewer is the
+tool for reading a run; the showcase is the tool for showing one.
 
 ## 9. Testing
 
@@ -761,6 +796,7 @@ a second, so the viewer runs first and replays. Additional outputs in M1: `model
 | **M1** Meshes it did not generate, exact output, the look (re-scoped, decision 0006; plan in `docs/plan-m1.md`) | Mesh hints and concave profiles in the search, lookahead beam, speed; pose alignment and robust voxelisation; exact manifold3d kernel, smooth STL, OpenSCAD export, mesh benchmark `a_mesh_v1`; own WebGL2 viewer, single-file replays, run from the browser, hero GIF recorded from the real UI; Track B speed, level 2/3 robustness, perspective, Hough baseline. | An exact, rotated or noisy mesh becomes an editable program with the mesh's own dimensions in well under a second; `replay.html` opens offline; the hero GIF. |
 | **M2** Out of the generator (decisions 0023 to 0034; plan in `docs/plan-m2.md`) | Exact acceptance and a resolution that follows the part; a search that works beyond 64^3 and on thin walls; cleanliness as a headline, a clean-up pass and loop guards; named and shared parameters, editing with live exact preview and export; `cadflash learn` (profile, candidate ranker, oracle study); real-mesh benchmark `real_v0` with a held-out part and the mesh2cad baseline; benchmark v2; verified STEP and OpenSCAD; cold start, batch input; CI and a checked wheel. No new operation kinds, no Track B work, no large model. | A downloaded STL comes back as a short clean feature list with an honest accuracy; a named parameter is changed in the viewer and the edited part is exported as STEP. |
 | **M3** The same forty files, right and finished (decisions 0035 to 0042; plan in `docs/plan-m3.md`) | Whole-file conversion of multi-body input and the status `partial`; a time budget for every run; a loop and finish stages several times faster; clean results (no extra bodies, no near-coincident faces); the prismatic near misses of the real dev files; residual regions with a kind; STEP and OpenSCAD verified on real results; mesh2cad on all 40 files; CI green on Windows and Linux with a tested dependency set; viewer: residual kinds, body list, budget notice; new hero GIF. No new operation kinds (decision 0037), no model, no Track B features. | A downloaded STL, with one body or several, comes back within a stated time as a short clean feature list; the same commit is green in CI. |
+| **Demo** The loop, visibly at work (between M3 and M4; decisions 0044 to 0053; plan in `docs/plan-demo.md`) | The showcase page and the reel; a hero clip of a real CC0 part rebuilt step by step with candidates, lock-in, cooling residual, live edit and exports; a Track B clip; GIF, MP4 and WebM recorded by seeking frame by frame; a one-file replay gallery under `docs/gallery/`; the README opens with the hero. No search, kernel or benchmark change. | `docs/media/hero.gif`; `docs/gallery/index.html` opens from `file://`; `python tools/record_demo.py all` records everything again. |
 | **M4** Coverage and research | Operation kinds chosen from M3's residual-kind table (first candidates: revolve, cone features: countersink and chamfer), the larger real benchmark if the owner approves it, ports to manifold3d 4 and OpenCV 5, Track B arc accuracy and SVG, a learned proposer only if the residual table argues for it (decisions 0024, 0035). More ops (3D fillets and chamfers, patterns as operations, angled planes, shells); DAgger and search distillation; JEPA ablation; evaluation on public test splits; noisy-scan robustness; image-to-CAD front-end experiment. | Benchmark page against prior work. Ablation report. A photo of a 3D object to CAD, if the experiment works. |
 | **M5** Launch (may follow M2 directly once the launch gate of decision 0034 is met; it does not depend on a model; each public step needs the owner, decision 0042) | PyPI release, docs site, hosted demo (Hugging Face Space or in-browser replay gallery), MCP server and FreeCAD/Blender import helpers, contribution guide, launch posts. | Public demo link; `pip install cadflash && cadflash demo` on a clean machine in under 2 minutes. |
 
@@ -797,5 +833,8 @@ on the user's parts (0028), the real-mesh benchmark (0029), baselines (0030), ve
 OpenSCAD (0031), command names (0032), CI and packaging (0033), and the full list of questions
 with their answers (0034), the M2 review (0035), the first CI run and the dependency policy
 (0036), no new operation kinds in M3 (0037), multi-body files (0038), the time budget (0039),
-the M3 scope (0040) and the questions answered again for M3 (0041). What still needs the owner
-is in decision 0042.
+the M3 scope (0040) and the questions answered again for M3 (0041), the M3 review (0043), and
+for the demo milestone: its place before M4 (0044), the hero part and story (0045), the
+showcase page (0046), the reel (0047), the visual language (0048), what a demo may and may
+not do (0049), media formats and recording (0050), the gallery (0051), the Track B clip and
+the README's top section (0052). What still needs the owner is in decisions 0043 and 0053.

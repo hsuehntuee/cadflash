@@ -4,7 +4,8 @@
 
 Reads ``MANIFEST.csv`` of the real-mesh folder (``CADFLASH_REAL_STL`` or
 ``../cadflash-data/real_stl``) and lists every file of ``real_v0`` with the manifest's attribution
-text, source URL and licence, plus the two files copied into ``tests/data/real/``.
+text, source URL and licence, plus the two files copied into ``tests/data/real/`` and, when
+``docs/gallery/gallery.json`` exists, the real files the replay gallery embeds (section 4).
 """
 from __future__ import annotations
 
@@ -51,7 +52,27 @@ and no code of either is copied into this repository.
 """
 
 
-def build_notice(manifest: dict) -> str:
+GALLERY_JSON = ROOT / "docs" / "gallery" / "gallery.json"
+
+
+def gallery_section(gallery: dict | None) -> str:
+    """Section 4: the real files embedded in docs/gallery/index.html (decision 0051 item 3), from
+    the builder's gallery.json; empty when there is no gallery."""
+    rows = [r for r in (gallery or {}).get("reels", []) if r.get("kind") == "real"]
+    if not rows:
+        return ""
+    out = ["", "4. Replay gallery docs/gallery/index.html (decision 0051)", "",
+           "The gallery page embeds the meshes of the following Thingi10K files, each in a re-encoded,",
+           "re-oriented form (an aligned, subdivided display mesh and the solids rebuilt from it), with its",
+           "credit shown on screen whenever the part is. No CC BY-SA file is embedded.", ""]
+    for i, r in enumerate(rows, start=1):
+        out.append(f"{i:2d}. {r['file']}  [{r['license']}]  {r['url']}")
+        out.append(f'    "{r["source_name"]}" by {r["author"]}, licensed {r["license"]}; via Thingi10K; '
+                   "embedded re-encoded and re-oriented")
+    return "\n".join(out) + "\n"
+
+
+def build_notice(manifest: dict, gallery: dict | None = None) -> str:
     lines = [HEAD]
     for i, name in enumerate(sorted(manifest, key=lambda n: int(n.split("_")[1])), start=1):
         r = manifest[name]
@@ -60,7 +81,7 @@ def build_notice(manifest: dict) -> str:
         if name in COPIED:
             lines.append(f"    Copied into this repository as {COPIED[name]} (binary STL, see section 2).")
     lines.append(TAIL)
-    return "\n".join(lines)
+    return "\n".join(lines) + gallery_section(gallery)
 
 
 def main() -> int:
@@ -70,7 +91,10 @@ def main() -> int:
     if len(manifest) != 40:
         print(f"error: expected 40 manifest rows, found {len(manifest)}", file=sys.stderr)
         return 1
-    (ROOT / "NOTICE").write_text(build_notice(manifest), encoding="utf-8", newline="\n")
+    import json
+
+    gallery = json.loads(GALLERY_JSON.read_text(encoding="utf-8")) if GALLERY_JSON.is_file() else None
+    (ROOT / "NOTICE").write_text(build_notice(manifest, gallery), encoding="utf-8", newline="\n")
     print(f"wrote NOTICE ({len(manifest)} files)")
     return 0
 

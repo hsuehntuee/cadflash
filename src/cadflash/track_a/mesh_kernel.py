@@ -475,8 +475,67 @@ def _apply_action(state, a, segments: int):
         return solid + part, _grow_extent(extent, a)
     if extent is None:
         return state
-    part = action_to_manifold(a, solid, segments, extent=extent)
+    if a.op == "extrude":
+        part = _flush_cut_tool(a, extent, segments)
+    else:
+        part = action_to_manifold(a, solid, segments, extent=extent)
     return (state if part is None else (solid - part, extent))
+
+
+def _flush_cut_tool(a, extent, segments: int, margin: float = 1.0):
+    """The tool solid of a cut extrude, grown outward wherever one of its faces lies on the
+    bounding box of the material (``extent``, the box of every add so far).
+
+    Without this a cut whose face ends exactly on the part's outer face (a cavity cut down from
+    the top face) can leave a zero-thickness sheet over the opening: the profile's 2D coordinates
+    are quantised by the cross-section code while the add's extrusion limits are not, so the two
+    faces miss each other by about 1e-9 mm and the difference keeps both. The growth happens in
+    the tool's own 2D section (a strip outside each edge that lies on a side of the box) and in
+    its extrusion limits (a limit on the box moves outward). Everything added lies outside
+    ``extent``, where there is no material, so the result's volume is unchanged."""
+    p = a.params
+    z0, z1 = float(p["z0"]), float(p["z1"])
+    if not (math.isfinite(z0) and math.isfinite(z1)):
+        raise ValueError("extrusion limits must be finite")
+    cs = _cross_section(p["profile"], segments)
+    if cs.is_empty() or not z1 > z0:
+        return None
+    lo, hi = np.asarray(extent[0], dtype=np.float64), np.asarray(extent[1], dtype=np.float64)
+    if np.all(np.isfinite(lo)) and np.all(np.isfinite(hi)):
+        ua, va, na = PLANE_AXES[p["plane"]]
+        tol = 1e-7 * max(1.0, float(np.max(hi - lo)))
+        if abs(z0 - lo[na]) <= tol:
+            z0 -= margin
+        if abs(z1 - hi[na]) <= tol:
+            z1 += margin
+        try:
+            pts = _finite_contour(profile_contour(p["profile"], segments))
+        except ValueError:
+            pts = np.zeros((0, 2))
+        m = _require()
+        n = len(pts)
+        strips = []
+        for k in range(n):
+            q0, q1 = pts[k], pts[(k + 1) % n]
+            for c, ax in ((0, ua), (1, va)):
+                o = 1 - c
+                for bound, sgn in ((lo[ax], -1.0), (hi[ax], 1.0)):
+                    if (abs(q0[c] - bound) <= tol and abs(q1[c] - bound) <= tol
+                            and abs(q1[o] - q0[o]) > tol):
+                        a0, a1 = sorted((float(q0[o]), float(q1[o])))
+                        size = [0.0, 0.0]
+                        org = [0.0, 0.0]
+                        size[c], org[c] = margin, (bound if sgn > 0 else bound - margin)
+                        size[o], org[o] = a1 - a0, a0
+                        strips.append(m.CrossSection.square(tuple(size)).translate(tuple(org)))
+        for st in strips:
+            cs = cs + st
+    T, s = _plane_transform(p["plane"])
+    w0 = z0 if s > 0 else -z1
+    solid = cs.extrude(z1 - z0).translate((0.0, 0.0, w0)).transform(T)
+    if not _operand_ok(solid, allow_empty=True):
+        raise ValueError("manifold3d built an invalid prism for this profile")
+    return solid
 
 
 def program_to_manifold(program, segments: int = DEFAULT_SEGMENTS):

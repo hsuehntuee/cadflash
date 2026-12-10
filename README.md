@@ -1,18 +1,28 @@
 # cadflash
 
-Rebuild editable CAD step by step, and watch every decision.
+STL in. Editable CAD out. Watch every decision.
 
-cadflash runs a closed loop: **observe** the target and the current model, **decide** one geometry
-operation, **execute** it in a fast voxel kernel, **verify** against the target, repeat. Every step
-is written to an event trace that a browser viewer replays: regions scanned, features detected,
-candidates, the chosen tool with its confidence, and the error map shrinking. It runs locally on
-a laptop CPU, with no LLM and no cloud.
+[![cadflash rebuilding a real STL (an Arduino case) feature by feature, then editing its hole diameter and notch width live](docs/media/hero.gif)](docs/media/hero.mp4)
 
-![cadflash rebuilding an L-bracket from a mesh, then a sketch](docs/media/hero.gif)
+`thingi_65004.stl` (1,466 triangles, "Arduino Cases" by variador, CC0), one run on a laptop CPU: 14 loop steps in 4.0 s, 12 operations after the clean-up, exact IoU 0.978, 5.1 s end to end without STEP. Playback is slowed; the clock in the clip is the real one.
 
-- **Track A**: STL/OBJ/PLY mesh to an editable program: a CadQuery script, an OpenSCAD file, a
-  smooth exact STL (and STEP when CadQuery is installed).
-- **Track B**: photo or sketch of a flat part to a clean DXF (lines, arcs, circles).
+- **Writes** a CadQuery script with named parameters, STEP, OpenSCAD, an exact STL and `params.json`.
+- **Runs** on a laptop CPU: no LLM, no cloud, no model download.
+- **Honest numbers**: 24 of 40 real Thingi10K files come back at exact IoU 0.97 or more, median 2.9 s per file ([M3 report](docs/results/m3-report.md)); the rest come back `approximate` and say so.
+
+```bash
+pip install -e ".[mesh]"                  # from a clone of this repository; not on PyPI
+cadflash convert part.stl -o out/         # program.json, params.json, model.py, model.scad, model.stl
+cadflash ui out/trace.jsonl               # watch the run, drag a parameter, export again
+```
+
+<img src="docs/media/sketch.gif" width="480" alt="cadflash tracing a generated sketch into lines, arcs and circles">
+
+Track B: a photo or sketch of a flat part becomes a clean DXF (`cadflash sketch2dxf photo.png -o out/`); the clip is a generated sketch.
+
+[Replay gallery](docs/gallery/index.html) (recorded runs in one HTML file; open it after cloning, github.com shows its source) · [results](docs/results/m3-report.md) · [plan](docs/plan-next.md) · [video: MP4](docs/media/hero.mp4), [WebM](docs/media/hero.webm) · [provenance of the clips](docs/media/hero.json)
+
+## Status and limits
 
 > **Status: M3 (0.3.0.dev0), not released.** Measured on 2026-12-11, on 40 mechanical STLs
 > from Thingi10K that we chose ourselves: 24 come back with exact volume IoU of at least 0.97
@@ -30,6 +40,16 @@ a laptop CPU, with no LLM and no cloud.
 > all 40. CI has not been green yet. The decisions come from a **non-learned search policy**.
 > Review and numbers: `docs/decisions/0043-m3-review.md`, `docs/results/m3-report.md`.
 > Next: `docs/plan-next.md`.
+
+cadflash runs a closed loop: **observe** the target and the current model, **decide** one geometry
+operation, **execute** it in a fast voxel kernel, **verify** against the target, repeat. Every step
+is written to an event trace that a browser viewer replays: regions scanned, features detected,
+candidates, the chosen tool with its confidence, and the error map shrinking. It runs locally on
+a laptop CPU, with no LLM and no cloud.
+
+- **Track A**: STL/OBJ/PLY mesh to an editable program: a CadQuery script, an OpenSCAD file, a
+  smooth exact STL (and STEP when CadQuery is installed).
+- **Track B**: photo or sketch of a flat part to a clean DXF (lines, arcs, circles).
 
 ## Install
 

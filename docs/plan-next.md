@@ -5,6 +5,17 @@ Date: 2026-12-11. Status: proposed by the lead after the M3 review
 `docs/results/m3-numbers.md`). The briefs for the builders are written from this file when the
 milestone starts.
 
+> Note, 2026-12-11, after the demo milestone (decision 0054): the demo is built and reviewed.
+> It added the showcase page, the reel, new media and the gallery. It changed no search or
+> benchmark code and one thing in the kernel: a cut that lies flush with the material's
+> bounding box is grown outward, so a cavity no longer keeps a zero-thickness lid in
+> `model.stl`. Every target below stands. Three things follow for M4: phase 0 first checks that
+> the kernel change moved no benchmark figure (step 0 of section 4); a small fifth package,
+> D2-demo, closes what the review found in the clip; and the hero clip and the gallery are
+> recorded again at the end (`python tools/record_demo.py all`, `python tools/build_gallery.py`,
+> `python bench/make_notice.py`), when `tools/record_hero.py` and the tests that name it are
+> retired (decision 0050 item 6).
+
 ## 1. Goal
 
 After M4, this is true and measured:
@@ -83,7 +94,12 @@ A target on a count at 0.97 is always read with the median next to it (decision 
 
 **Phase 0 (lead, before the builders): the push and the measuring sticks.**
 
-1. The orchestrator pushes the M3 tree. The lead reads the CI run and writes what only a
+0. Run `real_v0` (all 40) and `a_mesh_v2` (clean) once on the tree the demo milestone left and
+   compare success counts and exact IoU per file with `docs/results/m3-numbers.md`. The flush-cut
+   change of the kernel must explain every difference (expected: none in the counts; a file
+   whose `model.stl` had a lid may lose defects). If a count drops, the lead fixes or reverts
+   the kernel change before the builders start (decision 0054 item 5).
+1. The orchestrator pushes the tree (M3 plus the demo). The lead reads the CI run and writes what only a
    runner showed. One follow-up push.
 2. If the owner approves item 2: fetch the 200 files by the rule of `bench/select_real.py`,
    write the manifest, freeze the split of `real_v1` (60 dev, 140 unseen) before any run, run
@@ -91,7 +107,7 @@ A target on a count at 0.97 is always read with the median next to it (decision 
    the unseen pool as they are.
 3. Count the voxel work per part on the M3 tree (the speed baseline in counts).
 
-**Phase 1: four packages in parallel**, on disjoint files, one benchmark worker each.
+**Phase 1: five packages in parallel**, on disjoint files, one benchmark worker each.
 
 | Id | Title | Owns (as in M3 unless listed) |
 |---|---|---|
@@ -100,11 +116,15 @@ A target on a count at 0.97 is always read with the median next to it (decision 
 | V-revolve | One new operation kind end to end | `ops.py`, `executor.py`, `profiles.py`, `mesh_kernel.py`, `codegen_*.py`, `export.py`, `generator.py`, `meshgen.py`, new `revolve_proposals.py`, `ui/**` for the new kind, their tests |
 | S-speed | Voxel work per decision; cold start | `voxelize.py`, `labels.py`, `align.py`, the scan and refinement helpers that W does not touch (named in the brief), `bench/bench_cold.py`, import structure of `cadflash/__init__.py` and `track_a/__init__.py` |
 
+| D2-demo | The clip's last third and the gallery on a phone (decision 0054 items 9 and 10) | `ui/static/showcase*.js`, `showcase.css`, `showcase.html`, `tools/check_frames.py`, `tests/ui/test_showcase_*.py`, `tests/ui/test_demo_media.py`; `ui/reel.py` only for the skin test below. V adds the new kind's ghost to `reel.py` and the stage after D2 is merged |
+
 `simplify.py` beyond its budget code, `params.py`, `annotate.py` and `cleanliness.py` are
 changed in phase 1 only for the new kind (by V) and for lint.
 
 **Phase 2 (lead):** merge, suite, every benchmark twice, the test split and `real_v1` unseen
-once, report, README, decisions.
+once; then the media: `record_demo.py all` twice (package R must give the same feature list
+both times), `build_gallery.py`, `make_notice.py`; frames decoded from the final GIFs and
+gallery stills at 1280 x 720 and 844 x 390 opened by the lead; report, README, decisions.
 
 ### R-repeat
 1. `--res auto`: which pass is kept and whether a higher pass runs is decided from the exact
@@ -163,6 +183,45 @@ once, report, README, decisions.
 5. Cold start: no import heavier than numpy before the first decision; an import-time test
    per module group.
 
+### D2-demo
+
+What the review of the demo found by looking at frames (decision 0054, table of gaps). No
+search code, no kernel code, no new media in the repository: the media are recorded by the
+lead in phase 2. The builder works on the hero run folder kept by
+`tools/record_demo.py hero --reuse-run --keep-frames` and on the test fixture.
+
+1. **Edit camera.** During an edit segment the camera eases (0.4 s, a function of `t`) to a
+   view that looks at the edited feature: the centre of the bounding box of the triangles that
+   differ between the first and the last stop of the sweep, from the side on which that box
+   is largest on screen, at a distance where the box fills at least a quarter of the view's
+   height. It eases back for the export. Done when, in stills of the hero reel at the two ends
+   of each drag, the changed feature covers at least 5% of the rebuild view's pixels and the
+   two stills differ in at least 2% of them (measured by the test, on the software renderer).
+2. **Slider range.** The slider's ends are the sweep's first and last value, not the
+   parameter's table range.
+3. **Confidence wording.** The bar and chip say `margin` instead of `conf`, and the About text
+   says what it is: the chosen candidate's score lead over the next one, not a probability.
+4. **Phone held sideways.** At 844 x 390 and 932 x 430 the whole player fits the viewport
+   without scrolling: brand, file chip and metric strip on one line of at most 40 px, the two
+   views side by side, the program column hidden behind a button. Smallest text 11 px. The
+   recording layout (1280 x 720) does not change by one pixel: the existing determinism test
+   compares frames before and after.
+5. **Export badges.** One badge per written file that the reel lists, `model.py` included; the
+   code card stays.
+6. **Sketch stage.** Each snap group flashes with the fit beat of the entities it joins, or
+   the constraints segment grows to 0.25 s per group (at most 2.5 s); the stage uses the full
+   width when there is no second view.
+7. **Skin test.** `validate_reel` gains a check (decision 0054 item 10): in a mesh reel no
+   state may have inward-facing triangles on a face of its bounding box unless the final mesh
+   has them there too (area over 1 mm2 fails). `check_frames.py` is not the place: the defect
+   is in the data.
+8. Stills at twelve instants of the hero reel and four of each gallery reel, at both sizes,
+   under `cadflash_out/demoD2/`, opened by the builder; the report lists what changed after
+   each look.
+
+Not in D2: new effects, a new storyboard, music, a narrated version, any change to what the
+numbers on screen mean.
+
 ## 5. Contracts
 
 M3 contracts K1 to K20 stay, with these changes.
@@ -185,6 +244,8 @@ The rules of `docs/plan-m3.md` section 6 hold, with three changes:
 - Done criteria are counts. A builder reports times with the load next to them, and no
   criterion fails or passes on a time.
 - A builder runs one benchmark worker at a time, and the whole suite once at the end.
+- A package that draws anything is not done until its builder and then the lead have opened
+  frames of the final output (decision 0054 item 10). A passing frame check is not that.
 - Tune on the dev files only (23 of `real_v0`, and the 60 dev files of `real_v1` if it
   exists) and on generated seeds 100 and above. Nobody but the lead runs or opens a test file.
 
@@ -198,11 +259,12 @@ The rules of `docs/plan-m3.md` section 6 hold, with three changes:
 | The revolve kind makes the search slower or steals prismatic features | Proposed only where cone faces or stepped coaxial circles exist; the prismatic benchmarks must not change |
 | A new kind breaks old scripts and hashes | Existing entries of the hash file and existing scripts are compared byte for byte |
 | W and S both need the scan and refinement code | The brief names the functions each owns; S delivers helpers, W calls them |
+| The second recording at the end of M4 shows a weaker run than the present clip | The present media stay until a recording is at least as good in the lead's review; `hero.json` always describes the clip that is shown |
 | CI needs more than one follow-up push | Each push is asked of the owner; the README carries no badge until a run is green |
 
 ## 8. Items that need the owner
 
-Details and reasons: decision 0043.
+Details and reasons: decision 0043 for items 1 to 6, decision 0053 for items 7 to 10.
 
 | # | Item | Source | Size | Blocks M4 |
 |---|---|---|---|---|
@@ -210,5 +272,9 @@ Details and reasons: decision 0043.
 | 2 | 200 mechanical meshes with clear licences, by the rule of `bench/select_real.py` | Thingi10K | 100 to 300 MB [E] | no, but without it the real result stays on 17 unseen files |
 | 3 | `ruff` 0.17.6 in the development environment | PyPI | about 15 MB [E] | no |
 | 4 | 100 to 200 photos of hand sketches | the owner's phone | under 500 MB [E] | no (Track B) |
-| 5 | PyPI release, hosted gallery, posts | | | not asked for |
+| 5 | PyPI release, posts | | | not asked for; the lead's advice is to wait for a green CI run and the M4 held-out result |
+| 7 | Push of the demo tree (about 22 MB of media and gallery enter the history) | GitHub (orchestrator) | none | no; the README hero is public only then |
+| 8 | GitHub Pages from `main`, folder `/docs` | repository settings (owner) | none | no; without it the gallery link shows the page's source |
+| 9 | `docs/media/hero.mp4` dragged into the README through the GitHub web editor | owner | none | no; the GIF stays otherwise (864 px, 7.6 MB) |
+| 10 | Social preview image `docs/media/hero.png`, description and topics | repository settings (owner) | none | no |
 | 6 | Remote RTX 5090 | | | not requested |

@@ -111,3 +111,20 @@ bench/baselines/run_mesh2cad.py runs the separately installed mesh2cad command l
 bench/baselines/run_potrace.py runs the separately installed potracer package (GPL) as separate
 processes. Neither tool is a dependency of cadflash, neither is imported by anything under src/,
 and no code of either is copied into this repository.
+
+4. Replay gallery docs/gallery/index.html (decision 0051)
+
+The gallery page embeds the meshes of the following Thingi10K files, each in a re-encoded,
+re-oriented form (an aligned, subdivided display mesh and the solids rebuilt from it), with its
+credit shown on screen whenever the part is. No CC BY-SA file is embedded.
+
+ 1. thingi_65004.stl  [CC0]  https://www.thingiverse.com/thing:20739
+    "Arduino Cases" by variador, licensed CC0; via Thingi10K; embedded re-encoded and re-oriented
+ 2. thingi_65002.stl  [CC0]  https://www.thingiverse.com/thing:20739
+    "Arduino Cases" by variador, licensed CC0; via Thingi10K; embedded re-encoded and re-oriented
+ 3. thingi_57854.stl  [CC BY]  https://www.thingiverse.com/thing:17789
+    "Bracket for Panasonic Oral Irrigator Tips Holder" by takuya, licensed CC BY; via Thingi10K; embedded re-encoded and re-oriented
+ 4. thingi_69264.stl  [CC BY]  https://www.thingiverse.com/thing:22569
+    "Bike Stand Tool & Parts Tray  // Park & Spin Doctor" by cdaringe, licensed CC BY; via Thingi10K; embedded re-encoded and re-oriented
+ 5. thingi_70921.stl  [CC BY]  https://www.thingiverse.com/thing:23216
+    "Atari 2600 Cartridge Housing" by joegrand, licensed CC BY; via Thingi10K; embedded re-encoded and re-oriented

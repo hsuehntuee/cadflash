@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>cadflash sketch stage harness</title>
+<!-- Test page for showcase_sketch.js without the showcase shell (package B).
+     Served over http from the repository root by tests/ui/test_showcase_sketch.py.
+     The test injects the reel: window.__start(reel). ?w=&h= set the host size (default 1280 x 720);
+     ?hud=1 draws a plain text overlay of hud(t) so that stills show what the shell would get. -->
+<style>
+  html, body { margin: 0; background: #05070b; }
+  #host { position: relative; overflow: hidden; }
+  #hud { position: absolute; left: 0; top: 0; pointer-events: none; color: #e8edf5;
+         font: 15px system-ui, "Segoe UI", sans-serif; }
+  #hud .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-variant-numeric: tabular-nums; }
+  #hud div { position: absolute; white-space: pre; }
+</style>
+</head>
+<body>
+<div id="host"></div>
+<div id="hud"></div>
+<script type="module">
+import "../../src/cadflash/ui/static/showcase_sketch.js";
+
+const q = new URLSearchParams(location.search);
+const W = +(q.get("w") || 1280), H = +(q.get("h") || 720);
+const host = document.getElementById("host"), hudEl = document.getElementById("hud");
+host.style.width = W + "px"; host.style.height = H + "px";
+hudEl.style.width = W + "px"; hudEl.style.height = H + "px";
+const k = Math.min(W / 1280, H / 720);
+
+function el(x, y, text, css) {
+  const d = document.createElement("div");
+  d.textContent = text;
+  d.style.left = x + "px"; d.style.top = y + "px";
+  Object.assign(d.style, css || {});
+  hudEl.appendChild(d);
+  return d;
+}
+
+// a plain rendering of hud(t) in the plan's layout (section 4); the real one is the shell's
+function drawHud(h) {
+  hudEl.textContent = "";
+  if (q.get("hud") !== "1") return;
+  const fs = (n) => Math.round(n * k) + "px";
+  if (h.dim > 0) el(0, 0, "", { width: W + "px", height: H + "px", background: `rgba(0,0,0,${h.dim})` });
+  el(16 * k, 14 * k, "cadflash", { fontWeight: "700", fontSize: fs(18), color: "#ffb020" });
+  el(120 * k, 16 * k, h.credit, { fontSize: fs(15), color: "#9aa6b8" });
+  const pct = h.metric.value.toFixed(3);
+  el(560 * k, 10 * k, `${h.metric.name} ${pct}` + (h.metric.delta ? `  ${h.metric.delta.value >= 0 ? "+" : ""}${h.metric.delta.value.toFixed(3)}` : ""),
+     { fontSize: fs(24), className: "", color: "#ffffff" }).className = "mono";
+  el(900 * k, 16 * k, `ops ${h.ops}` + (h.phase ? `   ${h.phase}` : ""), { fontSize: fs(16) }).className = "mono";
+  h.counters.forEach((c, i) => el(16 * k, (44 + 20 * i) * k, `${c.label} ${c.value}`, { fontSize: fs(15), color: "#9aa6b8" }).className = "mono");
+  h.program.forEach((p, i) => {
+    const text = `${p.sign} ${p.state === "typing" ? p.text.slice(0, Math.ceil(p.text.length * p.progress)) : p.text}`;
+    const d = el(1016 * k, (70 + 21 * i) * k, text, { fontSize: fs(15), color: p.sign === "+" ? "#3ee08a" : "#c9d2e0" });
+    d.className = "mono";
+    if (p.state === "struck") d.style.textDecoration = "line-through";
+  });
+  for (const c of h.chips) {
+    el(c.x * W + 10 * k, c.y * H - 26 * k, c.text, { fontSize: fs(15), opacity: c.alpha, background: "rgba(10,13,19,0.82)",
+      border: "1px solid rgba(255,176,32,0.7)", padding: `${2 * k}px ${6 * k}px`, borderRadius: "4px" }).className = "mono";
+  }
+  if (h.step) el(560 * k, 44 * k, `step ${h.step.index + 1}/${h.step.count}  ${h.step.label}  conf ${(h.step.confidenceShown ?? 0).toFixed(3)}`,
+                 { fontSize: fs(15), color: "#ffb020" }).className = "mono";
+  el(16 * k, H - 32 * k, h.clock.text, { fontSize: fs(15), color: "#c9d2e0" }).className = "mono";
+  h.badges.forEach((b, i) => el((560 + 150 * i) * k, (H / k - 96) * k, `${b.text}\n${b.sub}`, { fontSize: fs(15), opacity: b.alpha,
+    background: "rgba(255,255,255,0.1)", padding: `${4 * k}px ${8 * k}px`, borderRadius: "6px" }));
+  if (h.headline) el(0, H - 120 * k, h.headline.text, { width: W + "px", textAlign: "center", fontSize: fs(34), fontWeight: "700", opacity: h.headline.alpha });
+  if (h.endcard) {
+    el(0, H / 2 - 40 * k, h.endcard.command, { width: W + "px", textAlign: "center", fontSize: fs(28), opacity: h.endcard.alpha }).className = "mono";
+    h.endcard.lines.forEach((l, i) => el(0, H / 2 + (6 + 24 * i) * k, l, { width: W + "px", textAlign: "center", fontSize: fs(17), opacity: h.endcard.alpha, color: "#c9d2e0" }));
+  }
+}
+
+window.__start = async (reel, opts) => {
+  if (window.__stage) window.__stage.dispose();
+  window.__stage = globalThis.__showcaseStages.sketch(host, reel, opts || { capture: true, live: null });
+  await window.__stage.render(0);
+  drawHud(window.__stage.hud(0));
+  window.__ready = true;
+  return { duration: window.__stage.duration, segments: window.__stage.segments };
+};
+window.__seek = async (t) => { await window.__stage.render(t); drawHud(window.__stage.hud(t)); };
+window.__hud = (t) => window.__stage.hud(t);
+window.__pixels = () => {
+  const c = window.__stage.canvas;
+  const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+  let h = 2166136261 >>> 0, lit = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    h = Math.imul(h ^ d[i], 16777619) >>> 0; h = Math.imul(h ^ d[i + 1], 16777619) >>> 0; h = Math.imul(h ^ d[i + 2], 16777619) >>> 0;
+    if (d[i] + d[i + 1] + d[i + 2] > 150) lit++;
+  }
+  return { hash: h, lit, w: c.width, h: c.height };
+};
+if (window.__reel) window.__start(window.__reel);
+window.__harnessLoaded = true;
+</script>
+</body>
+</html>

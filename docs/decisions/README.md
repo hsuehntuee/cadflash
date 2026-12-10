@@ -49,5 +49,16 @@ needs a download, the remote GPU, money, a public repository or a post), **super
 | [0041](0041-open-questions-m3.md) | Open questions answered again for M3 | accepted |
 | [0042](0042-owner-items-after-m2.md) | Items that need the owner after M2: CI pushes, 200 more meshes, local ruff, sketch photos | proposed; owner table replaced by 0043 |
 | [0043](0043-m3-review.md) | M3 review: closed; 24/40 real files (dev 15/23, held-out 9/17 unchanged), multi-body and honesty fixed, worst-case time and memory fixed, median speed and cold start missed, results vary between runs; M4: reproducible runs, thin walls and face placement from the mesh, one revolve kind, larger real set asked | accepted; owner items awaiting approval |
+| [0044](0044-demo-milestone-first.md) | A demo milestone runs before M4: own player, own data file, no search or benchmark change; five packages in two waves | accepted |
+| [0045](0045-hero-story-and-part.md) | Hero: the CC0 Arduino case `thingi_65004`, STL in, feature list out, then an edit; dev files only; Track B leaves the hero | accepted |
+| [0046](0046-showcase-player.md) | A second page, the showcase player, beside the analysis viewer; every pixel a function of the reel and the time; stages as plug-ins | accepted (extends 0010) |
+| [0047](0047-reel-format.md) | The reel: a compact file derived from the run folder for the showcase; trace schema unchanged | accepted |
+| [0048](0048-visual-language.md) | Visual language: dark stage, one colour per meaning, every effect bound to data, nothing under 15 px | accepted |
+| [0049](0049-demo-honesty.md) | What the demo may and may not do: one unedited run, the real clock and a computed slow-down on screen, loop IoU then exact IoU, live edit, an approximate result in the gallery, `hero.json` | accepted (applies 0013 to media) |
+| [0050](0050-media-formats-and-recording.md) | Media: GIF 960 px at most 8 MB, MP4 and WebM at 1080p, recorded by seeking frame by frame in the installed Chrome, encoded with the ffmpeg already installed; frame check | accepted |
+| [0051](0051-gallery.md) | One-file replay gallery `docs/gallery/index.html`: CC0, public-domain and CC BY parts with credits, generated parts, one approximate result, two sketches | accepted; GitHub Pages proposed, awaiting owner approval |
+| [0052](0052-track-b-clip-and-readme.md) | Track B gets its own 6.5 s clip; the README opens with the hero, one caption of measured figures, and moves the status paragraph one section down | accepted |
+| [0053](0053-owner-items-after-demo.md) | Items that need the owner after the demo: push, GitHub Pages, MP4 upload, social preview, topics, posts, sketch photos | proposed, awaiting owner approval |
+| [0054](0054-demo-review.md) | Demo review: hero, Track B clip, gallery and showcase built; two defects found by looking at frames and fixed (skins in replayed states, build clock); kernel flush-cut fix approved on condition of a benchmark check; the edit segment does not read yet; M4 as planned plus package D2 | accepted (amends plan-demo 5.2 and 0050 item 4) |
 
 New records take the next number. A decision is changed by a new record that supersedes the old one.
