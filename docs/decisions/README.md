@@ -37,9 +37,17 @@ needs a download, the remote GPU, money, a public repository or a post), **super
 | [0029](0029-real-mesh-benchmark.md) | Real-mesh benchmark `real_v0`: 40 files used in place, 23 dev / 17 test, scoring, attribution | accepted |
 | [0030](0030-external-baselines.md) | mesh2cad and potracer as baselines in separate processes; SPEC wording about mesh2cad corrected | accepted |
 | [0031](0031-verified-step-and-openscad.md) | STEP and OpenSCAD verified in tests; STEP outside the timed path | accepted |
-| [0032](0032-convert-command.md) | Commands `convert` (alias `mesh2cad`), `edit`, `learn`; folder input | accepted (multi-body default amended by 0035) |
-| [0033](0033-ci-and-packaging.md) | GitHub Actions on Windows and Linux, wheel check, pytest markers, version 0.2.0.dev0 | accepted |
-| [0034](0034-open-questions-closed.md) | Every open SPEC question with its answer; launch gate | accepted (gate not met after M2; CI run added to it, 0035) |
-| [0035](0035-m2-review.md) | M2 review: closed; 20/40 real files, honest accuracy, speed regressed, multi-body files half converted; ranker frozen, no 5090, M3 scope | accepted |
+| [0032](0032-convert-command.md) | Commands `convert` (alias `mesh2cad`), `edit`, `learn`; folder input | accepted (multi-body default amended by 0035 and 0038) |
+| [0033](0033-ci-and-packaging.md) | GitHub Actions on Windows and Linux, wheel check, pytest markers, version 0.2.0.dev0 | accepted (dependencies, lint and suite tiers amended by 0036) |
+| [0034](0034-open-questions-closed.md) | Every open SPEC question with its answer; launch gate | accepted (gate not met after M2; CI run added to it, 0035; Python range amended by 0036) |
+| [0035](0035-m2-review.md) | M2 review: closed; 20/40 real files, honest accuracy, speed regressed, multi-body files half converted; ranker frozen, no 5090, M3 scope | accepted (item 8 amended by 0038, item 10 by 0037; owner table replaced by 0042) |
+| [0036](0036-first-ci-run-and-dependency-policy.md) | First CI run failed on dependency drift (manifold3d 4, OpenCV 5, trimesh 5) and unselected lint rules; bounds, a tested constraints set, a drift job, explicit ruff rules | accepted |
+| [0037](0037-no-new-operation-kinds-in-m3.md) | No new operation kinds in M3: 8 of 12 failing dev files are under 1% non-prismatic surface; kinds are decided after M3 from the residual table | accepted |
+| [0038](0038-whole-file-is-the-target.md) | Multi-body files: the whole file is one target and one program; status `partial` when bodies are left out | accepted |
+| [0039](0039-time-budget-and-speed.md) | Every run has a time budget (20 s by default); where the speed is to come from | accepted |
+| [0040](0040-m3-scope-and-packages.md) | M3 scope: six parallel packages, no phase 0; plan in `docs/plan-m3.md` | accepted |
+| [0041](0041-open-questions-m3.md) | Open questions answered again for M3 | accepted |
+| [0042](0042-owner-items-after-m2.md) | Items that need the owner after M2: CI pushes, 200 more meshes, local ruff, sketch photos | proposed; owner table replaced by 0043 |
+| [0043](0043-m3-review.md) | M3 review: closed; 24/40 real files (dev 15/23, held-out 9/17 unchanged), multi-body and honesty fixed, worst-case time and memory fixed, median speed and cold start missed, results vary between runs; M4: reproducible runs, thin walls and face placement from the mesh, one revolve kind, larger real set asked | accepted; owner items awaiting approval |
 
 New records take the next number. A decision is changed by a new record that supersedes the old one.

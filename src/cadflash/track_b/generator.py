@@ -297,7 +297,6 @@ def place_on_sheet(sample: Sample, paper: str = "a4", tilt: float = 30.0, seed: 
         t[:2] -= off * t[2] / f
         t[2] *= span / (0.84 * S)
     dst = project(t)
-    D = float(t[2])
     Hm = cv2.getPerspectiveTransform(src.astype(np.float32), dst.astype(np.float32))
     gx, gy = np.meshgrid(np.linspace(-1, 1, S), np.linspace(-1, 1, S))
     desk = rng.uniform(45, 85) + 12.0 * (gx * rng.uniform(-1, 1) + gy * rng.uniform(-1, 1))

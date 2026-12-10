@@ -102,6 +102,122 @@ def _project_rotation(M: np.ndarray) -> np.ndarray:
     return U @ D @ Vt
 
 
+def _fibonacci_dirs(n: int) -> np.ndarray:
+    """``n`` unit vectors spread evenly over the sphere."""
+    i = np.arange(n) + 0.5
+    z = 1.0 - 2.0 * i / n
+    r = np.sqrt(np.maximum(0.0, 1.0 - z * z))
+    a = math.pi * (3.0 - math.sqrt(5.0)) * i
+    return np.stack([r * np.cos(a), r * np.sin(a), z], axis=1)
+
+
+def _extreme_points(v: np.ndarray, n_dirs: int = 512) -> np.ndarray:
+    """The vertices that are extreme along any of ``n_dirs`` directions: a subset of the convex
+    hull's vertices that carries its shape (for the box search below)."""
+    d = _fibonacci_dirs(n_dirs)
+    c = v - v.mean(axis=0)
+    idx = []
+    for k in range(0, len(c), 65536):  # bounded memory: 65536 x 512 floats per block
+        proj = c[k:k + 65536] @ d.T
+        idx.append(np.stack([proj.argmax(axis=0), proj.argmin(axis=0)]) + k)
+    cand = np.unique(np.concatenate([i.ravel() for i in idx]))
+    proj = c[cand] @ d.T
+    keep = np.unique(np.concatenate([proj.argmax(axis=0), proj.argmin(axis=0)]))
+    return v[cand[keep]]
+
+
+def _min_rect_angle(p: np.ndarray) -> tuple[float, float]:
+    """Angle (rad, in [0, pi/2)) of the smallest-area rectangle around 2-D points ``p`` and that
+    area: a 1-degree sweep, then a 0.05-degree one around the best."""
+    def areas(th):
+        c, s = np.cos(th), np.sin(th)
+        a = p @ np.stack([c, s])
+        b = p @ np.stack([-s, c])
+        return np.ptp(a, axis=0) * np.ptp(b, axis=0)
+
+    th = np.radians(np.arange(0.0, 90.0, 1.0))
+    ar = areas(th)
+    k = int(np.argmin(ar))
+    fine = th[k] + np.radians(np.arange(-1.0, 1.0001, 0.05))
+    af = areas(fine)
+    j = int(np.argmin(af))
+    return float(fine[j] % (math.pi / 2)), float(af[j])
+
+
+def oriented_box_rotation(vertices: np.ndarray, dirs: np.ndarray | None = None, weights: np.ndarray | None = None,
+                          n_candidates: int = 48) -> np.ndarray:
+    """Rotation ``R`` (rows = box axes, ``p_box = R @ p``) of a small-volume oriented bounding box
+    of ``vertices``, in numpy (M3: trimesh's ``bounding_box_oriented`` imported trimesh, networkx and
+    shapely, 1.5 s on an idle machine, for this one call). Box normals are tried among the largest
+    face directions ``dirs`` (weights ``weights``), the principal axes and evenly spread
+    directions; for each the smallest-area rectangle of the extreme points projected on the plane
+    gives the other two axes; the smallest volume wins."""
+    v = np.asarray(vertices, dtype=np.float64)
+    pts = _extreme_points(v)
+    if len(pts) < 4:
+        raise ValueError("too few distinct points for a box")
+    c = pts - pts.mean(axis=0)
+    _, sv, vt = np.linalg.svd(c, full_matrices=False)
+    if sv[-1] <= 1e-12 * max(sv[0], 1e-300):
+        raise ValueError("the points are coplanar")
+    cands = [vt, _fibonacci_dirs(64)]
+    if dirs is not None and len(dirs):
+        order = np.argsort(-np.asarray(weights)) if weights is not None else np.arange(len(dirs))
+        cands.append(np.asarray(dirs, dtype=np.float64)[order[:n_candidates]])
+    cand = np.concatenate(cands)
+    cand /= np.linalg.norm(cand, axis=1, keepdims=True)
+    def box(n):
+        u = np.cross(n, [1.0, 0.0, 0.0] if abs(n[0]) < 0.9 else [0.0, 1.0, 0.0])
+        u /= np.linalg.norm(u)
+        w2 = np.cross(n, u)
+        th, area = _min_rect_angle(np.stack([c @ u, c @ w2], axis=1))
+        a = math.cos(th) * u + math.sin(th) * w2
+        b = -math.sin(th) * u + math.cos(th) * w2
+        return area * float(np.ptp(c @ n)), np.stack([a, b, n])
+
+    best, best_vol = None, math.inf
+    for n in cand:
+        vol, R = box(n)
+        if vol < best_vol * (1.0 - 1e-9):
+            best, best_vol = R, vol
+    # local refinement of the box normal: tilt it about the two other box axes while that helps
+    for step in np.radians([2.0, 1.0, 0.5, 0.25, 0.1, 0.05]):
+        improved = True
+        while improved:
+            improved = False
+            for axis in (best[0], best[1]):
+                for sgn in (1.0, -1.0):
+                    n = math.cos(step) * best[2] + sgn * math.sin(step) * axis
+                    vol, R = box(n / np.linalg.norm(n))
+                    if vol < best_vol * (1.0 - 1e-9):
+                        best, best_vol, improved = R, vol, True
+    return _project_rotation(best)
+
+
+def round_axis(vertices: np.ndarray, R: np.ndarray, max_ratio: float = 1.02) -> tuple[int | None, float]:
+    """The box axis (row of ``R``) around which the part's outline is round, and its ratio.
+
+    For each row ``n`` of ``R`` the extreme points are projected on the plane normal to ``n`` and the
+    area of their bounding rectangle is swept over 0 to 90 degrees; the ratio is the largest area
+    over the smallest. A ratio under ``max_ratio`` means no rectangle is preferred: the in-plane
+    angle of the box is set by noise only (a disc, a flange, a rod). Returns ``(row, ratio)`` for the
+    roundest row, ``row`` ``None`` when no row is under ``max_ratio``."""
+    pts = _extreme_points(np.asarray(vertices, dtype=np.float64))
+    c = pts - pts.mean(axis=0)
+    th = np.radians(np.arange(0.0, 90.0, 1.0))
+    best, best_ratio = None, math.inf
+    for k in range(3):
+        u, w2 = R[(k + 1) % 3], R[(k + 2) % 3]
+        p = np.stack([c @ u, c @ w2], axis=1)
+        a = p @ np.stack([np.cos(th), np.sin(th)])
+        b = p @ np.stack([-np.sin(th), np.cos(th)])
+        ar = np.ptp(a, axis=0) * np.ptp(b, axis=0)
+        ratio = float(ar.max() / max(float(ar.min()), 1e-300))
+        if ratio < best_ratio:
+            best, best_ratio = k, ratio
+    return (best if best_ratio < max_ratio else None), best_ratio
+
+
 def _group_normals(normals: np.ndarray, areas: np.ndarray, decimals: int = 4):
     """Merge faces with the same (sign-canonicalised, rounded) normal: (unit dirs, area sums)."""
     n = normals.copy()
@@ -282,8 +398,16 @@ def align_mesh(mesh, tol_deg: float = 3.0, refine_tol_deg: float = 1.0, identity
     frac = _planar_frac(_closest_to_identity(R), dirs, w, frac_cos)
     if frac < min_planar_frac:
         try:
-            T = np.asarray(mesh.bounding_box_oriented.primitive.transform, dtype=np.float64)
-            Robb = _project_rotation(T[:3, :3].T)
+            verts = np.asarray(mesh.vertices, dtype=np.float64)
+            Robb = oriented_box_rotation(verts, dirs, w)
+            # A round outline (disc, flange, rod) fixes the box axis but not the angle about it: any
+            # in-plane angle gives the same box up to noise. Then keep the input's angle, as the
+            # one-direction case does: the smallest rotation that takes that axis onto its axis.
+            k, ratio = round_axis(verts, Robb)
+            info["obb_round_ratio"] = round(ratio, 5)
+            if k is not None:
+                Robb = _min_rotation_to_axis(Robb[k])
+                info["obb_round_axis"] = True
         except Exception as e:  # degenerate hull etc.
             return done(R, method, frac, warning=f"only {frac:.0%} of the area is on three perpendicular "
                                                  f"directions and the oriented box failed ({type(e).__name__})")

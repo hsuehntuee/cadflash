@@ -186,7 +186,7 @@ def test_execute_rejects_oversize_programs():
 
 def test_health_lists_features():
     f = client().get("/api/health").json()["features"]
-    assert set(f) == {"mesh", "params", "cleanliness", "step"} and all(isinstance(v, bool) for v in f.values())
+    assert set(f) == {"mesh", "params", "unlink", "cleanliness", "step"} and all(isinstance(v, bool) for v in f.values())
 
 
 # ---------------------------------------------------------------- /api/export

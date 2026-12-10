@@ -1,0 +1,57 @@
+# Tests marked `slow` by tests/conftest.py (contract K20): one node id or prefix per line.
+# Plain `pytest -q` deselects them; `pytest -q -m "slow or not slow"` (and CI) runs everything.
+#
+# Chosen from `pytest -q -m "slow or not slow" --durations=0` on the M3 working tree
+# (2026-12-10, five other builds running: CPU load about 80%, the suite took 1778 s against 421 s
+# idle in M2). The figure after each line is that loaded run's setup + call time, so about four
+# times the idle time [E]. A test whose module fixture is listed with it goes as a group.
+
+# Track A search: three module fixtures that run the search on many parts
+tests/track_a/test_search_m2.py::test_same_part_same_program_at_64_96_128                   # 262 s (fixture res_runs)
+tests/track_a/test_search_m2.py::test_no_operation_below_min_feature_on_generated_benchmark  # 112 s (fixture bench_clean_runs)
+tests/track_a/test_search_m2.py::test_unexplained_on_the_final_decision                     # shares bench_clean_runs
+tests/track_a/test_search_m2.py::test_noisy_plate_holes_come_back_as_holes                  # 33 s
+
+# OpenSCAD renders (also run by the cad job, which selects -m "cad or scad")
+tests/track_a/test_scad_render.py::test_openscad_render_full_generator_set   # 127 s
+tests/track_a/test_scad_render.py::test_openscad_render_matches_kernel       # 70 s (fixture rendered)
+
+# Clean-up guard on whole generated families
+tests/track_a/test_simplify.py::test_generated_families_guard                # 120 s for six families
+
+# Rotated probe, learning, Track B end-to-end photo levels, subprocess demos
+tests/track_a/test_frontend_m2.py::test_probe_shapes_same_program_when_rotated  # 50 s
+tests/model/test_learn.py::test_learn_with_ranker_writes_weights                # 52 s
+tests/track_b/test_end_to_end.py::test_level3_photo_effects                     # 32 s
+tests/track_b/test_end_to_end.py::test_level2_hand_drawn                        # 31 s
+tests/track_b/test_trace_cli.py::test_cli_demo_smoke_both_modes                 # 23 s
+tests/track_a/test_mesh_kernel.py::test_module_imports_without_manifold         # 20 s
+
+# Added after the plain run of 2026-12-10 15:40 (CPU 99-100 %, 932 s): ranker-reversal check of
+# package B, run per family; the loaded run took 181 + 67 + 66 + 23 + 15 + 7 s for its parameters
+tests/track_a/test_search_m3.py::test_reversed_ranker_gives_identical_programs              # 359 s loaded, all parameters
+
+# Added after the plain run of 2026-12-10 on an idle machine (CPU 4 % before, 3 % after):
+# 1206 passed in 422 s against the 300 s target. The figures are that idle run's call times.
+tests/ui/test_release.py::test_lint_local_is_clean_on_src_and_parses_everything     # 11.1 s (CI lint job runs the same tool)
+tests/model/test_model.py::test_tiny_forward_shapes_cpu                             # 10.9 s
+tests/track_a/test_cli.py::test_demo_a_subprocess                                   # 9.0 s
+tests/track_b/test_end_to_end.py::test_clean_levels_exact_and_closed                # 8.7 + 7.3 s, both parameters
+tests/ui/test_browser.py::test_shared_replay_opens_from_file_url                    # 8.3 s
+tests/ui/test_browser.py::test_served_trace_replays_offline                         # 6.9 + 5.5 s, both parameters
+tests/model/test_ranker.py::test_train_export_load_numpy_only                       # 6.2 s
+tests/track_a/test_cleanliness.py::test_counts_equal_the_snapshot_on_out_of_family_dev_programs  # 6.1 s
+tests/track_a/test_frontend_m1.py::test_mesh2cad_cli_outputs                        # 5.8 s
+tests/model/test_oracle.py::test_oracle_cli_json                                    # 5.6 s
+tests/track_a/test_bench_real.py::test_select_real_runs_its_self_test_and_has_no_network_call  # 5.5 s
+tests/model/test_learn.py::test_learn_folder_with_meshes_and_programs               # 5.1 s
+tests/track_a/test_bench_ood.py::test_one_part_runs_end_to_end                      # 4.5 s
+tests/track_a/test_step_cq.py::test_step_matches_kernel_on_every_op_kind            # 4.4 s for one parameter
+tests/track_a/test_step_cq.py::test_step_with_a_parameter_table                     # 4.4 s for one parameter
+tests/track_a/test_frontend_m2.py::test_batch_folder_one_process                    # 4.2 s
+tests/track_a/test_frontend_m1.py::test_rotated_bracket_matches_aligned_run         # 4.1 s
+tests/ui/test_browser_edit.py::test_export_edited_downloads_a_zip                   # 4.0 s
+tests/track_b/test_trace_cli.py::test_cli_sketch2dxf                                # 4.0 s
+tests/track_a/test_bench_real.py::test_score_run_rotates_the_input_into_the_output_frame  # 3.8 s
+# second idle run (1149 passed, 298 s): the model tests' torch import moved to this one
+tests/model/test_model.py::test_neural_policy_completes_demo_via_fallback          # 11.4 s

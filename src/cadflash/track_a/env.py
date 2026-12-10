@@ -30,6 +30,26 @@ TARGET_MESH_MAX_FACES = 50_000  # decision 0011: larger inputs get no target_mes
 PIN_TOL_MM = 0.02  # a value this close to a mesh hint is pinned to it by snap_program
 FRAME_CONVENTION = "p_aligned = rotation @ p_input"
 SUCCESS_IOU = 0.97  # exact IoU at or above which a run is ``converged`` (decision 0024, contract K14)
+# finish stages under a deadline (decision 0039): what must stay for the stages after the clean-up
+# (parameter table, export, read-back, cleanliness report), what the clean-up needs, and the
+# longest the cosmetic snap may take in any case
+FINISH_RESERVE_S = 0.6
+CLEANUP_RESERVE_S = 0.6
+SNAP_MAX_S = 0.25
+# prefix grids the voxel executor keeps: bounded in bytes, so a 160^3 run does not hold 400 MB
+EXECUTOR_CACHE_BYTES = 120e6
+EXECUTOR_CACHE_MIN, EXECUTOR_CACHE_MAX = 24, 96
+
+
+def _accepts(fn, name: str) -> bool:
+    """True when ``fn`` takes keyword ``name`` (or ``**kwargs``)."""
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
 
 
 @dataclass
@@ -241,7 +261,7 @@ def preferred_pins(action: Action, preferred: dict | None, pins: dict | None = N
 
 
 def snap_program(program, executor: VoxelExecutor, target, budget: float = 0.002, grids=(1.0, 0.5, 0.1),
-                 hints: dict | None = None, preferred: dict | None = None, score=None):
+                 hints: dict | None = None, preferred: dict | None = None, score=None, deadline: float | None = None):
     """Round each action's numbers to the coarsest grid in ``grids`` (mm) such that the IoU
     against ``target`` never falls more than ``budget`` below the unsnapped program's IoU.
     Actions are snapped one at a time, in program order; an action that cannot be snapped
@@ -255,15 +275,22 @@ def snap_program(program, executor: VoxelExecutor, target, budget: float = 0.002
     with the values of :func:`preferred_pins` substituted, under the same budget.
 
     ``score`` (a callable program -> IoU, e.g. ``ExactJudge.iou``) replaces the voxel IoU against
-    ``target`` as the guard: at 128^3 a 0.3 mm move on a 1 mm wall is invisible in voxels."""
+    ``target`` as the guard: at 128^3 a 0.3 mm move on a 1 mm wall is invisible in voxels.
+
+    ``deadline`` (absolute ``time.perf_counter()``): no action is tried after it; the rest keep
+    their values (the snap is cosmetic). A candidate equal to the action is taken without a score
+    (it cannot change the IoU)."""
+    window = None
     if score is None:
-        def score(p):
-            return iou_fn(executor.execute(p), target)
+        window = _WindowScore(executor, target, program)
+        score = window.score
     base = score(program)
     prog = list(program)
     for i, a in enumerate(prog):
         if a.op == "stop":
             continue
+        if deadline is not None and time.perf_counter() > deadline:
+            break
         pins = hint_pins(a, hints, prog) if hints else {}
         pref = preferred_pins(a, preferred, pins) if preferred else {}
         tries = []
@@ -274,6 +301,8 @@ def snap_program(program, executor: VoxelExecutor, target, budget: float = 0.002
                 tries.append((q, pins))
         for q, pp in tries:
             cand = Action(a.op, _round_params(a.params, q, pins=pp))
+            if cand == a:  # already on this grid: nothing to judge
+                break
             try:
                 REGISTRY.validate(cand)
             except ValueError:
@@ -281,8 +310,83 @@ def snap_program(program, executor: VoxelExecutor, target, budget: float = 0.002
             trial = prog[:i] + [cand] + prog[i + 1 :]
             if score(trial) >= base - budget:
                 prog = trial
+                if window is not None:
+                    window.accept(trial)
                 break
     return prog
+
+
+class _WindowScore:
+    """Voxel IoU of programs that differ from a current one in a few actions, computed only in the
+    box where they differ (``VoxelExecutor.execute_window``): each final voxel depends on the
+    actions whose region holds it, so changing an action changes nothing outside the union of its
+    old and new regions. The snap tries every action on three grids; replaying the whole program
+    on the whole grid for each try cost seconds on long programs at 128^3 and 160^3 (M2). Falls
+    back to the full replay when a window cannot be formed."""
+
+    def __init__(self, executor, target, program):
+        from .executor import resolve_fillets
+
+        self._resolve = resolve_fillets
+        self.ex = executor
+        self.target = np.asarray(target, dtype=bool)
+        self.n_t = int(np.count_nonzero(self.target))
+        self.accept(list(program))
+
+    def accept(self, program) -> None:
+        program = list(program)
+        last, self._last = getattr(self, "_last", None), None
+        if last is not None and last[0] == program:  # patch the window the score was computed in
+            _, win, new, self.inter, self.vol = last
+            self.grid = np.array(self.grid, copy=True)
+            self.grid[win] = new
+        else:
+            self.grid = self.ex.execute(program)
+            self.inter = int(np.count_nonzero(self.grid & self.target))
+            self.vol = int(np.count_nonzero(self.grid))
+        self.prog = program
+        self.eff = self._resolve(program)
+
+    def _iou(self, inter, vol) -> float:
+        union = vol + self.n_t - inter
+        return inter / union if union else 1.0
+
+    def _full(self, program) -> float:
+        return float(iou_fn(self.ex.execute(program), self.target))
+
+    def score(self, program) -> float:
+        program = list(program)
+        if program == self.prog:
+            return self._iou(self.inter, self.vol)
+        if len(program) != len(self.prog) or not hasattr(self.ex, "execute_window"):
+            return self._full(program)
+        try:
+            eff = self._resolve(program)
+            lo, hi = None, None
+            for x, y in zip(eff, self.eff):
+                if x == y:
+                    continue
+                for act in (x, y):
+                    if act is None or act.op not in ("extrude", "hole"):
+                        continue
+                    reg = self.ex.region(act)
+                    if reg is None:
+                        continue
+                    a = np.array([s.start for s in reg[0]])
+                    b = np.array([s.stop for s in reg[0]])
+                    lo = a if lo is None else np.minimum(lo, a)
+                    hi = b if hi is None else np.maximum(hi, b)
+            if lo is None:  # no voxel centre in any changed region: the grid is the same
+                return self._iou(self.inter, self.vol)
+            win = tuple(slice(int(s), int(e)) for s, e in zip(lo, hi))
+            new = self.ex.execute_window(program, win)
+        except Exception:
+            return self._full(program)
+        old, t = self.grid[win], self.target[win]
+        inter = self.inter - int(np.count_nonzero(old & t)) + int(np.count_nonzero(new & t))
+        vol = self.vol - int(np.count_nonzero(old)) + int(np.count_nonzero(new))
+        self._last = (program, win, new, inter, vol)
+        return self._iou(inter, vol)
 
 
 def _merge_vertices(v: np.ndarray, f: np.ndarray, quantum: float = 1e-8):
@@ -444,18 +548,18 @@ def load_mesh(path_or_mesh, fill: bool = True):
 
 # ---------------------------------------------------------------- input preparation (M2)
 
-def split_bodies(mesh) -> list[dict]:
-    """Connected bodies of a cleaned mesh, largest volume first: ``[{"vertices", "faces", "volume",
-    "triangles"}]``. A closed shell with negative volume (the inside wall of a hollow part, stored
-    as its own component) is a cavity and stays with the smallest body whose box contains it."""
-    v = np.asarray(mesh.vertices, dtype=np.float64)
-    f = np.asarray(mesh.faces, dtype=np.int64).reshape(-1, 3)
-    if len(f) == 0:
-        return []
-    # connected components: min-label propagation along face edges with pointer jumping (numpy only)
-    parent = np.arange(len(v))
-    a = np.concatenate([f[:, 0], f[:, 1], f[:, 2]])
-    b = np.concatenate([f[:, 1], f[:, 2], f[:, 0]])
+def _vertex_components(nv: int, f: np.ndarray) -> np.ndarray:
+    """Component label per vertex of the graph of face edges (labels 0..n-1). Unused vertices get
+    labels of their own (they are not referenced by any face)."""
+    a = np.concatenate([f[:, 0], f[:, 1]])
+    b = np.concatenate([f[:, 1], f[:, 2]])
+    try:
+        from .labels import graph_components
+    except ImportError:  # pragma: no cover - labels.py is part of the tree since M2
+        graph_components = None
+    if graph_components is not None:
+        return np.asarray(graph_components(nv, a, b)[1], dtype=np.int64)
+    parent = np.arange(nv)  # min-label propagation with pointer jumping
     while True:
         m = np.minimum(parent[a], parent[b])
         new = parent.copy()
@@ -465,17 +569,47 @@ def split_bodies(mesh) -> list[dict]:
         if np.array_equal(new, parent):
             break
         parent = new
-    lab_v = np.unique(parent, return_inverse=True)[1].reshape(-1)
-    lab_f = lab_v[f[:, 0]]
-    n = int(lab_f.max()) + 1
+    return np.unique(parent, return_inverse=True)[1].reshape(-1)
+
+
+def split_bodies(mesh) -> list[dict]:
+    """Connected bodies of a cleaned mesh, largest volume first: ``[{"vertices", "faces", "volume",
+    "triangles"}]``. A closed shell with negative volume (the inside wall of a hollow part, stored
+    as its own component) is a cavity and stays with the smallest body whose box contains it."""
+    v = np.asarray(mesh.vertices, dtype=np.float64)
+    f = np.asarray(mesh.faces, dtype=np.int64).reshape(-1, 3)
+    if len(f) == 0:
+        return []
+    # connected components of the vertex graph (numpy union-find of labels.py; M2's min-label
+    # propagation needed one pass per graph diameter step: 7.8 s on a 220k-triangle part)
+    lab_v = _vertex_components(len(v), f)
+    used, lab_f = np.unique(lab_v[f[:, 0]], return_inverse=True)  # labels of components with faces
+    lab_f = lab_f.reshape(-1)
+    n = len(used)
+    remap = np.full(int(lab_v.max()) + 1, -1, dtype=np.int64)
+    remap[used] = np.arange(n)
+    lab_v = remap[lab_v]
+    on = lab_v >= 0
+    v_on, lab_on = v[on], lab_v[on]
     t = v[f]
     vol6 = np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2]))
     vols = np.bincount(lab_f, weights=vol6, minlength=n) / 6.0
     comps = []
+    if n == 1:
+        groups = [np.arange(len(f))]
+    else:
+        order = np.argsort(lab_f, kind="stable")
+        groups = np.split(order, np.cumsum(np.bincount(lab_f, minlength=n))[:-1])
+    lo_v = np.full((n, 3), np.inf)
+    hi_v = np.full((n, 3), -np.inf)
+    if n == 1:
+        lo_v[0], hi_v[0] = v_on.min(axis=0), v_on.max(axis=0)
+    else:
+        for c in range(3):
+            np.minimum.at(lo_v[:, c], lab_on, v_on[:, c])
+            np.maximum.at(hi_v[:, c], lab_on, v_on[:, c])
     for k in range(n):
-        fk = np.flatnonzero(lab_f == k)
-        vk = np.unique(f[fk])
-        comps.append({"faces_idx": fk, "volume": float(vols[k]), "lo": v[vk].min(0), "hi": v[vk].max(0)})
+        comps.append({"faces_idx": groups[k], "volume": float(vols[k]), "lo": lo_v[k], "hi": hi_v[k]})
     if not any(c["volume"] > 0 for c in comps):
         for c in comps:  # an inside-out file: judge by magnitude
             c["volume"] = abs(c["volume"])
@@ -515,7 +649,11 @@ def default_min_feature(bounds) -> float:
 @dataclass
 class PreparedMesh:
     """A loaded, repaired, aligned mesh with its hints: everything of the front end that does not
-    depend on the voxel resolution, so passes at several resolutions share it."""
+    depend on the voxel resolution, so passes at several resolutions share it.
+
+    ``mesh`` is the search target (the converted bodies); ``score_mesh`` is the whole file as
+    loaded, in the same frame, when it differs from ``mesh`` (bodies left out or debris dropped,
+    decision 0038), else None: the accepted IoU is always against the whole file."""
     mesh: object
     hints: dict | None
     rotation: np.ndarray
@@ -524,29 +662,79 @@ class PreparedMesh:
     info: dict
     timings: dict
     cache: dict = field(default_factory=dict)  # exact target solid, judge, ...
+    score_mesh: object = None
+
+    @property
+    def whole_mesh(self):
+        """The whole file in the aligned frame (what the result is scored against)."""
+        return self.mesh if self.score_mesh is None else self.score_mesh
+
+
+MAX_BODIES = 8  # decision 0038: at most this many bodies are one target; more -> the largest, ``partial``
+DEBRIS_FRAC = 0.5  # a body whose largest box side is below this times min_feature is debris
+
+
+def _concat_bodies(bodies) -> Mesh:
+    vs, fs, off = [], [], 0
+    for b in bodies:
+        vs.append(b["vertices"])
+        fs.append(np.asarray(b["faces"]) + off)
+        off += len(b["vertices"])
+    return Mesh(np.concatenate(vs), np.concatenate(fs))
+
+
+def _choose_bodies(mesh, body, min_feature=None, max_bodies: int = MAX_BODIES):
+    """``(converted mesh, bodies info, whole mesh or None)`` for ``body`` in ``"whole"``,
+    ``"largest"`` or an index (contract K17). ``info``: ``n`` (bodies of the file), ``converted``,
+    ``mode``, ``dropped_small`` (debris: largest box side under ``DEBRIS_FRAC * min_feature``, left
+    out of the search target but never out of the score), volumes and triangle counts."""
+    bodies = split_bodies(mesh)
+    n = len(bodies)
+    if body == "whole":
+        if min_feature is None:
+            min_feature = default_min_feature(np.asarray(mesh.bounds))
+        lim = DEBRIS_FRAC * float(min_feature)
+        size = [float(np.ptp(b["vertices"], axis=0).max()) for b in bodies]
+        keep = [b for b, s in zip(bodies, size) if s >= lim] or bodies[:1]  # never drop everything
+        dropped = n - len(keep)
+        keep = keep[:max_bodies]
+        info = {"n": n, "converted": len(keep), "mode": "whole", "dropped_small": dropped}
+        sel = None if len(keep) == n else keep
+    else:
+        k = 0 if body == "largest" else int(body)
+        if not 0 <= k < max(n, 1):
+            raise ValueError(f"body index {k} out of range: the mesh has {n} bodies")
+        info = {"n": n, "converted": min(n, 1), "mode": "largest" if body == "largest" else "index",
+                "dropped_small": 0, "selected": k}
+        sel = [bodies[k]] if n > 1 else None
+    info["volumes_mm3"] = [round(b["volume"], 3) for b in bodies[:32]]
+    info["triangles"] = [b["triangles"] for b in bodies[:32]]
+    if sel is None:
+        return mesh, info, None
+    return (Mesh(sel[0]["vertices"], sel[0]["faces"]) if len(sel) == 1 else _concat_bodies(sel)), info, mesh
 
 
 def prepare_mesh(path, align: bool = True, hints: bool = True, canonical: bool = False, scale: float = 1.0,
-                 body="all", loaded=None) -> PreparedMesh:
+                 body="all", loaded=None, min_feature: float | None = None,
+                 max_bodies: int = MAX_BODIES) -> PreparedMesh:
     """Front end up to (not including) voxelisation: load and repair (``load_mesh``), scale, pick
-    the body (``body``: ``"all"`` keeps the whole mesh, ``"largest"`` the largest body, an int that
-    body of :func:`split_bodies`), align (``align_mesh``), canonical pose (``canonical_pose``, with
-    ``canonical=True``) and mesh hints. ``loaded`` = ``(mesh, load_info)`` reuses a loaded mesh."""
+    the bodies, align (``align_mesh``), canonical pose (``canonical_pose``, with ``canonical=True``)
+    and mesh hints. ``loaded`` = ``(mesh, load_info)`` reuses a loaded mesh.
+
+    ``body`` (contract K17): ``"all"`` keeps the whole mesh without looking at its bodies (M1);
+    ``"whole"`` keeps the whole file as one target, up to ``max_bodies`` bodies (the largest; debris
+    far below ``min_feature`` is left out of the target) and records ``info["bodies"]``;
+    ``"largest"`` the largest body; an int that body of :func:`split_bodies`. When bodies are left
+    out, ``score_mesh`` keeps the whole file in the same frame."""
     mesh, linfo = loaded if loaded is not None else load_mesh(path)
     rep = linfo["repair"]
     t = time.perf_counter()
     scale = float(scale or 1.0)
     if scale != 1.0:
         mesh = Mesh(np.asarray(mesh.vertices, dtype=np.float64) * scale, np.asarray(mesh.faces))
-    bodies_info = None
+    bodies_info, whole = None, None
     if body != "all":
-        bodies = split_bodies(mesh)
-        k = 0 if body == "largest" else int(body)
-        bodies_info = {"n": len(bodies), "mode": "largest" if body == "largest" else "index", "selected": k,
-                       "volumes_mm3": [round(b["volume"], 3) for b in bodies[:32]],
-                       "triangles": [b["triangles"] for b in bodies[:32]]}
-        if len(bodies) > 1:
-            mesh = Mesh(bodies[k]["vertices"], bodies[k]["faces"])
+        mesh, bodies_info, whole = _choose_bodies(mesh, body, min_feature, max_bodies)
     body_ms = (time.perf_counter() - t) * 1000.0
     t = time.perf_counter()
     if align:
@@ -563,6 +751,8 @@ def prepare_mesh(path, align: bool = True, hints: bool = True, canonical: bool =
 
             ainfo["angle_deg"] = rotation_angle_deg(R)
         mesh = apply_rotation(mesh, R)
+        if whole is not None:
+            whole = apply_rotation(whole, R)
     else:
         R, ainfo = np.eye(3), {"method": "none", "angle_deg": 0.0}
     align_ms = (time.perf_counter() - t) * 1000.0
@@ -606,7 +796,7 @@ def prepare_mesh(path, align: bool = True, hints: bool = True, canonical: bool =
     if hints_note:
         info["hints_note"] = hints_note
     return PreparedMesh(mesh=mesh, hints=mesh_hints, rotation=np.asarray(R, dtype=np.float64), aligned=bool(align),
-                        align_info=dict(ainfo), info=info, timings=timings)
+                        align_info=dict(ainfo), info=info, timings=timings, score_mesh=whole)
 
 
 def _light_mesh_of_solid(solid) -> Mesh:
@@ -682,50 +872,64 @@ def _voxel_residual(grid, target, origin, pitch, max_boxes: int = 8) -> dict:
     return out
 
 
-def _exact_checker(mesh, cache: dict):
-    """A callable program -> exact IoU against ``mesh`` (plain manifold3d booleans with the target
-    solid kept in ``cache``, as :func:`exact_iou` does: cheaper than building an ``ExactJudge``
-    for a few calls), or None when the exact kernel or a valid target solid is missing."""
+def _exact_residual(program, mesh, cache: dict, max_boxes: int = 8) -> dict | None:
+    """Contract K6 with plain manifold3d booleans and the target solid kept in ``cache``: the same
+    numbers as ``ExactJudge.residual_boxes`` (missing = target - result, extra = result - target,
+    connected pieces largest first) without building a judge for one call. None when the exact
+    kernel, its component helper or a valid target solid is missing."""
     try:
         from . import mesh_kernel as mk
     except ImportError:  # pragma: no cover
         return None
-    if mesh is None or not getattr(mk, "HAVE_MANIFOLD", False):
+    comps = getattr(mk, "_components", None)
+    if mesh is None or comps is None or not getattr(mk, "HAVE_MANIFOLD", False):
         return None
     if "target_solid" not in cache:
         cache["target_solid"] = mk.mesh_to_manifold(mesh)
     target = cache["target_solid"]
     if target is None:
         return None
-    return lambda program: float(mk.volume_iou(mk.program_to_manifold(program), target))
-
-
-def _cached_judge(mesh, cache: dict):
-    """The ``mesh_kernel.ExactJudge`` of ``mesh`` kept in ``cache["judge"]``, or None."""
-    if mesh is None:
+    solid = mk.program_to_manifold(list(program))
+    vt = float(target.volume())
+    if vt <= 0:
         return None
-    judge = cache.get("judge")
-    if judge is None:
-        try:
-            from .mesh_kernel import ExactJudge
+    floor = 1e-9 * vt
+    out = {"missing_frac": 0.0, "extra_frac": 0.0, "boxes": []}
+    boxes = []
+    for kind, diff in (("missing", target - solid), ("extra", solid - target)):
+        if diff.is_empty():
+            continue
+        vol = float(diff.volume())
+        out[f"{kind}_frac"] = max(0.0, vol) / vt
+        if vol <= floor:
+            continue
+        for pv, lo, hi in comps(diff, floor, max(0, int(max_boxes))):
+            boxes.append({"kind": kind, "min": lo, "max": hi, "volume_mm3": pv})
+    boxes.sort(key=lambda d: -d["volume_mm3"])
+    out["boxes"] = boxes[: max(0, int(max_boxes))]
+    out["method"] = "exact"
+    return jsonable_tree(out)
 
-            judge = ExactJudge(mesh)
-        except Exception:
-            judge = False
-        cache["judge"] = judge
-    return judge if judge and getattr(judge, "ok", False) else None
 
-
-def residual_regions(env, program=None, cache: dict | None = None) -> dict | None:
+def residual_regions(env, program=None, cache: dict | None = None, exact: bool = True) -> dict | None:
     """Contract K6 for the final program of ``env``: ``mesh_kernel.ExactJudge.residual_boxes``
     (exact, ``method: "exact"``) when the judge exists and the target is a valid manifold, else the
-    voxel estimate of :func:`_voxel_residual` (``method: "voxel"``)."""
+    voxel estimate of :func:`_voxel_residual` (``method: "voxel"``; also with ``exact=False``)."""
     program = env.program() if program is None else program
     cache = env.target_cache if cache is None else cache
-    try:
-        from .mesh_kernel import ExactJudge
-    except ImportError:
-        ExactJudge = None
+    ExactJudge = None
+    if exact and env.mesh is not None:
+        try:
+            plain = _exact_residual(program, env.mesh, cache)
+        except Exception:
+            plain = None
+        if plain is not None:
+            return plain
+    if exact:
+        try:
+            from .mesh_kernel import ExactJudge
+        except ImportError:
+            ExactJudge = None
     if ExactJudge is not None and env.mesh is not None:
         judge = cache.get("judge")
         if judge is None:
@@ -807,7 +1011,9 @@ class MeshToCadEnv:
         self.target.flags.writeable = False
         self.origin = np.asarray(origin, dtype=np.float64)
         self.pitch = float(pitch)
-        self.executor = VoxelExecutor(self.target.shape, self.origin, self.pitch)
+        nvox = max(int(self.target.size), 1)
+        cache = int(min(EXECUTOR_CACHE_MAX, max(EXECUTOR_CACHE_MIN, EXECUTOR_CACHE_BYTES // nvox)))
+        self.executor = VoxelExecutor(self.target.shape, self.origin, self.pitch, cache_size=cache)
         self.input_info = dict(input_info or {"kind": "grid"})
         self.config = dict(config or {})
         self.config.setdefault("res", int(self.target.shape[0]))
@@ -817,7 +1023,8 @@ class MeshToCadEnv:
         self.snap = snap
         self.n_target = int(np.count_nonzero(self.target))
         self.final_info: dict = {}
-        self.mesh = None  # the input mesh in the aligned frame (from_mesh only)
+        self.mesh = None  # the input mesh in the aligned frame (from_mesh only): the search target
+        self.score_mesh = None  # the whole file in that frame when bodies were left out of ``mesh``
         self.mesh_hints: dict | None = None
         self.rotation = np.eye(3)  # p_aligned = rotation @ p_input
         self.aligned = False
@@ -862,6 +1069,7 @@ class MeshToCadEnv:
                                                               "hints_ms")}
         env = cls(grid, origin, pitch, input_info=info, **kw)
         env.mesh = mesh
+        env.score_mesh = prep.score_mesh
         env.mesh_hints = prep.hints
         env.rotation = np.asarray(prep.rotation, dtype=np.float64)
         env.aligned = bool(prep.aligned)
@@ -988,12 +1196,61 @@ class MeshToCadEnv:
         if self.log is not None:
             self.log(level, msg)
 
+    def exact_of(self, program) -> tuple[float | None, str]:
+        """``exact_iou(program, self.mesh)`` as ``(iou, method)``, memoised per program: the pass
+        measures the loop's program, and the snap check and the acceptance ask again for the same
+        programs."""
+        key = json.dumps([a.to_dict() for a in program], sort_keys=True)
+        memo = self.__dict__.setdefault("_exact_memo", {})
+        if key not in memo:
+            iou, method, _ = exact_iou(list(program), self.mesh, self.target_cache)
+            memo[key] = (None if iou is None else float(iou), method)
+        return memo[key]
+
+    def release(self) -> None:
+        """Drop what only the loop needs (the undo stack below the current state, the executor's
+        prefix grids): a finished pass waiting to be compared holds its program and one grid."""
+        self._stack = self._stack[-1:]
+        cache = getattr(self.executor, "_cache", None)
+        if hasattr(cache, "clear"):
+            cache.clear()
+
     def _push(self, program) -> None:
         grid = self.executor.execute(program)
         grid.flags.writeable = False
         self._stack.append({"program": list(program), "grid": grid, "values": None})
 
     def finish(self, out_dir) -> dict:
+        """Called by the loop at the end of an episode. With ``finish_options["defer"]`` (the passes
+        of ``--res auto``) only the exact IoU of the loop's program is measured and nothing is
+        written: the finish stages run once, on the pass that is kept, through
+        :meth:`complete_finish`. Otherwise :meth:`complete_finish` now."""
+        if self.finish_options.get("defer"):
+            return self.measure_only()
+        return self.complete_finish(out_dir, deadline=self.finish_options.get("deadline"))
+
+    def measure_only(self) -> dict:
+        """The exact IoU of the loop's program against the target (no snap, no clean-up, no files):
+        what a pass is judged by. Sets ``final_info`` and ``finish_info["deferred"]``; returns {}."""
+        t = time.perf_counter()
+        vox = self._values(self._stack[-1])["iou"]
+        final: dict = {}
+        if self.mesh is not None and self.finish_options.get("exact", True) and self.program():
+            try:
+                ex, method = self.exact_of(self.program())
+            except Exception as e:
+                ex, method = None, "none"
+                self._log("warning", f"exact IoU failed ({type(e).__name__}: {e})")
+            if ex is not None:
+                final.update(exact_iou=round(float(ex), 6), iou_method=method)
+        self.final_info = final
+        ms = (time.perf_counter() - t) * 1000.0
+        if final:  # one program solid and one boolean against this target: the finish stages' unit
+            self.boolean_s = ms / 1000.0
+        self.finish_info = {"deferred": True, "voxel_iou": float(vox), "timings": {"measure_ms": ms}}
+        return {}
+
+    def complete_finish(self, out_dir, deadline: float | None = None) -> dict:
         """Snap -> clean-up -> annotations and parameters -> export -> exact acceptance -> frame.json.
 
         Each stage of another package is optional (guarded import) and a stage that raises is
@@ -1001,44 +1258,76 @@ class MeshToCadEnv:
         before clean-up), the files of ``export.export_program`` (without STEP: that runs outside
         the timed path, see ``cli.run_mesh2cad``), ``params.json`` when a parameter table exists and
         ``frame.json``. Returns the outputs as file names (relative to ``out_dir``). What was done
-        is in ``self.finish_info``; ``metrics()`` afterwards carries ``exact_iou`` and ``iou_method``."""
+        is in ``self.finish_info``; ``metrics()`` afterwards carries ``exact_iou`` and ``iou_method``.
+
+        ``deadline`` (absolute ``time.perf_counter()``, decision 0039): the stages degrade in a fixed
+        order instead of being cut in the middle: the cosmetic snap first (skipped unless
+        ``FINISH_RESERVE_S`` plus ``CLEANUP_RESERVE_S`` are left, and bounded by ``SNAP_MAX_S``), then
+        the clean-up (skipped unless ``FINISH_RESERVE_S`` is left, else given the deadline minus that
+        reserve). The parameter table, the export and the acceptance always run.
+        ``finish_info["budget_cut"]`` lists the stages that were cut."""
         import inspect
 
         from ..core.dsl import program_to_json
 
         opts = self.finish_options
-        fi: dict = {"timings": {}}
+        fi: dict = {"timings": {}, "budget_cut": []}
         self.finish_info = fi
         tm = fi["timings"]
         out = Path(out_dir)
         out.mkdir(parents=True, exist_ok=True)
         mesh = self.mesh
 
-        # ---- snap
+        def left() -> float:
+            return math.inf if deadline is None else deadline - time.perf_counter()
+
+        # what the stages after the clean-up need: a fixed part plus two booleans against the target
+        # (the acceptance read-back and the residual), in this target's measured cost
+        boolean_s = float(getattr(self, "boolean_s", 0.0) or 0.0)
+        rest_s = FINISH_RESERVE_S + 2.0 * boolean_s
+
+        # ---- snap (cosmetic: the first stage to go when time is short)
         t = time.perf_counter()
         prog = self.program()
-        if self.snap and prog:
+        snap_ok = self.snap and prog and left() > rest_s + CLEANUP_RESERVE_S + boolean_s
+        if self.snap and prog and not snap_ok:
+            fi["budget_cut"].append("snap")
+            self._log("info", "snap skipped: the time budget is nearly used up")
+        if snap_ok:
+            snap_deadline = t + SNAP_MAX_S
+            if deadline is not None:
+                snap_deadline = min(snap_deadline, deadline - rest_s - CLEANUP_RESERVE_S - boolean_s)
             before = self._values(self._stack[-1])["iou"]
             snapped = snap_program(prog, self.executor, self.target, hints=self.mesh_hints,
-                                   preferred=opts.get("preferred"))
+                                   preferred=opts.get("preferred"), deadline=snap_deadline)
             # the voxel guard cannot see sub-voxel moves: when the mesh is known, the exact judge
             # checks the result, and the snap is redone under the exact guard if it lost more
             # than its budget or took a converged program below SUCCESS_IOU (rounding is cosmetic:
             # it must not change the run's status); the program as the loop left it is kept if
             # even that fails
-            check = _exact_checker(mesh, self.target_cache) if (
-                mesh is not None and opts.get("exact", True) and snapped != prog) else None
+            check = None
+            if mesh is not None and opts.get("exact", True) and snapped != prog:
+                if self.exact_of(prog)[1] == "exact":  # measured by the pass already (memo)
+                    def check(p):
+                        return self.exact_of(p)[0]
             if check is not None:
                 try:
                     e_raw, e_snap = check(prog), check(snapped)
                     budget = min(0.002, e_raw - SUCCESS_IOU) if e_raw >= SUCCESS_IOU else 0.002
                     if e_snap >= e_raw - budget:
                         fi["snap_guard"] = "voxel (exact check passed)"
+                    elif time.perf_counter() >= snap_deadline:  # no time to redo: rounding is cosmetic
+                        snapped = prog
+                        fi["snap_guard"] = "exact (reverted: no time to redo)"
+                        self._log("info", f"voxel-guarded snap lost exact IoU {e_raw:.4f} -> {e_snap:.4f}; "
+                                          f"kept the loop's values")
                     else:
-                        judge = _cached_judge(mesh, self.target_cache)
-                        score = judge.iou if judge is not None else check
+                        # plain booleans with the cached target solid (memoised per program): an
+                        # ExactJudge is built for many related calls and costs more than this redo
+                        score = check
                         redo = snap_program(prog, self.executor, self.target, budget=budget,
-                                            hints=self.mesh_hints, preferred=opts.get("preferred"), score=score)
+                                            hints=self.mesh_hints, preferred=opts.get("preferred"), score=score,
+                                            deadline=snap_deadline)
                         e_redo = score(redo)
                         self._log("info", f"voxel-guarded snap lost exact IoU {e_raw:.4f} -> {e_snap:.4f}; "
                                           f"snapped again under the exact guard (budget {budget:.4f}): "
@@ -1064,7 +1353,12 @@ class MeshToCadEnv:
         if min_feature is None:
             min_feature = default_min_feature(bounds)
         fi["min_feature"] = float(min_feature)
-        if opts.get("cleanup") and raw:
+        cleanup_ok = left() > rest_s
+        if opts.get("cleanup") and raw and not cleanup_ok:
+            fi["budget_cut"].append("cleanup")
+            fi["cleanup_note"] = "skipped: the time budget is used up"
+            self._log("info", "clean-up skipped: the time budget is used up")
+        elif opts.get("cleanup") and raw:
             try:
                 from .simplify import cleanup_program
             except ImportError:
@@ -1072,16 +1366,33 @@ class MeshToCadEnv:
                 fi["cleanup_note"] = "simplify module not available"
             if cleanup_program is not None:
                 try:
+                    ckw: dict = {}
+                    if deadline is not None:
+                        cdl = deadline - rest_s
+                        if _accepts(cleanup_program, "deadline"):  # contract K18 (package E)
+                            ckw["deadline"] = cdl
+                        elif _accepts(cleanup_program, "time_budget_ms"):
+                            from . import simplify as _simplify
+
+                            own = getattr(_simplify, "TIME_BUDGET_MS", None)
+                            rest = max(0.0, (cdl - time.perf_counter()) * 1000.0)
+                            ckw["time_budget_ms"] = rest if own is None else min(float(own), rest)
                     new, clog = cleanup_program(raw, mesh, min_feature=float(min_feature),
                                                 simplify_budget=float(opts.get("simplify_budget", 1e-3)),
                                                 hints=self.mesh_hints, preferred=opts.get("preferred"),
-                                                voxel_ctx=(self.target, self.origin, self.pitch))
+                                                voxel_ctx=(self.target, self.origin, self.pitch), **ckw)
                     new = [a if isinstance(a, Action) else Action.from_dict(a) for a in new]
                     for a in new:
                         REGISTRY.validate(a)
                     if new != raw:
                         self._push(new)
                     fi["cleanup"] = jsonable_tree(clog)
+                    ia_ = (clog or {}).get("iou_after")
+                    if ((clog or {}).get("guard") == "exact" and isinstance(ia_, (int, float)) and new != raw
+                            and not (clog or {}).get("deadline")):
+                        # the clean-up measured its result against the same target: no second boolean
+                        key = json.dumps([a.to_dict() for a in new], sort_keys=True)
+                        self.__dict__.setdefault("_exact_memo", {}).setdefault(key, (float(ia_), "exact"))
                     ob, oa = len(raw), len(new)
                     ib, ia = (clog or {}).get("iou_before"), (clog or {}).get("iou_after")
                     iou_txt = f", IoU {ib:.4f} -> {ia:.4f} ({(clog or {}).get('guard', '?')} guard)" if (
@@ -1146,7 +1457,7 @@ class MeshToCadEnv:
         final: dict = {}
         if mesh is not None and opts.get("exact", True):
             try:
-                ex, method, _ = exact_iou(prog, mesh, self.target_cache)
+                ex, method = self.exact_of(prog)
             except Exception as e:
                 ex, method = None, "none"
                 self._log("warning", f"exact IoU failed ({type(e).__name__}: {e})")

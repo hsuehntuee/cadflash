@@ -12,9 +12,11 @@ They were written by `python tools/record_hero.py --seed 0 --family l_bracket` (
 
 | file | size | produced by |
 |---|---|---|
-| `track_a_trace.jsonl` | 834 KB | mesh2cad l_bracket seed 0 |
+| `track_a_trace.jsonl` | 845 KB | mesh2cad l_bracket seed 0 |
 | `track_b_trace.jsonl` | 384 KB | demo b seed 0 |
 
-The traces hold local output paths of the machine that recorded them; the viewer only shows
-their file names. They carry no `final_mesh` (the viewer adds one only when a `model.stl` lies
-next to the trace).
+The Track A trace carries the fields of its run's `summary.json` in its `run.end` event (exact
+IoU, status, residual kinds, bodies, time budget), so the result card shows them without the
+run folder. The traces hold output paths relative to the folder they were recorded in; the
+viewer only shows file names. They carry no `final_mesh` (the viewer adds one only when a
+`model.stl` lies next to the trace).

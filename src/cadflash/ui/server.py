@@ -10,6 +10,8 @@ Endpoints:
                          ``params``/``values`` the parameter table is applied first, with
                          ``preview: "mesh"`` the answer is the exact kernel mesh (contract K10)
     POST /api/export     ``{program, params?, values?, formats?}`` -> one zip of the (edited) part
+    POST /api/unlink     ``{params, name}`` -> ``{params, names}``: a shared parameter split into one
+                         parameter per feature it drives
     GET  /api/file       ``?run=<id>&name=<file>``: an output file of an uploaded run
 """
 # no `from __future__ import annotations`: FastAPI resolves the Request annotation at runtime
@@ -38,6 +40,7 @@ from .editing import (
     mesh_preview,
     ops_without_effect,
     preview_warnings,
+    unlink_table,
     validate_actions,
 )
 from .meshcodec import trace_text_for_viewer
@@ -300,6 +303,17 @@ def create_app(trace_path: str | Path | None = None, out_dir: str | Path = "cadf
             return err(400, "body must be JSON")
         try:
             return JSONResponse(await run_in_threadpool(execute_program, body), headers={"cache-control": "no-store"})
+        except BadRequest as e:
+            return err(400, str(e))
+
+    @app.post("/api/unlink")
+    async def unlink(request: Request):
+        try:
+            body = await request.json()
+        except Exception:
+            return err(400, "body must be JSON")
+        try:
+            return JSONResponse(unlink_table(body), headers={"cache-control": "no-store"})
         except BadRequest as e:
             return err(400, str(e))
 

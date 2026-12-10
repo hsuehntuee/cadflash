@@ -16,8 +16,9 @@ rebuilt feature list. Every rule needs no ground truth, so the report works on r
 ``near_coincident`` pairs ``[i, j]`` of steps owning parallel planar faces that both appear on
                    the result's surface, overlap in projection (within ``min_feature``) and are
                    offset by more than 1e-6 mm and less than ``min_feature``.
-``bodies_extra``   connected bodies of the result minus those of the input (``input_bodies``,
-                   else counted on ``target_mesh``, else 1).
+``bodies_extra``   connected bodies of the result minus those of the target (decision 0038: the
+                   whole file is the target; counted on ``target_mesh`` when it is a valid
+                   manifold, else ``input_bodies``, else 1).
 =================  ==========================================================================
 
 Reported but not part of the tier: ``sliver_faces`` (triangles of the result mesh with aspect
@@ -32,6 +33,11 @@ defect, not two.
 
 Step indices are positions in the program as given (``stop`` steps keep their index and are
 never reported). Needs manifold3d; without it :func:`cleanliness_report` raises ImportError.
+
+Cost (M3): the report imports neither trimesh nor scipy (each costs seconds on a cold, loaded
+machine, which was most of the 14.6 s seen inside one run); hulls, face pairs and polygon widths
+are numpy. ``deadline`` (an absolute ``time.perf_counter()`` value) bounds it: steps not judged
+by then are not counted, later stages are skipped, and the report says ``truncated: true``.
 """
 from __future__ import annotations
 
@@ -80,56 +86,74 @@ def _actions(program) -> list[Action]:
     return [a if isinstance(a, Action) else Action.from_dict(a) for a in program]
 
 
+def _hull(p: np.ndarray) -> np.ndarray:
+    """Convex hull vertices of 2D points, counter-clockwise, collinear points left out (Andrew's
+    monotone chain; numpy and Python only, so the report never imports scipy)."""
+    pts = sorted(set(map(tuple, np.asarray(p, dtype=np.float64).tolist())))
+    if len(pts) < 3:
+        return np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: list = []
+    for q in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], q) <= 0:
+            lower.pop()
+        lower.append(q)
+    upper: list = []
+    for q in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], q) <= 0:
+            upper.pop()
+        upper.append(q)
+    return np.asarray(lower[:-1] + upper[:-1], dtype=np.float64).reshape(-1, 2)
+
+
 def polygon_min_width(points) -> float:
     """Smallest width of a polygon profile: the smaller of its convex width (rotating calipers
     over the hull edges) and the smallest gap between two antiparallel edges whose projections
-    overlap (the thickness of a thin arm of a concave profile)."""
-    p = np.asarray(points, dtype=np.float64)
+    overlap (the thickness of a thin arm of a concave profile). A degenerate (collinear) polygon
+    has width 0."""
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 2)
     if len(p) < 3:
         return 0.0
-    best = math.inf
-    # convex width over the hull edges
-    try:
-        from scipy.spatial import ConvexHull
-
-        hull = p[ConvexHull(p).vertices]
-    except Exception:  # degenerate (collinear) polygon
+    hull = _hull(p)
+    if len(hull) < 3:  # collinear
         return 0.0
-    for i in range(len(hull)):
-        a, b = hull[i], hull[(i + 1) % len(hull)]
-        d = b - a
-        L = math.hypot(*d)
-        if L <= 0:
-            continue
-        n = np.array([-d[1], d[0]]) / L
-        best = min(best, float(np.max(np.abs((hull - a) @ n))))
-    # thin arms: antiparallel edge pairs that face each other
-    m = len(p)
-    edges = [(p[i], p[(i + 1) % m]) for i in range(m)]
-    for i in range(m):
-        a0, a1 = edges[i]
-        da = a1 - a0
-        La = math.hypot(*da)
-        if La <= 0:
-            continue
-        ta = da / La
-        for j in range(i + 1, m):
-            b0, b1 = edges[j]
-            db = b1 - b0
-            Lb = math.hypot(*db)
-            if Lb <= 0:
-                continue
-            tb = db / Lb
-            if float(ta @ tb) > -0.999:  # not antiparallel
-                continue
-            # overlap of b's projection onto a's direction
-            s0, s1 = sorted((float((b0 - a0) @ ta), float((b1 - a0) @ ta)))
-            if min(s1, La) - max(s0, 0.0) <= 1e-9:
-                continue
-            nrm = np.array([-ta[1], ta[0]])
-            gap = abs(float((b0 - a0) @ nrm))
-            if gap > 0:
-                best = min(best, gap)
+    # convex width over the hull edges
+    d = np.roll(hull, -1, axis=0) - hull
+    L = np.array([math.hypot(x, y) for x, y in d.tolist()])  # math.hypot, as a loop would
+    ok = L > 0
+    best = math.inf
+    if ok.any():
+        n = np.stack([-d[ok, 1], d[ok, 0]], axis=1) / L[ok, None]
+        rel = hull[None, :, :] - hull[ok][:, None, :]  # (edges, vertices, 2)
+        w = np.abs(rel[..., 0] * n[:, None, 0] + rel[..., 1] * n[:, None, 1])
+        best = float(np.min(np.max(w, axis=1)))
+    # thin arms: antiparallel edge pairs that face each other (same arithmetic as a loop over
+    # the pairs: x @ y of two 2-vectors is x0 * y0 + x1 * y1)
+    def dot(x, y):
+        return x[:, 0] * y[:, 0] + x[:, 1] * y[:, 1]
+
+    nxt = np.roll(p, -1, axis=0)
+    da = nxt - p
+    La = np.array([math.hypot(x, y) for x, y in da.tolist()])
+    good = La > 0
+    t = np.zeros_like(da)
+    t[good] = da[good] / La[good, None]
+    i, j = np.triu_indices(len(p), k=1)
+    sel = good[i] & good[j] & ~(dot(t[i], t[j]) > -0.999)
+    i, j = i[sel], j[sel]
+    if len(i):
+        ta = t[i]
+        s_0, s_1 = dot(p[j] - p[i], ta), dot(nxt[j] - p[i], ta)
+        lo, hi = np.minimum(s_0, s_1), np.maximum(s_0, s_1)
+        overlap = ~(np.minimum(hi, La[i]) - np.maximum(lo, 0.0) <= 1e-9)
+        nrm = np.stack([-ta[:, 1], ta[:, 0]], axis=1)
+        gap = np.abs(dot(p[j] - p[i], nrm))
+        gap = gap[overlap & (gap > 0)]
+        if len(gap):
+            best = min(best, float(gap.min()))
     return float(best) if math.isfinite(best) else 0.0
 
 
@@ -316,24 +340,41 @@ def _realized(faces, tri_n, tri_c, tol: float):
     return out
 
 
-def _near_coincident(faces, min_feature: float) -> list[list[int]]:
+def _near_coincident(faces, min_feature: float, block: int = 512) -> list[list[int]]:
+    """Pairs of steps with parallel faces offset by more than ``COINCIDENT_EPS`` and less than
+    ``min_feature`` that overlap in projection (boxes grown by ``min_feature``). All face pairs
+    are tested at once with numpy, ``block`` rows at a time (bounded memory)."""
+    if len(faces) < 2:
+        return []
+    step = np.array([f[0] for f in faces], dtype=np.int64)
+    nrm = np.array([f[1] for f in faces], dtype=np.float64)
+    off = np.array([f[2] for f in faces], dtype=np.float64)
+    lo = np.array([f[3] for f in faces], dtype=np.float64)
+    hi = np.array([f[4] for f in faces], dtype=np.float64)
+    # in-plane axes for principal normals; else all axes
+    inplane = np.abs(nrm) < 1e-9
+    inplane[~inplane.any(axis=1)] = True
     pairs = set()
-    for x in range(len(faces)):
-        i, ni, di, loi, hii = faces[x]
-        for y in range(x + 1, len(faces)):
-            j, nj, dj, loj, hij = faces[y]
-            if i == j or abs(float(ni @ nj)) < 1.0 - 1e-9:
-                continue
-            dj_ = dj if float(ni @ nj) > 0 else -dj
-            gap = abs(di - dj_)
-            if not COINCIDENT_EPS < gap < min_feature:
-                continue
-            # overlap in projection along the normal (boxes grown by min_feature)
-            ax = np.abs(ni) < 1e-9  # in-plane axes for principal normals; else all axes
-            if not ax.any():
-                ax = np.ones(3, bool)
-            if np.all((np.minimum(hii, hij) + min_feature >= np.maximum(loi, loj))[ax]):
-                pairs.add((min(i, j), max(i, j)))
+    n = len(faces)
+    for x0 in range(0, n, block):
+        xs = np.arange(x0, min(n, x0 + block))
+        dot = nrm[xs] @ nrm.T  # (bx, n)
+        y = np.arange(n)[None, :]
+        cand = (y > xs[:, None]) & (step[xs][:, None] != step[None, :]) & ~(np.abs(dot) < 1.0 - 1e-9)
+        if not cand.any():
+            continue
+        gx, gy = np.nonzero(cand)
+        fx = xs[gx]
+        dj = np.where(dot[gx, gy] > 0, off[gy], -off[gy])
+        gap = np.abs(off[fx] - dj)
+        keep = (COINCIDENT_EPS < gap) & (gap < min_feature)
+        fx, gy = fx[keep], gy[keep]
+        if not len(fx):
+            continue
+        ok = np.minimum(hi[fx], hi[gy]) + min_feature >= np.maximum(lo[fx], lo[gy])
+        ok = np.all(ok | ~inplane[fx], axis=1)
+        for i, j in zip(step[fx[ok]].tolist(), step[gy[ok]].tolist()):
+            pairs.add((min(i, j), max(i, j)))
     return [list(p) for p in sorted(pairs)]
 
 
@@ -844,6 +885,40 @@ class _Program:
         return pieces, sign
 
 
+class _ArrayMesh:
+    """Vertices and faces of a solid, without trimesh."""
+
+    def __init__(self, vertices, faces):
+        self.vertices = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
+        self.faces = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+
+
+def _solid_arrays(solid) -> _ArrayMesh:
+    mm = solid.to_mesh64()
+    return _ArrayMesh(np.asarray(mm.vert_properties, dtype=np.float64)[:, :3], np.asarray(mm.tri_verts))
+
+
+def _edge_components(mesh) -> int:
+    """Connected pieces of a triangle soup (faces sharing an edge after exactly coincident
+    vertices are merged); for result meshes that are not valid manifolds."""
+    from .labels import graph_components
+
+    v = np.asarray(mesh.vertices, dtype=np.float64)
+    f = np.asarray(mesh.faces, dtype=np.int64)
+    if not len(f):
+        return 0
+    _u, inv = np.unique(v, axis=0, return_inverse=True)
+    f = inv.reshape(-1)[f]
+    e = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
+    owner = np.tile(np.arange(len(f)), 3)
+    _ue, eid = np.unique(e, axis=0, return_inverse=True)
+    order = np.argsort(eid.reshape(-1), kind="stable")
+    se, so = eid.reshape(-1)[order], owner[order]
+    same = se[1:] == se[:-1]
+    n, _lab = graph_components(len(f), so[1:][same], so[:-1][same])
+    return int(n)
+
+
 def _target_solid(target_mesh):
     if target_mesh is None:
         return None
@@ -863,7 +938,7 @@ def _bounds_of(solid):
 
 def cleanliness_report(program, target_mesh=None, *, min_feature=None, input_bodies=None,
                        result_mesh=None, segments: int | None = None,
-                       mesh_segments: int = MESH_SEGMENTS) -> dict:
+                       mesh_segments: int = MESH_SEGMENTS, deadline: float | None = None) -> dict:
     """Defect counts of decision 0025 for ``program`` (list of :class:`Action` or dicts).
 
     ``target_mesh`` (trimesh mesh or Manifold, in the program's frame) is the reference for
@@ -880,10 +955,23 @@ def cleanliness_report(program, target_mesh=None, *, min_feature=None, input_bod
     program frame, e.g. the run's ``model.stl``) when given; otherwise the program's solid is
     built at ``mesh_segments`` (default 32, a vertex subset of the 96-gon), because evaluating
     the full-resolution solid alone costs more than the whole report (``mesh_source`` says
-    which)."""
-    from .mesh_kernel import DEFAULT_SEGMENTS, manifold_to_trimesh
+    which).
+
+    ``bodies_extra`` counts the result's bodies beyond the target's (decision 0038);
+    ``input_bodies`` is the count used when there is no valid target.
+
+    ``deadline``: absolute ``time.perf_counter()`` time. Past it, the steps not yet judged are
+    not counted as redundant or tiny, the face, body and sliver-triangle stage is skipped, and
+    ``truncated`` is True (``steps_judged`` says how many steps were judged). Without a deadline
+    the report always completes."""
+    from .mesh_kernel import DEFAULT_SEGMENTS
 
     t0 = time.perf_counter()
+    truncated = False
+
+    def late() -> bool:
+        return deadline is not None and time.perf_counter() > deadline
+
     seg = int(segments or DEFAULT_SEGMENTS)
     acts = _actions(program)
     steps = [i for i, a in enumerate(acts) if a.op in _GEOM_OPS]
@@ -898,6 +986,9 @@ def cleanliness_report(program, target_mesh=None, *, min_feature=None, input_bod
     # volume of the solid and its overlap with the target, from the last-cover regions
     vol, inter = 0.0, 0.0
     for k, pr in P.prisms.items():
+        if late():
+            truncated = True
+            break
         if pr.mode == "add":
             R = P.last_cover(k)
             if not R.empty():
@@ -914,7 +1005,12 @@ def cleanliness_report(program, target_mesh=None, *, min_feature=None, input_bod
 
     redundant, tiny = [], []
     cur_vol, cur_inter, cum_sym = vol, inter, 0.0
+    judged = 0
     for i in sorted(steps, reverse=True):
+        if truncated or late():
+            truncated = True
+            break
+        judged += 1
         a = acts[i]
         pieces, sign = [], 1
         if a.op == "fillet":
@@ -979,15 +1075,17 @@ def cleanliness_report(program, target_mesh=None, *, min_feature=None, input_bod
             sliver.append(i)
 
     # result mesh: faces, bodies, sliver triangles
-    if result_mesh is not None:
+    mesh, mesh_source, bodies = None, None, 0
+    if truncated or late():
+        truncated = True
+    elif result_mesh is not None:
         mesh, mesh_source = result_mesh, "result_mesh"
         rm = _target_solid(mesh) if len(mesh.faces) else None
-        bodies = len(rm.decompose()) if rm is not None else (
-            len(mesh.split(only_watertight=False)) if len(mesh.faces) else 0)
+        bodies = len(rm.decompose()) if rm is not None else _edge_components(mesh)
     else:
         solid = _Program(acts, int(mesh_segments)).solid if int(mesh_segments) != seg else P.solid
         mesh_source = f"kernel_{int(mesh_segments)}"
-        mesh = manifold_to_trimesh(solid) if not solid.is_empty() else None
+        mesh = _solid_arrays(solid) if not solid.is_empty() else None
         bodies = len(solid.decompose()) if mesh is not None else 0
     near: list[list[int]] = []
     sliver_faces = 0
@@ -1006,9 +1104,11 @@ def cleanliness_report(program, target_mesh=None, *, min_feature=None, input_bod
             near = _near_coincident(_realized(faces, tri_n, tri_c, 1e-6), min_feature)
         sliver_faces = _sliver_faces(mesh, _round_axes([a for a in P.eff if a is not None]))
 
-    if input_bodies is None:
-        input_bodies = len(Tsolid.decompose()) if T is not None else 1
-    bodies_extra = max(0, bodies - int(input_bodies))
+    if T is not None:
+        target_bodies = len(Tsolid.decompose())
+    else:
+        target_bodies = 1 if input_bodies is None else int(input_bodies)
+    bodies_extra = max(0, bodies - target_bodies) if mesh is not None else 0
 
     n_params, n_shared, pmethod = _params_count([acts[i] for i in steps])
     untidy = sum(1 for i in steps for _k, v in _numeric_leaves(acts[i]) if _untidy(v))
@@ -1021,6 +1121,7 @@ def cleanliness_report(program, target_mesh=None, *, min_feature=None, input_bod
         "near_coincident": near,
         "bodies": int(bodies),
         "bodies_extra": int(bodies_extra),
+        "target_bodies": int(target_bodies),
         "sliver_faces": int(sliver_faces),
         "n_ops": len(steps),
         "n_params": int(n_params),
@@ -1034,7 +1135,9 @@ def cleanliness_report(program, target_mesh=None, *, min_feature=None, input_bod
         "volume_mm3": round(vol, 6),
         "iou": round(base_iou, 6) if T is not None else None,
         "dirt": int(dirt),
-        "clean": dirt == 0,
+        "clean": dirt == 0 and not truncated,
+        "truncated": bool(truncated),
+        "steps_judged": int(judged),
         "ms": round((time.perf_counter() - t0) * 1000.0, 3),
     }
 

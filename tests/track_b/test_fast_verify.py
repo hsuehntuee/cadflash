@@ -4,7 +4,7 @@ import numpy as np
 from cadflash.track_b import geom
 from cadflash.track_b.env import SketchToDxfEnv
 from cadflash.track_b.generator import generate
-from cadflash.track_b.metrics import ERROR_MAP_SIDE, LoopScorer, loop_metrics, open_end_fraction
+from cadflash.track_b.metrics import ERROR_MAP_SIDE, loop_metrics, open_end_fraction
 from cadflash.track_b.payload import decode_payload, encode_png, image_payload
 from cadflash.track_b.preprocess import preprocess
 
@@ -74,9 +74,10 @@ def test_open_end_fraction():
     assert open_end_fraction([geom.circle(0, 0, 3)], 1e-6) == 0.0
 
 
-def test_verify_step_is_fast():
-    """Generous bound (the benchmark reports the real median): verify must not encode the
-    error map with the slow shared encoder or re-render every entity each step."""
+def test_verify_step_is_fast(time_bound):
+    """Generous bound (the benchmark reports the real median), scaled by the machine's load:
+    verify must not encode the error map with the slow shared encoder or re-render every entity
+    each step."""
     import time
 
     s, env = _snapshot_entities()
@@ -87,7 +88,7 @@ def test_verify_step_is_fast():
         t = time.perf_counter()
         env.metrics()
         ts.append((time.perf_counter() - t) * 1000)
-    assert np.median(ts) < 25.0, ts
+    assert np.median(ts) < time_bound(25.0), (time_bound.scale, ts)
 
 
 def test_preprocess_fields_cover_the_ink():

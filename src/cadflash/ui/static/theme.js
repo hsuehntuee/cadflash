@@ -10,6 +10,9 @@ const PALETTES = {
     gridMinor: ["#ffffff", 0.045], gridMajor: ["#ffffff", 0.1], frame: ["#ffffff", 0.12],
     axisX: "#ff5f5f", axisY: "#5bd46c", axisZ: "#4f9dff",
     stroke: "#e8ebf0", node: "#ffb020", ghost: ["#3fc4e8", 0.85], inkFaint: ["#ffffff", 0.22], ok: ["#3ecf73", 0.45],
+    // residual kinds (contract K15); the same colours as the .kind-* classes of style.css
+    kindPrismatic: "#ffc233", kindCone: "#b38cff", kindCurved: "#3dd6c0", kindSmall: "#ff6fc8",
+    kindThin: "#9ad13b", kindExtraBody: "#3d8bff", kindUnknown: "#9aa3b0",
   },
   light: {
     bgTop: "#fdfdfe", bgBottom: "#e2e6ec",
@@ -19,6 +22,8 @@ const PALETTES = {
     gridMinor: ["#1b2230", 0.06], gridMajor: ["#1b2230", 0.13], frame: ["#1b2230", 0.18],
     axisX: "#d93b3b", axisY: "#2f9e44", axisZ: "#2f6fd6",
     stroke: "#1b2130", node: "#e08600", ghost: ["#0f9fc7", 0.85], inkFaint: ["#1b2130", 0.18], ok: ["#2f9e44", 0.35],
+    kindPrismatic: "#c98a00", kindCone: "#8e5bd9", kindCurved: "#0f9b8a", kindSmall: "#d6409f",
+    kindThin: "#5b8c00", kindExtraBody: "#2f7cf6", kindUnknown: "#6b7380",
   },
 };
 

@@ -5,6 +5,7 @@ Tests that need the real-mesh folder carry the ``real`` marker and skip when it 
 import csv
 import importlib.util
 import json
+import re
 import struct
 import subprocess
 import sys
@@ -157,6 +158,9 @@ def test_score_run_prefers_the_exact_self_report_and_flags_a_missing_model(br, t
     (tmp_path / "run" / "model.stl").unlink()
     row = br.score_run(inp, tmp_path / "run")
     assert row["error"] == "no model.stl" and "exact_iou" not in row
+    # rescoring a pruned folder (--no-run): the program's kernel mesh stands in for model.stl
+    row = br.score_run(inp, tmp_path / "run", rebuild_missing=True, surface_distance=False)
+    assert row["result_source"] == "kernel" and row["exact_iou"] == pytest.approx(6.0 / 6.3, abs=1e-6)
 
 
 def test_time_without_step_and_summary(br):
@@ -396,3 +400,198 @@ def test_make_results_copies_numbers_and_lists_what_is_missing(tmp_path):
     assert "| real_v0 dev | cadflash (M1 code) | 1/2 | 0.7400 | 2/2 | 1/2 | 2/2 | 7 ops | 666 (in-process) |" in text
     assert "3,456" in text and "Not measured yet" in text and "real_v0 dev, this tree" in text
     assert str(tmp_path) not in text and str(ROOT) not in text
+
+
+# ---------------------------------------------------------------- M3 columns (package A)
+
+def test_score_run_adds_residual_kinds_bodies_and_budget(br, tmp_path):
+    pytest.importorskip("manifold3d")
+    from cadflash.track_a.mesh_kernel import program_to_trimesh
+
+    prog = _box_program()
+    summary = {"exact_iou": 6.0 / 6.3, "bodies": {"n": 1, "converted": 1, "mode": "whole", "dropped_small": 0},
+               "budget": {"seconds": 20.0, "exhausted": True, "stage": "loop"},
+               "timings": {"loop_ms": 12.5, "snap_ms": 3.0, "note": "x"}}
+    _write_run(tmp_path / "run", prog, np.eye(3), summary)
+    inp = program_to_trimesh(_box_program(t=6.3))  # the program misses a 0.3 mm slab
+    row = br.score_run(inp, tmp_path / "run", surface_distance=False)
+    assert row["bodies"]["mode"] == "whole" and row["budget_exhausted"] is True and row["budget"]["stage"] == "loop"
+    assert row["stage_ms"] == {"loop_ms": 12.5, "snap_ms": 3.0}
+    assert row["residual_iou"] == pytest.approx(row["exact_iou"], abs=1e-6)
+    kinds = row["residual_kinds"]
+    assert len(kinds) == 1 and kinds[0]["sign"] == "missing" and kinds[0]["kind"] == "small_features"
+    assert row["residual_kind_volumes"]["small_features"] == pytest.approx(40 * 20 * 0.3, rel=1e-6)
+    assert row["largest_residual_kind"] == "small_features"
+    assert row["iou_without_kind"]["small_features"] == pytest.approx(1.0, abs=1e-9)
+    no = br.score_run(inp, tmp_path / "run", surface_distance=False, residual=False)
+    assert "residual_kinds" not in no
+
+
+def test_summary_counts_budget_memory_kinds_and_exports(br):
+    rows = [{"name": "a", "exact_iou": 0.96, "success": False, "budget_exhausted": True, "peak_mb": 300.0,
+             "bodies": {"n": 2}, "residual_kind_volumes": {"prismatic": 30.0, "cone": 1.0},
+             "residual_target_volume_mm3": 1000.0, "largest_residual_kind": "prismatic",
+             "iou_without_kind": {"prismatic": 0.99, "cone": 0.961}, "step_rel_err": 1e-9, "step_ok": True,
+             "scad_rel_err": 1e-6, "scad_ok": True},
+            {"name": "b", "exact_iou": 0.99, "success": True, "budget_exhausted": False, "peak_mb": 500.0,
+             "residual_kind_volumes": {"curved": 5.0}, "residual_target_volume_mm3": 500.0,
+             "largest_residual_kind": "curved", "iou_without_kind": {"curved": 1.0}},
+            {"name": "c", "status": "crashed"}]
+    s = br.summarize(rows)
+    assert s["budget_exhausted"] == 1 and s["budget_reported"] == 2
+    assert s["median_peak_mb"] == 400.0 and s["max_peak_mb"] == 500.0 and s["multi_body_files"] == 1
+    assert s["residual_kind_volume_mm3"]["prismatic"] == 30.0 and s["residual_kind_volume_mm3"]["curved"] == 5.0
+    assert s["residual_kind_frac_sum"]["prismatic"] == pytest.approx(0.03)
+    assert s["residual_kind_share"]["prismatic"] == pytest.approx(30 / 36, abs=1e-4)
+    assert s["residual_kind_largest_files"] == {**{k: 0 for k in s["residual_kind_largest_files"]},
+                                                "prismatic": 1, "curved": 1}
+    assert s["residual_kind_lifts_failing"]["prismatic"] == 1 and s["residual_kind_lifts_failing"]["cone"] == 0
+    assert s["residual_failing_files"] == 1
+    assert s["step_checked"] == 1 and s["step_ok"] == 1 and s["scad_max_rel_err"] == 1e-6
+
+
+def test_reference_json_check(br, tmp_path):
+    ref = tmp_path / "ref.json"
+    ref.write_text(json.dumps({"rows": [{"name": "a", "exact_iou": 0.95}, {"name": "b", "exact_iou": 0.99}]}))
+    c = br.reference_json_check([{"name": "a", "exact_iou": 0.9515}, {"name": "b", "exact_iou": 0.985},
+                                 {"name": "z", "exact_iou": 0.5}], ref)
+    assert c["n"] == 2 and c["within"] == 1 and c["outside"] == ["b"] and c["max_diff"] == pytest.approx(0.005)
+
+
+def test_rss_sampler_reports_the_peak_of_a_block():
+    pytest.importorskip("psutil")
+    w = _load("_worker")
+    with w.RssSampler(period=0.005) as s:
+        big = np.ones(40_000_000 // 8)  # 40 MB held while the block runs
+        import time
+
+        time.sleep(0.05)
+        del big
+    cols = s.columns()
+    assert cols["peak_mb"] >= cols["rss_before_mb"] + 30.0
+    assert cols["process_peak_mb"] >= cols["peak_mb"] - 1.0
+
+
+def test_check_exports_on_a_written_run(tmp_path):
+    pytest.importorskip("manifold3d")
+    ce = _load("check_exports")
+    prog = _box_program(hole_r=3.0)
+    _write_run(tmp_path / "run", prog, np.eye(3), {})
+    row = ce.check_run(tmp_path / "run", tmp_path / "work")
+    assert row["kernel_volume_mm3"] == pytest.approx(40 * 20 * 6 - np.pi * 9 * 6, rel=2e-3)
+    if importlib.util.find_spec("cadquery") is not None:
+        assert row["step_rel_err"] <= ce.STEP_REL_TOL and row["step_solids"] == 1 and row["step_ok"]
+    else:
+        assert row["step_rel_err"] is None and "cadquery" in row["step_note"]
+    from cadflash.track_a.export import find_openscad
+
+    if find_openscad() is not None:
+        assert row["scad_rel_err"] <= ce.SCAD_REL_TOL and row["scad_ok"]
+    assert ce.summarize([row])["n"] == 1
+    assert ce.check_run(tmp_path / "nothing", tmp_path / "work") == {"name": "nothing", "note": "no program"}
+
+
+def test_export_check_edge_counts_tell_holes_from_touching_pieces():
+    ce = _load("check_exports")
+    tet = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]])
+    assert ce.edge_counts(tet) == {"scad_open_edges": 0, "scad_shared_edges": 0}
+    assert ce.edge_counts(tet[:3]) == {"scad_open_edges": 3, "scad_shared_edges": 0}
+    # a second tetrahedron sharing the edge 0-1 only: closed, but that edge has four triangles
+    other = np.array([[0, 5, 4], [0, 1, 5], [1, 4, 5], [0, 4, 1]])
+    assert ce.edge_counts(np.vstack([tet, other])) == {"scad_open_edges": 0, "scad_shared_edges": 1}
+
+
+def test_bench_real_help_lists_the_m3_flags():
+    p = subprocess.run([sys.executable, str(BENCH / "bench_real.py"), "--help"], capture_output=True, text=True,
+                       timeout=120)
+    assert p.returncode == 0
+    for flag in ("--check-exports", "--reference-json", "--no-residual-kinds"):
+        assert flag in p.stdout
+
+
+NETWORK = ("urllib", "requests", "http.client", "socket", "httpx", "aiohttp", "ftplib", "webbrowser")
+
+
+def test_select_real_runs_its_self_test_and_has_no_network_call():
+    text = (BENCH / "select_real.py").read_text(encoding="utf-8")
+    for mod in NETWORK:
+        assert not re.search(rf"^\s*(import|from)\s+{re.escape(mod)}\b", text, re.MULTILINE), mod
+    assert "urlopen" not in text and "http://" not in text and "https://" not in text
+    p = subprocess.run([sys.executable, str(BENCH / "select_real.py"), "--self-test"], capture_output=True, text=True,
+                       timeout=600)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "self-test: ok" in p.stdout
+
+
+def test_select_real_rule_on_a_small_table(tmp_path):
+    sr = _load("select_real")
+    rows = [{"file_id": "1", "license": "CC0", "num_components": 1, "num_faces": 500, "bbox_x": 10, "bbox_y": 10,
+             "bbox_z": 10, "axis_wall_share": 0.95},
+            {"file_id": "2", "license": "CC BY-NC", "num_components": 1, "num_faces": 500, "axis_wall_share": 1.0},
+            {"file_id": "3", "license": "CC BY", "num_components": 9, "num_faces": 500, "axis_wall_share": 1.0},
+            {"file_id": "4", "license": "CC BY", "num_components": 2, "num_faces": 50, "axis_wall_share": 1.0},
+            {"file_id": "5", "license": "CC BY-SA", "num_components": 2, "num_faces": 500, "bbox_x": 1, "bbox_y": 50,
+             "bbox_z": 50, "axis_wall_share": 1.0},
+            {"file_id": "6", "license": "Public Domain", "num_components": 3, "num_faces": 500, "axis_share": 0.5,
+             "wall_share": 0.3},
+            {"file_id": "thingi_7", "license": "CC0", "num_components": 1, "num_faces": 500, "axis_wall_share": 1.0}]
+    res = sr.select(rows, n=10, exclude={"7"})
+    assert [r["id"] for r in res["selected"]] == ["1"]
+    assert res["funnel"] == {"table": 7, "with_id": 7, "licence": 6, "bodies": 5, "triangles": 4, "aspect": 3,
+                             "not_in_real_v0": 2, "axis_wall_share": 1, "share_pending": 0, "selected": 1}
+    table = tmp_path / "t.csv"
+    with open(table, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=sorted({k for r in rows for k in r}))
+        w.writeheader()
+        w.writerows(rows)
+    assert len(sr.read_table(table)) == 7
+
+
+def test_mesh2cad_runner_drops_large_outputs_and_knows_all_40(tmp_path):
+    spec = importlib.util.spec_from_file_location("run_mesh2cad", BENCH / "baselines" / "run_mesh2cad.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    (tmp_path / "model.step").write_bytes(b"x" * 100)
+    (tmp_path / "model.py").write_bytes(b"y" * 10)
+    (tmp_path / "result.json").write_text("{}")
+    assert mod.drop_outputs(tmp_path) == 110
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["result.json"]
+    p = subprocess.run([sys.executable, str(BENCH / "baselines" / "run_mesh2cad.py"), "--help"], capture_output=True,
+                       text=True, timeout=120)
+    assert "{dev,all}" in p.stdout and "--keep-outputs" in p.stdout
+
+
+def test_make_results_m3_sections(tmp_path):
+    spec = importlib.util.spec_from_file_location("make_results", ROOT / "tools" / "make_results.py")
+    mr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mr)
+    rows = [{"name": "thingi_1", "exact_iou": 0.95, "success": False, "peak_mb": 400.0,
+             "residual_kind_volumes": {"prismatic": 20.0, "cone": 5.0}, "residual_target_volume_mm3": 1000.0,
+             "largest_residual_kind": "prismatic", "step_rel_err": 1e-10, "step_solids": 1, "step_valid": True,
+             "scad_rel_err": 2e-7, "scad_watertight": True}]
+    summ = {"n": 1, "success": 0, "clean_success": 0, "median_exact_iou": 0.95, "budget_exhausted": 1,
+            "budget_reported": 1, "median_time_ms": 2000.0, "p90_time_ms": 2000.0, "max_time_ms": 2000.0,
+            "median_peak_mb": 400.0, "max_peak_mb": 400.0, "residual_kind_largest_files": {"prismatic": 1},
+            "residual_kind_lifts_failing": {"prismatic": 1}, "residual_failing_files": 1}
+    _write(tmp_path / "m3_A_real_dev.json", {"date": "2026-12-10", "rows": rows, "summary": summ,
+                                            "summary_by_split": {"dev": summ}})
+    m2c = [{"name": f"thingi_{i}", "split": "dev" if i < 23 else "test", "status": "ok", "volume_iou": 0.99,
+            "iou_method": "exact", "wall_ms": 1000.0 * i, "script_ok": i % 2 == 0, "bodies": 1} for i in range(40)]
+    _write(tmp_path / "mesh2cad_real_v0_all.json", {"version": "0.40.0", "rows": m2c, "summary": {
+        "n": 40, "step_ok": 40, "success": 40, "median_volume_iou": 0.99, "median_wall_ms": 19500.0, "script_ok": 20},
+        "summary_by_split": {"dev": {"n": 23}, "test": {"n": 17}}})
+    _write(tmp_path / "a_mesh_v2.json", {"rows": [], "summary": {"multi": {
+        "n": 48, "success": 45, "converged_below_success": 0, "median_primary_iou": 0.98}}})
+    out = tmp_path / "out.md"
+    assert mr.main(["--bench", str(tmp_path), "--out", str(out)]) == 0
+    text = out.read_text(encoding="utf-8")
+    assert "## Residual volume by kind (contract K15)" in text
+    assert "| `thingi_1` | 0.9500 | no | 20.0 | 5.0 | - | - | - | - | - | 2.50 | prismatic |" in text
+    assert "| **share of the residual volume** |  |  | 80.0% | 20.0% |" in text
+    assert "| real_v0 dev | M3 tree | 0/1 | 0/1 | 0.9500 | 1/1 | 2,000 | 2,000 | 2,000 | 400 | 400 |" in text
+    assert sum(1 for i in range(40) if f"| `thingi_{i}` |" in text.split("## mesh2cad on all 40")[1]) == 40
+    assert "| a_mesh_v2 multi | this tree | 45/48 | 0 | 0.9800 |" in text
+    assert "<!-- numbers:start" in text and "success 40/40" in text
+    assert "max 1.0e-10" in text
+    # still runs with nothing there
+    assert mr.main(["--bench", str(tmp_path / "empty"), "--out", str(tmp_path / "e.md")]) == 0

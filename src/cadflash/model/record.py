@@ -32,8 +32,6 @@ import math
 import time
 from dataclasses import dataclass, field
 
-import numpy as np
-
 __all__ = ["RecordingPolicy", "EpisodeRecord", "DecisionRecord", "run_episode", "policy_accepts",
            "obs_summary", "action_key"]
 

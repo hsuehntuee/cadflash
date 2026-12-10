@@ -122,15 +122,16 @@ def test_speed_on_a_20k_triangle_mesh():
     extract_hints(mesh)  # warm-up
     ts = []
     for _ in range(5):
-        t = time.perf_counter()
+        t = time.process_time()  # CPU time of this process: other processes' load does not count
         h = extract_hints(mesh)
-        ts.append((time.perf_counter() - t) * 1000)
+        ts.append((time.process_time() - t) * 1000)
     assert len([c for c in h["cylinders"] if c["concave"]]) == 8
     # brief: under 30 ms on a 20k-triangle mesh. M1 measured 22-26 ms on these 26,880 triangles
     # (docs/results/m1-A-search.md); the M2 noise estimate, walls and refits raised that. Measured
     # on the reference laptop in M2: 47-49 ms standalone (about 35 ms per 20k triangles), and
     # 84-93 ms on the same build while other processes held the CPU near 50%. The guard allows
-    # 3x the brief so that background load does not fail it; a 2.5x regression still does.
+    # 3x the brief so that background load does not fail it; a 2.5x regression still does. M3:
+    # timed in CPU time (``process_time``), since builders share the machine.
     assert min(ts) < 3 * 30.0 * len(mesh.faces) / 20_000, ts
 
 
@@ -187,3 +188,31 @@ def test_noisy_hints_speed():
         extract_hints(m)
         ts.append((time.perf_counter() - t) * 1000)
     assert min(ts) < 4 * 40.0 * len(m.faces) / 18_880, ts
+
+
+def test_section_loops_are_oriented_closed_and_exact():
+    """M3: the plane section of a mesh, per loop, counter-clockwise around material and clockwise
+    around a hole, in the plane coordinates of ``PLANE_AXES``."""
+    pytest.importorskip("manifold3d")
+    import meshparts
+
+    from cadflash.track_a.mesh_hints import section_loops
+
+    mesh = meshparts.build("bracket")  # 80 x 50 x 6 plate, four r=3 holes, rib x 37..43 up to z 36
+    loops = section_loops(mesh, 2, 3.0)
+
+    def area(L):
+        return 0.5 * float(np.sum(L[:, 0] * np.roll(L[:, 1], -1) - np.roll(L[:, 0], -1) * L[:, 1]))
+
+    areas = sorted(area(L) for L in loops)
+    assert len(loops) == 5
+    assert areas[-1] == pytest.approx(80 * 50, rel=1e-6)
+    assert all(a < 0 and abs(a) == pytest.approx(np.pi * 9, rel=0.01) for a in areas[:4])
+    rib = section_loops(mesh, 2, 20.0)  # above the plate: the rib with the r=8 hole's chord removed
+    assert len(rib) >= 1 and all(area(L) > 0 for L in rib)
+    yz = section_loops(mesh, 0, 40.0)  # x = 40 cuts the rib: profile on YZ (u = y, v = z)
+    u = np.concatenate([L[:, 0] for L in yz])
+    v = np.concatenate([L[:, 1] for L in yz])
+    assert u.min() == pytest.approx(0.0, abs=1e-6) and u.max() == pytest.approx(50.0, abs=1e-6)
+    assert v.min() == pytest.approx(0.0, abs=1e-6) and v.max() == pytest.approx(36.0, abs=1e-6)
+    assert section_loops(mesh, 2, 500.0) == []

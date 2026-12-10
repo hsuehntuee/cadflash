@@ -157,3 +157,49 @@ def test_m1_export_signature_fallback(run_dir, tmp_path, monkeypatch):
     assert (tmp_path / "m1" / "params.json").is_file()  # written by the command when export does not
     prog = json.loads((tmp_path / "m1" / "program.json").read_text(encoding="utf-8"))
     assert prog[0]["params"]["z1"] == 7.0
+
+
+# ---------------------------------------------------------------- several disjoint bodies (decision 0038)
+
+TWO_BODIES = [
+    Action("extrude", {"plane": "XY", "profile": {"type": "rect", "cx": 0.0, "cy": 0.0, "w": 30.0, "h": 20.0},
+                       "z0": 0.0, "z1": 4.0, "mode": "add"}),
+    Action("extrude", {"plane": "XY", "profile": {"type": "rect", "cx": 50.0, "cy": 0.0, "w": 20.0, "h": 20.0},
+                       "z0": 0.0, "z1": 6.0, "mode": "add"}),
+    Action("hole", {"plane": "XY", "cx": 50.0, "cy": 0.0, "r": 3.0}),
+]
+
+
+def test_edit_two_disjoint_bodies(tmp_path, capsys):
+    """``cadflash edit --list`` and ``--set`` on a program whose solid is two separate bodies: the
+    table lists both bodies' parameters, a set changes one of them, and the exported solid still
+    has two bodies."""
+    mk = pytest.importorskip("cadflash.track_a.mesh_kernel")
+    if not mk.HAVE_MANIFOLD:  # pragma: no cover
+        pytest.skip("manifold3d is not installed")
+    trimesh = pytest.importorskip("trimesh")
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "program.json").write_text(program_to_json(TWO_BODIES), encoding="utf-8")
+    assert len(mk.program_to_manifold(TWO_BODIES).decompose()) == 2
+    code, out, err = call(["edit", str(run), "--list"], capsys)
+    assert code == 0, err
+    table = build_param_table(TWO_BODIES)
+    names = [p["name"] for p in table["params"]]
+    assert all(n in out for n in names)
+    # the second body's height: the parameter that sets step 1's z1
+    ref = next(r for r in table["refs"] if r["step"] == 1 and r["path"] == ["z1"])
+    of_step0 = {u[0] for x in table["refs"] if x["step"] == 0 for u in x["terms"]}
+    name = next(t[0] for t in ref["terms"] if t[0] not in of_step0)
+    out2 = tmp_path / "edited"
+    code, out, err = call(["edit", str(run), "--set", f"{name}=9", "-o", str(out2), "--no-step"], capsys)
+    assert code == 0, err
+    edited = json.loads((out2 / "program.json").read_text(encoding="utf-8"))
+    edited = [Action.from_dict(a) for a in (edited["program"] if isinstance(edited, dict) else edited)]
+    assert edited[1].params["z1"] == pytest.approx(9.0)
+    assert edited[0].params["z1"] == pytest.approx(4.0)  # the other body is untouched
+    solid = mk.program_to_manifold(edited)
+    assert len(solid.decompose()) == 2
+    stl = trimesh.load(str(out2 / "model.stl"), force="mesh")
+    assert len(mk.mesh_to_manifold(stl).decompose()) == 2
+    assert float(stl.volume) == pytest.approx(float(solid.volume()), rel=1e-3)

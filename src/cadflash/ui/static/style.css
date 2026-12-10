@@ -5,6 +5,8 @@
   --accent: #e08600; --accent-soft: rgba(224, 134, 0, .14);
   --miss: #e5484d; --extra: #2f7cf6; --part: #a9b4c2; --ok: #2f9e44;
   --t-observe: #0f9fc7; --t-decide: #e08600; --t-exec: #2f9e44; --t-verify: #8b5cf6;
+  --k-prismatic: #c98a00; --k-cone: #8e5bd9; --k-curved: #0f9b8a; --k-small: #d6409f; --k-thin: #5b8c00;
+  --k-extra-body: #2f7cf6; --k-unknown: #6b7380;
   --shadow: 0 1px 2px rgba(16, 24, 40, .06), 0 1px 3px rgba(16, 24, 40, .08);
   --mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -17,6 +19,8 @@
     --accent: #ffb020; --accent-soft: rgba(255, 176, 32, .13);
     --miss: #ff4d5a; --extra: #3d8bff; --part: #c5ced9; --ok: #3ecf73;
     --t-observe: #3fc4e8; --t-decide: #ffb020; --t-exec: #3ecf73; --t-verify: #a78bfa;
+  --k-prismatic: #ffc233; --k-cone: #b38cff; --k-curved: #3dd6c0; --k-small: #ff6fc8; --k-thin: #9ad13b;
+  --k-extra-body: #3d8bff; --k-unknown: #9aa3b0;
     --shadow: 0 1px 2px rgba(0, 0, 0, .4);
     color-scheme: dark;
   }
@@ -27,6 +31,8 @@
   --accent: #ffb020; --accent-soft: rgba(255, 176, 32, .13);
   --miss: #ff4d5a; --extra: #3d8bff; --part: #c5ced9; --ok: #3ecf73;
   --t-observe: #3fc4e8; --t-decide: #ffb020; --t-exec: #3ecf73; --t-verify: #a78bfa;
+  --k-prismatic: #ffc233; --k-cone: #b38cff; --k-curved: #3dd6c0; --k-small: #ff6fc8; --k-thin: #9ad13b;
+  --k-extra-body: #3d8bff; --k-unknown: #9aa3b0;
   --shadow: 0 1px 2px rgba(0, 0, 0, .4);
   color-scheme: dark;
 }
@@ -54,6 +60,7 @@ body.server .local-only { display: none !important; }
   padding: 1px 8px; border-radius: 999px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .chip.status.converged { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, var(--line)); }
 .chip.status.failed { color: var(--miss); border-color: color-mix(in srgb, var(--miss) 40%, var(--line)); }
+.chip.status.partial { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
 .actions { display: flex; gap: 8px; }
 .btn { display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: 12.5px; color: var(--fg);
   background: var(--panel-2); border: 1px solid var(--line-2); padding: 5px 12px; border-radius: 7px; cursor: pointer;
@@ -236,6 +243,22 @@ body.server .local-only { display: none !important; }
 .result .clean-line.ok { color: var(--ok); } .result .clean-line.bad { color: var(--miss); }
 .result .rlist { margin: 2px 0 4px; padding-left: 16px; font-size: 11.5px; color: var(--dim); }
 .result .rlist .sw { margin-right: 5px; vertical-align: -1px; }
+.result .st.partial { color: var(--accent); }
+.result .notice { margin: 2px 0 6px; padding: 5px 8px; border-radius: 6px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: var(--accent-soft); color: var(--fg); font-size: 11.5px; line-height: 1.45; }
+.result .notice::before { content: "⏱ "; }
+.result .rlist li.left { color: var(--faint); }
+.result .kinds { display: flex; flex-wrap: wrap; gap: 2px 10px; margin: 1px 0 2px; font-size: 11.5px; color: var(--dim); }
+.result .kinds .sw, .result .rlist .sw.kind { margin-right: 4px; vertical-align: -1px; }
+.sw.kind-prismatic { background: var(--k-prismatic); } .sw.kind-cone { background: var(--k-cone); }
+.sw.kind-curved { background: var(--k-curved); } .sw.kind-small_features { background: var(--k-small); }
+.sw.kind-thin_wall { background: var(--k-thin); } .sw.kind-extra_body { background: var(--k-extra-body); }
+.sw.kind-unknown { background: var(--k-unknown); }
+.result .sign { color: var(--faint); }
+.prow .unlink { margin-left: 4px; font: inherit; font-size: 10.5px; color: var(--dim); background: none; border: 1px solid var(--line-2);
+  border-radius: 5px; padding: 0 5px; cursor: pointer; }
+.prow .unlink:hover { color: var(--fg); border-color: var(--accent); }
+.prow .unlink:disabled { opacity: .5; cursor: progress; }
 
 /* ---------------------------------------------------------------- transport */
 .transport { display: flex; align-items: center; gap: 14px; padding: 9px 16px; border-top: 1px solid var(--line);

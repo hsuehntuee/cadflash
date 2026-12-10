@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cadflash"
-version = "0.2.0.dev0"
+version = "0.3.0.dev0"
 description = "Rebuild editable CAD step by step with a small, fast, local decision model, and watch every decision."
 readme = "README.md"
 license = "Apache-2.0"
@@ -14,24 +14,29 @@ authors = [{ name = "cadflash contributors" }]
 keywords = ["cad", "mesh", "stl", "step", "cadquery", "dxf", "reverse-engineering", "voxel", "tool-use"]
 classifiers = [
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
   "Operating System :: OS Independent",
   "Topic :: Scientific/Engineering",
 ]
+# Upper bounds on the majors known to break the tree (decision 0036); a bound is raised only after
+# the suite has passed on the new major. The exact tested set is constraints/tested.txt.
 dependencies = [
-  "numpy",
+  "numpy>=1.26,<3",
   "scipy",
-  "trimesh",
+  "trimesh>=4.4,<5",
   "fastapi",
   "uvicorn",
 ]
 
 [project.optional-dependencies]
-sketch = ["opencv-python-headless>=4.9", "ezdxf>=1.3"]
-mesh = ["manifold3d>=2.5"]
-cad = ["cadquery>=2.5"]
+sketch = ["opencv-python-headless>=4.9,<5", "ezdxf>=1.3,<2"]
+mesh = ["manifold3d>=3.0,<4"]
+cad = ["cadquery>=2.5,<3"]
 model = ["torch>=2.2"]
 browser-test = ["playwright"]
-dev = ["pytest", "ruff"]
+dev = ["pytest", "ruff", "httpx"]
 all = ["cadflash[sketch,mesh,cad,model]"]
 
 [project.scripts]
@@ -45,15 +50,34 @@ artifacts = ["src/cadflash/ui/static/*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-addopts = "-ra --import-mode=importlib"
+# plain `pytest -q` deselects the tests marked slow (tests/slow_tests.txt, applied by
+# tests/conftest.py); `pytest -q -m "slow or not slow"` runs everything (CI does)
+addopts = '-ra --import-mode=importlib -m "not slow"'
 markers = [
   "cad: needs CadQuery (STEP export and model.py execution)",
   "scad: needs the OpenSCAD binary (CADFLASH_OPENSCAD, PATH or a standard install location)",
   "browser: drives the viewer in an installed Chrome or Edge through Playwright",
   "real: needs the real-mesh folder (CADFLASH_REAL_STL); never run in CI",
-  "slow: takes more than a few seconds",
+  "slow: takes more than a few seconds; deselected by plain pytest -q (listed in tests/slow_tests.txt)",
 ]
 
 [tool.ruff]
 line-length = 120
 target-version = "py310"
+
+[tool.ruff.lint]
+# written out so that a new ruff release cannot change what the lint job checks (decision 0036);
+# rules are added one at a time, each with the tree already clean
+select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+# Temporary (M3). Selecting E7 explicitly brings in findings that the ruff 0.17.6 default set of
+# the first CI run did not check (it reported no E7 finding): `;` between statements (E702) and
+# the names l / I (E741) in files of other packages. Each line goes once its file is fixed; the
+# requested edits are in docs/results/m3-F-release.md. `python tools/lint_local.py
+# --no-per-file-ignores src` lists what these lines hide.
+"src/cadflash/track_a/fitting.py" = ["E702"]
+"src/cadflash/track_a/generator.py" = ["E741"]
+"src/cadflash/track_a/mesh_kernel.py" = ["E741"]
+"src/cadflash/track_a/search_policy.py" = ["E741"]
+"src/cadflash/track_a/simplify.py" = ["E741"]

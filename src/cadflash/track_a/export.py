@@ -21,7 +21,8 @@ from ..core.dsl import program_to_json
 from .codegen_cq import program_to_cadquery
 from .codegen_scad import program_to_openscad
 
-__all__ = ["export_program", "export_step", "run_cadquery_script", "exact_mesh", "write_stl", "find_openscad"]
+__all__ = ["export_program", "export_step", "run_cadquery_script", "exact_mesh", "write_stl", "find_openscad",
+           "separate_touching", "weld_short_edges"]
 
 
 def find_openscad() -> str | None:
@@ -88,22 +89,244 @@ def write_stl(path, vertices, faces) -> int:
     return len(f)
 
 
-def separate_touching(vertices, faces, eps: float | None = None):
-    """Move apart vertices that the kernel keeps separate but that sit at the same float32
-    position (pieces that touch along an edge or at a point). An STL reader merges vertices by
-    position, which would join such pieces into a non-manifold edge that readers (manifold3d
-    included) misread: on ``thingi_40631`` the read-back solid was 10% too large. Each copy moves
-    ``eps`` mm (default ``max(1e-3, 1e-5 * max|coordinate|)``, far above float32 resolution)
-    towards the mean of its neighbours, i.e. into its own piece. Returns ``(vertices, moved)``."""
+def _weld_tolerance(v: np.ndarray) -> float:
+    """Distance under which STL readers may merge two vertices: trimesh merges within 1e-8 mm,
+    other readers at float32 resolution (about 6e-8 of the coordinate)."""
+    return max(1e-6, 1e-7 * float(np.abs(v).max())) if len(v) else 1e-6
+
+
+def _near_groups(v: np.ndarray, tol: float) -> np.ndarray:
+    """Labels of vertices joined when they lie within ``tol / 2`` of each other along every axis
+    (cells of size ``tol`` on the 8 grids offset by 0 or half a cell per axis), plus any equal
+    float32 positions. Plain numpy: no scipy import on a cold command."""
+    from .labels import graph_components
+
+    n = len(v)
+    a_parts, b_parts = [], []
+    keys = [v.astype(np.float32).view(np.uint32).astype(np.int64)]
+    base = v / tol
+    for off in range(8):
+        shift = np.array([(off >> k) & 1 for k in range(3)], dtype=np.float64) * 0.5
+        keys.append(np.floor(base + shift).astype(np.int64))
+    for key in keys:  # rows with equal keys: neighbours in lexicographic order are joined
+        order = np.lexsort((key[:, 2], key[:, 1], key[:, 0]))
+        ks = key[order]
+        same = np.flatnonzero(np.all(ks[1:] == ks[:-1], axis=1))
+        if len(same):
+            a_parts.append(order[same])
+            b_parts.append(order[same + 1])
+    if not a_parts:
+        return np.arange(n)
+    return graph_components(n, np.concatenate(a_parts), np.concatenate(b_parts))[1]
+
+
+def _open_vertices(f: np.ndarray) -> np.ndarray:
+    """Vertices on directed edges that occur more than once or whose reverse does not occur once
+    (empty for a closed oriented 2-manifold by index)."""
+    d = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+    n = int(f.max()) + 1
+    fwd = d[:, 0] * n + d[:, 1]
+    u, c = np.unique(fwd, return_counts=True)
+    rev = d[:, 1] * n + d[:, 0]
+    pos = np.searchsorted(u, rev)
+    pos = np.minimum(pos, len(u) - 1)
+    ok_rev = (u[pos] == rev) & (c[pos] == 1)
+    ok_fwd = c[np.searchsorted(u, fwd)] == 1
+    bad = ~(ok_rev & ok_fwd)
+    return np.unique(d[bad].reshape(-1))
+
+
+def _closed_oriented(f: np.ndarray) -> bool:
+    """Every directed edge occurs once and its reverse occurs once: a closed oriented 2-manifold
+    by index."""
+    d = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+    n = int(f.max()) + 1
+    fwd = d[:, 0] * n + d[:, 1]
+    rev = d[:, 1] * n + d[:, 0]
+    if len(np.unique(fwd)) != len(fwd):
+        return False
+    return bool(np.array_equal(np.sort(fwd), np.sort(rev)))
+
+
+_WELD_ROUNDS = 16  # rounds of the weld that leave out the groups at broken edges
+
+
+def _collapse(f: np.ndarray, label: np.ndarray) -> np.ndarray | None:
+    """Faces with every vertex replaced by its group's label, degenerate ones dropped; ``None``
+    when nothing would be left."""
+    g = label[f]
+    nf = g[(g[:, 0] != g[:, 1]) & (g[:, 1] != g[:, 2]) & (g[:, 2] != g[:, 0])]
+    return nf if len(nf) else None
+
+
+def _drop_slivers(v: np.ndarray, f: np.ndarray, tol: float) -> np.ndarray:
+    """Faces of ``f`` without its closed pieces that are thinner than ``tol`` on average
+    (|volume| <= tol * area / 2): manifold3d can leave pieces of zero volume (two triangles fans
+    about 1e-9 mm apart) where a cut grazes a face; no reader can keep them closed and they hold
+    no volume. Nothing is dropped when every piece is such a sliver."""
+    from .labels import graph_components
+
+    n, label = graph_components(len(v), np.concatenate([f[:, 0], f[:, 1]]), np.concatenate([f[:, 1], f[:, 2]]))
+    if n < 2:
+        return f
+    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    cr = np.cross(b - a, c - a)
+    tl = label[f[:, 0]]
+    vol = np.abs(np.bincount(tl, weights=np.einsum("ij,ij->i", a, np.cross(b, c)), minlength=n)) / 6.0
+    area = np.bincount(tl, weights=np.linalg.norm(cr, axis=1), minlength=n) / 2.0
+    thin = vol <= 0.5 * tol * area
+    present = np.bincount(tl, minlength=n) > 0
+    if not np.any(thin & present) or np.all(thin | ~present):
+        return f
+    return f[~thin[tl]]
+
+
+def _caps(v: np.ndarray, f: np.ndarray, tol: float):
+    """``(face, k)`` of the cap triangles: corner ``k`` lies within ``tol`` of the opposite edge
+    and projects inside it."""
+    out = []
+    for k in range(3):
+        a, b, c = v[f[:, (k + 1) % 3]], v[f[:, (k + 2) % 3]], v[f[:, k]]
+        ab = b - a
+        ll = np.einsum("ij,ij->i", ab, ab)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t = np.einsum("ij,ij->i", c - a, ab) / ll
+            h = np.linalg.norm(np.cross(ab, c - a), axis=1) / np.sqrt(ll)
+        hit = np.flatnonzero((ll > 0) & (h < tol) & (t > 0) & (t < 1))
+        out += [(int(i), k) for i in hit]
+    return out
+
+
+def _flip_caps(v: np.ndarray, f: np.ndarray, tol: float, passes: int = 8) -> np.ndarray:
+    """Remove cap triangles of a closed oriented mesh by edge flips: cap ``(c, a, b)`` with ``c``
+    on edge ``ab`` and its neighbour ``(b, a, d)`` become ``(c, a, d)`` and ``(c, d, b)`` (the
+    shape moves by less than ``tol``). A flip that would create an existing edge or a new cap is
+    skipped."""
+    f = f.copy()
+    for _ in range(passes):
+        caps = _caps(v, f, tol)
+        if not caps:
+            break
+        owner = {}
+        for i, tri in enumerate(f.tolist()):
+            for k in range(3):
+                owner[(tri[k], tri[(k + 1) % 3])] = i
+        done = set()
+        flipped = 0
+        for i, k in caps:
+            if i in done:
+                continue
+            c, a, b = int(f[i, k]), int(f[i, (k + 1) % 3]), int(f[i, (k + 2) % 3])
+            j = owner.get((b, a))
+            if j is None or j in done:
+                continue
+            d = [x for x in f[j].tolist() if x not in (a, b)]
+            if len(d) != 1 or d[0] == c or (c, d[0]) in owner or (d[0], c) in owner:
+                continue
+            d = d[0]
+            new = np.array([[c, a, d], [c, d, b]], dtype=np.int64)
+            if _caps(v, new, tol) or np.any(np.linalg.norm(np.cross(v[new[:, 1]] - v[new[:, 0]],
+                                                                    v[new[:, 2]] - v[new[:, 0]]), axis=1) <= 0):
+                continue
+            f[i], f[j] = new
+            for tri, idx in ((new[0], i), (new[1], j)):
+                for m in range(3):
+                    owner[(int(tri[m]), int(tri[(m + 1) % 3]))] = idx
+            for key in ((a, b), (b, a)):
+                owner.pop(key, None)
+            done.update((i, j))
+            flipped += 1
+        if not flipped:
+            break
+    return f
+
+
+def weld_short_edges(vertices, faces, tol: float | None = None):
+    """Collapse the edges of a closed mesh that are shorter than ``tol`` (default: the reader
+    merge distance of :func:`_weld_tolerance`). manifold3d leaves edges of about 1e-9 mm where an
+    intersection lands next to an existing vertex; an STL reader that merges vertices within a
+    tolerance (trimesh: 1e-8 mm) collapses them itself, but without removing the zero-area
+    triangles, so its mesh is no longer watertight. Collapsing them here keeps the written mesh
+    closed for every reader; the surface moves by less than ``tol``.
+
+    Each group of vertices joined by short edges goes to its lowest index. All groups are
+    collapsed together; where that breaks the closed oriented 2-manifold (index) structure, the
+    groups at the broken edges are left as they are and the rest is collapsed again.
+    Closed pieces thinner than ``tol`` (zero-volume slivers, :func:`_drop_slivers`) are removed
+    first. Last, cap triangles (a vertex within ``tol`` of the opposite edge, which float32
+    coordinates turn into zero-area triangles) are removed by flipping that edge
+    (:func:`_flip_caps`): manifold3d re-triangulates zero-area triangles when it reads a mesh and
+    can change the solid doing so (+0.5% volume on one real result). A mesh that is not closed and
+    oriented to begin with is returned unchanged. Returns
+    ``(vertices, faces, collapsed)``; ``collapsed`` counts the vertices removed."""
+    v = np.asarray(vertices, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+    if len(f) == 0:
+        return v, f, 0
+    tol = _weld_tolerance(v) if tol is None else float(tol)
+    if not _closed_oriented(f):
+        return v, f, 0
+    from .labels import graph_components
+
+    f = _drop_slivers(v, f, tol)
+    e = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+    short = e[np.linalg.norm(v[e[:, 0]] - v[e[:, 1]], axis=1) < tol]
+    if not len(short):
+        return _compact(v, _flip_caps(v, f, tol))
+    n_comp, comp = graph_components(len(v), short[:, 0], short[:, 1])
+    rep = np.full(n_comp, len(v), dtype=np.int64)
+    np.minimum.at(rep, comp, np.arange(len(v)))
+    # Collapse every group at once; where that breaks the closed oriented structure (two groups
+    # on one triangle, a group whose collapse folds the surface), leave the groups at the broken
+    # edges uncollapsed and try again: joint collapses (both ends of a sliver wall) stay together.
+    groups = np.flatnonzero(np.bincount(comp) > 1)
+    active = np.zeros(n_comp, dtype=bool)
+    active[groups] = True
+    for _ in range(_WELD_ROUNDS):
+        label = np.where(active[comp], rep[comp], np.arange(len(v)))
+        nf = _collapse(f, label)
+        bad = None if nf is None else _open_vertices(nf)
+        if bad is not None and not len(bad):
+            break
+        if bad is None:  # nothing left: undo everything
+            active[:] = False
+            continue
+        hit = np.unique(comp[bad])
+        if not np.any(active[hit]):
+            active[:] = False
+            continue
+        active[hit] = False
+    else:
+        nf = f
+    return _compact(v, _flip_caps(v, nf, tol))
+
+
+def _compact(v: np.ndarray, f: np.ndarray):
+    """``(used vertices, faces renumbered, vertices removed)``."""
+    used = np.unique(f)
+    if len(used) == len(v):
+        return v, f, 0
+    remap = np.full(len(v), -1, dtype=np.int64)
+    remap[used] = np.arange(len(used))
+    return v[used], remap[f], len(v) - len(used)
+
+
+def separate_touching(vertices, faces, eps: float | None = None, tol: float | None = None):
+    """Move apart vertices that the kernel keeps separate but that an STL reader would merge:
+    the same float32 position, or closer than ``tol`` (default :func:`_weld_tolerance`; pieces
+    that touch along an edge or at a point). A reader that merges them would join such pieces
+    into a non-manifold edge that readers (manifold3d included) misread: on ``thingi_40631`` the
+    read-back solid was 10% too large. Each copy moves ``eps`` mm (default
+    ``max(1e-3, 1e-5 * max|coordinate|)``, far above float32 resolution) towards the mean of its
+    neighbours, i.e. into its own piece. Returns ``(vertices, moved)``."""
     v = np.array(vertices, dtype=np.float64)
     f = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
     if len(v) < 2 or len(f) == 0:
         return v, 0
     if eps is None:
         eps = max(1e-3, 1e-5 * float(np.abs(v).max()))
-    q = v.astype(np.float32)
-    _, inv, cnt = np.unique(q, axis=0, return_inverse=True, return_counts=True)
-    inv = inv.reshape(-1)
+    inv = _near_groups(v, _weld_tolerance(v) if tol is None else float(tol))
+    cnt = np.bincount(inv)
     dup = np.flatnonzero(cnt[inv] > 1)
     if not len(dup):
         return v, 0
@@ -138,6 +361,7 @@ def _exact_solid_mesh(program):
     faces = np.asarray(mesh.tri_verts, dtype=np.int64).reshape(-1, 3)
     if not len(faces):
         return None
+    verts, faces, _ = weld_short_edges(verts, faces)
     verts, _ = separate_touching(verts, faces)
     return verts, faces
 

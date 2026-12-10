@@ -19,14 +19,15 @@ def test_ci_workflow_structure():
     on = ci.get("on", ci.get(True))  # YAML 1.1 reads the key `on` as True
     assert on["push"]["branches"] == ["main"] and on["pull_request"]["branches"] == ["main"]
     assert ci["permissions"] == {"contents": "read"}
-    assert set(ci["jobs"]) == {"test", "cad", "wheel", "lint"}
+    assert set(ci["jobs"]) == {"test", "cad", "wheel", "lint", "latest"}
     m = ci["jobs"]["test"]["strategy"]["matrix"]
     assert set(m["os"]) == {"ubuntu-latest", "windows-latest"} and set(m["python"]) == {"3.10", "3.12"}
     assert set(ci["jobs"]["cad"]["strategy"]["matrix"]["os"]) == {"ubuntu-latest", "windows-latest"}
     uses = [s["uses"] for job in ci["jobs"].values() for s in job["steps"] if "uses" in s]
     assert uses and all(re.fullmatch(r"actions/(checkout|setup-python|upload-artifact)@v\d+", u) for u in uses), uses
     text = CI.read_text(encoding="utf-8")
-    for needle in ('pip install -e ".[dev,mesh,sketch]"', '-m "cad or scad"', "apt-get install -y openscad",
+    for needle in ('pip install -c constraints/tested.txt -e ".[dev,mesh,sketch]"', '-m "cad or scad"',
+                   "apt-get install -y openscad",
                    "python -m build", "cadflash\" demo a --seed 0", "ui/static/index.html", "ruff check src", "git grep"):
         assert needle in text, needle
 
@@ -35,7 +36,8 @@ def test_ci_home_path_pattern_matches_what_it_should():
     ci = CI.read_text(encoding="utf-8")
     m = re.search(r'git grep -nIE "([^"]+)"', ci)
     pat = re.compile(m.group(1))  # the file's two backslashes reach grep as one; both bracket sets mean '/' or '\'
-    for bad in ("C:\\Users\\someone", "C:/Users/someone", "/home/someone/x", "/Users/Someone/x"):
+    # split so that the CI grep over tracked files does not match this test itself
+    for bad in ("C:\\" "Users\\someone", "C:/" "Users/someone", "/home/" "someone/x", "/" "Users/Someone/x"):
         assert pat.search(bad), bad
     for ok in ("cadflash_out/hero/a", "src/cadflash/ui", "../cadflash-data/real_stl"):
         assert not pat.search(ok), ok
@@ -45,8 +47,8 @@ def test_version_is_one_number_everywhere():
     import cadflash
     from cadflash.cli import build_parser
 
-    assert cadflash.__version__ == "0.2.0.dev0"
-    assert re.search(r'^version = "0\.2\.0\.dev0"$', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)
+    assert cadflash.__version__ == "0.3.0.dev0"
+    assert re.search(r'^version = "0\.3\.0\.dev0"$', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)
     with pytest.raises(SystemExit):
         build_parser().parse_args(["--version"])
 
@@ -76,7 +78,9 @@ def test_wheel_ships_the_viewer():
 
 
 @pytest.mark.parametrize("rel", ["src/cadflash/ui", "examples", ".github", "tests/ui", "tools/record_hero.py",
-                                 "tools/measure_viewer.py", "docs/results/m2-F-viewer.md"])
+                                 "tools/measure_viewer.py", "docs/results/m2-F-viewer.md", "tools/lint_local.py",
+                                 "constraints", "tests/conftest.py", "tests/slow_tests.txt", "pyproject.toml",
+                                 "docs/results/m3-F-release.md"])
 def test_no_home_directory_paths_in_package_f_files(rel):
     p = ROOT / rel
     files = [p] if p.is_file() else [f for f in p.rglob("*") if f.is_file() and "__pycache__" not in f.parts]

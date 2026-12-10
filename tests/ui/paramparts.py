@@ -139,3 +139,35 @@ SUMMARY = {
                     "boxes": [{"kind": "missing", "min": [10.0, 10.0, 0.0], "max": [14.0, 13.0, 6.0], "volume_mm3": 72.0},
                               {"kind": "extra", "min": [-20.0, -5.0, 6.0], "max": [-18.0, 5.0, 8.0], "volume_mm3": 40.0}]},
 }
+
+# M3 summary keys (contracts K9, K14, K15): residual kinds, bodies, time budget, status partial.
+SUMMARY_M3 = {
+    **SUMMARY,
+    "status": "partial",
+    "exact_iou_converted": 0.9874,
+    "bodies": {"n": 3, "converted": 2, "mode": "largest", "dropped_small": 1, "volumes_mm3": [41000.0, 380.5, 12.25],
+               "triangles": [5200, 412, 36]},
+    "budget": {"seconds": 20.0, "exhausted": True, "stage": "residual_kinds"},
+    "unexplained": {
+        "missing_frac": 0.012, "extra_frac": 0.003, "method": "exact",
+        "boxes": SUMMARY["unexplained"]["boxes"],
+        "regions": [
+            {"kind": "prismatic", "sign": "missing", "volume_mm3": 72.0, "frac": 0.0021,
+             "min": [10.0, 10.0, 0.0], "max": [14.0, 13.0, 6.0]},
+            {"kind": "cone", "sign": "missing", "volume_mm3": 18.5, "frac": 0.0006,
+             "min": [-4.0, -4.0, 16.0], "max": [4.0, 4.0, 18.0]},
+            {"kind": "curved", "sign": "extra", "volume_mm3": 9.0, "frac": 0.0003,
+             "min": [30.0, 20.0, 0.0], "max": [32.0, 22.0, 6.0]},
+            {"kind": "small_features", "sign": "missing", "volume_mm3": 1.5, "frac": 0.00005,
+             "min": [-30.0, 20.0, 0.0], "max": [-29.0, 21.0, 6.0]},
+            {"kind": "thin_wall", "sign": "missing", "volume_mm3": 3.2, "frac": 0.0001,
+             "min": [-40.0, -30.0, 0.0], "max": [-39.6, 30.0, 6.0]},
+            {"kind": "extra_body", "sign": "extra", "volume_mm3": 40.0, "frac": 0.0012,
+             "min": [-20.0, -5.0, 6.0], "max": [-18.0, 5.0, 8.0]},
+            {"kind": "unknown", "sign": "missing", "volume_mm3": 2.0, "frac": 0.00006,
+             "min": [0.0, 25.0, 0.0], "max": [1.0, 26.0, 1.0]},
+            {"kind": "a_kind_from_the_future", "sign": "missing", "volume_mm3": 1.0, "frac": 0.00003,
+             "min": [5.0, 25.0, 0.0], "max": [6.0, 26.0, 1.0]},
+        ],
+    },
+}

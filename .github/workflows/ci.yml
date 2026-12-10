@@ -1,4 +1,6 @@
-# Continuous integration (decision 0033). Only actions published by GitHub, pinned to a major version.
+# Continuous integration (decisions 0033 and 0036). Only actions published by GitHub, pinned to a
+# major version; no secrets. The required jobs install the exact tested versions
+# (constraints/tested.txt); the job `latest` installs the newest releases and never blocks.
 name: ci
 
 on:
@@ -18,7 +20,7 @@ jobs:
   test:
     name: test (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -30,12 +32,17 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           cache: pip
-      - name: Install
+          cache-dependency-path: |
+            pyproject.toml
+            constraints/tested.txt
+      - name: Install (tested versions)
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev,mesh,sketch]" httpx
-      - name: Tests (no CadQuery, torch or browser here; those tests skip)
-        run: python -m pytest -q
+          python -m pip install -c constraints/tested.txt -e ".[dev,mesh,sketch]" httpx
+      - name: Installed versions
+        run: python -m pip freeze
+      - name: Tests, slow ones included (no CadQuery, torch or browser here; those tests skip)
+        run: python -m pytest -q -m "slow or not slow"
 
   cad:
     name: cad (${{ matrix.os }})
@@ -51,15 +58,21 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            constraints/tested.txt
       - name: OpenSCAD (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y openscad
-      - name: Install
+          openscad --version
+      - name: Install (tested versions)
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev,mesh,sketch,cad]" httpx
+          python -m pip install -c constraints/tested.txt -e ".[dev,mesh,sketch,cad]" httpx
+      - name: Installed versions
+        run: python -m pip freeze
       - name: STEP and OpenSCAD tests
         run: python -m pytest -q -m "cad or scad"
 
@@ -76,10 +89,10 @@ jobs:
           python -m pip install --upgrade pip build
           python -m build --outdir dist
           python -m zipfile -l dist/*.whl | grep -q "cadflash/ui/static/index.html"
-      - name: Install the wheel into a fresh environment outside the tree
+      - name: Install the wheel into a fresh environment outside the tree (tested versions)
         run: |
           python -m venv "$RUNNER_TEMP/wheel-env"
-          "$RUNNER_TEMP/wheel-env/bin/python" -m pip install "$(ls dist/*.whl)[mesh]"
+          "$RUNNER_TEMP/wheel-env/bin/python" -m pip install -c constraints/tested.txt "$(ls dist/*.whl)[mesh]"
       - name: Run the demo from the installed wheel
         working-directory: ${{ runner.temp }}
         run: |
@@ -93,6 +106,27 @@ jobs:
           path: dist/
           retention-days: 7
 
+  # Newest releases, no constraints: reports drift (a new major of manifold3d, OpenCV, trimesh,
+  # numpy, ...) without blocking. A bound in pyproject.toml is raised only after this job passes.
+  latest:
+    name: latest (ubuntu-latest, Python 3.12, no constraints)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install (newest releases the bounds allow)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,mesh,sketch,cad]" httpx
+      - name: Installed versions
+        run: python -m pip freeze
+      - name: Tests, everything
+        run: python -m pytest -q -m "slow or not slow"
+
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -100,11 +134,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - name: ruff
+          python-version: "3.10"
+      - name: ruff (pinned; rules selected in pyproject.toml)
         run: |
-          python -m pip install ruff
+          python -m pip install ruff==0.17.6
           ruff check src
+      - name: Every file parses under Python 3.10; no unused imports or locals in src
+        run: |
+          python tools/lint_local.py --syntax-only src tests bench tools
+          python tools/lint_local.py src
       - name: No absolute home-directory paths in tracked files
         run: |
           if git grep -nIE "(C:[/\\][U]sers|/home/[a-z]+/|/[U]sers/[A-Za-z]+/)" -- . ':!.github/workflows/ci.yml'; then

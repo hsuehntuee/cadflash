@@ -58,6 +58,17 @@ def _skeleton(ink: np.ndarray) -> np.ndarray:
         return None
 
 
+def hough_segments(raw) -> np.ndarray:
+    """``cv2.HoughLinesP`` output as an ``(N, 4)`` array of ``x1, y1, x2, y2``.
+
+    OpenCV 4 returns ``(N, 1, 4)`` (or ``None`` when nothing is found); other builds return
+    ``(N, 4)``. Both, and ``None``, give the same ``(N, 4)`` result here.
+    """
+    if raw is None:
+        return np.zeros((0, 4), dtype=np.int32)
+    return np.asarray(raw).reshape(-1, 4)
+
+
 def _merge_collinear(segs: np.ndarray, sw: float) -> list[np.ndarray]:
     """Greedy merge of HoughLinesP pieces lying on one line (angle and offset close, gaps
     or overlaps along it allowed up to a few stroke widths)."""
@@ -113,8 +124,9 @@ def hough_baseline(target, s: float) -> list:
             else:
                 circ.append([float(cx), float(cy), float(r)])
     ents = [circle(cx * s, (H - cy) * s, r * s) for cx, cy, r in circ]
-    if raw is not None:
-        for seg in _merge_collinear(raw[:, 0, :], sw):
+    segs = hough_segments(raw)
+    if len(segs):
+        for seg in _merge_collinear(segs, sw):
             P = np.array([seg[:2], seg[2:]])
             on_circle = any(np.all(np.abs(np.hypot(P[:, 0] - cx, P[:, 1] - cy) - r) < 1.5 * sw) for cx, cy, r in circ)
             if on_circle:

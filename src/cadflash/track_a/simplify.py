@@ -1,42 +1,75 @@
 """Clean-up pass after the search loop (decision 0026, contract K4).
 
 ``cleanup_program(program, target_mesh, ...)`` edits a finished Track A program under an exact
-accuracy guard and returns ``(program, log)``. Stages, in order:
+accuracy guard and returns ``(program, log)``. Stages, in order (bodies and unify come before drop:
+the dirt of real results is extra bodies and near-coincident faces, so they get the time first):
 
 1. **merge**: ``stop`` actions are dropped; coaxial cylindrical cuts of equal radius whose ranges
    touch or overlap become one hole; extrudes with the same plane, mode and profile whose slabs
    touch become one; an add that a later identical cut removes (or the reverse) is removed with
    its partner; several additions whose union, filled to its bounding box, differs from the part
-   only by holes and boxes are replaced by one block plus those cuts (``block``).
-2. **drop**: ablation, smallest effect first, then pairs (at most ``MAX_DROP_EVALS`` exact
+   only by holes and boxes are replaced by one block plus those cuts (``block``; tried at the start
+   of the drop stage, so that unify and bodies get the time first).
+2. **bodies**: connected bodies of the result beyond the target's own count (decision 0038: a body
+   the target has is not extra) are joined to the rest (a face of the addition that makes the body
+   is moved into the neighbouring body) or removed (the additions that only make it are dropped,
+   the addition that makes it is shortened, or a cut next to it is lengthened over it).
+3. **unify**: parallel faces of different operations that overlap in projection and are closer than
+   ``min_feature`` (decision 0025's near-coincident pairs) are set to one value: a mesh hint when
+   one backs it, else the value of the larger operation, then the other values of the cluster;
+   radii and depths equal within ``TIDY_TOL`` become one value. All clusters are first tried as one
+   change (halved when refused), then one by one. Polygon edges parallel to an axis within
+   ``AXIS_EDGE_TOL`` count as faces (the cleanliness report counts them as parallel). The number of
+   exact evaluations follows the program's length (``UNIFY_EVALS_PER_OP``).
+4. **drop**: ablation, smallest effect first, then pairs (at most ``MAX_DROP_EVALS`` exact
    evaluations).
-3. **unify**: plane offsets along one axis closer than ``min_feature`` are set to one value (a mesh
-   hint when one backs it, else the value of the larger operation); radii and depths equal within
-   ``TIDY_TOL`` become one value.
-4. **small**: sliver and tiny operations (decision 0025) that survived are removed while the
-   stage's total IoU loss stays within ``simplify_budget``; each one is listed in
-   ``log["removed_small"]``. ``min_feature=0`` turns this stage off.
-5. **order**: additions move before cuts where the solid is provably unchanged; fillets follow
+5. **small**: sliver and tiny operations (decision 0025) that survived are removed;
+   each one is listed in ``log["removed_small"]``. ``min_feature=0`` turns this stage off.
+6. **order**: additions move before cuts where the solid is provably unchanged; fillets follow
    their extrude (their ``step`` indices are rewritten whenever operations move or disappear).
-6. **tidy**: numbers within ``TIDY_TOL`` of a multiple of ``GRID`` mm, or of a preferred value,
+7. **tidy**: numbers within ``TIDY_TOL`` of a multiple of ``GRID`` mm, or of a preferred value,
    are set to it.
 
 Guard. The exact volume IoU of the kernel solid against ``target_mesh``
 (``mesh_kernel.ExactJudge`` when it exists, else this module's own prefix-cached evaluation of
-``mesh_kernel`` booleans). Stages 1, 2, 3, 5 and 6 together may lower it by at most
-``LOSSLESS_TOL``; stage 4 by at most ``simplify_budget``. When the target is not a valid
-manifold (or manifold3d is missing) the voxel IoU on ``voxel_ctx`` (or on a 128^3 voxelisation of
-the target) is used and ``log["guard"] == "voxel"``.
+``mesh_kernel`` booleans). The whole pass may lower it by at most ``simplify_budget`` (default
+1e-3), and a program at or above ``SUCCESS_IOU`` never drops below it. Within that, merge, drop,
+order and tidy (and the radius and depth unification) together may lower it by at most
+``LOSSLESS_TOL``; unify, bodies and small remove dirt and share the rest. A stage whose changes
+would add a connected body is undone. When the target is not a valid manifold (or manifold3d is
+missing) the voxel IoU on ``voxel_ctx`` (or on a 128^3 voxelisation of the target) is used and
+``log["guard"] == "voxel"``.
 
 Cost. Exact booleans cost milliseconds each, so the pass spends them only where needed:
 
 - candidate removals are screened first with the voxel executor (a coarse grid of at most 96^3);
 - a change that is identical by construction (a merge or a reorder whose operations cannot touch
   the operations they move past, checked on bounding boxes) is applied without an evaluation;
+- a face move of the unify stage is first bounded without evaluating the program: changing the
+  operands of unions and differences by volumes ``d_k`` changes the solid by at most ``sum d_k``,
+  so the IoU drops by at most ``2 * sum d_k / volume(target)`` (``_Guard.bound``); a move whose
+  bound fits the budget left is kept without an evaluation;
+- a change of a few faces is evaluated locally (``_Guard._local_parts``): only the operations that
+  meet a box around the change are built, clipped to it, and intersected with the target clipped
+  to it; the IoU follows from the known volumes of the last evaluated program;
 - nothing is evaluated when nothing changes: then ``iou_before`` and ``iou_after`` are ``None``
   (the caller already knows the exact IoU of its own program) unless ``judge`` is given;
-- when anything changed the final program is evaluated once more and, should the guard not hold
-  (it always should), the pass falls back to the last stage snapshot that passes.
+- when anything changed the final program is evaluated once more (when time is left) and, should
+  the guard not hold (it always should), the pass falls back to the last stage snapshot that passes;
+- bodies: a stage whose changes add a body (counted on the solid, zero-thickness shells left out)
+  is undone from its last changes back; once per pass the result is counted the way the written
+  ``model.stl`` reads back (``_Guard.written_bodies``), and a result with more bodies than its input
+  falls back to the program before the order stage, else to the input.
+
+Time. ``time_budget_ms`` (default ``"auto"``: :func:`auto_time_budget_ms`, a base plus a share per
+operation and per defect estimated on the operations, at most ``TIME_BUDGET_MS``; drop, order and
+tidy together get at most ``COSMETIC_SHARE`` of it) and ``deadline`` (an absolute ``time.perf_counter()``
+value) bound the pass: no evaluation is started that would end after either, and past the
+caller's deadline the pass returns the best program so far with ``log["deadline"] = True``.
+
+Kernel safety. Every exact boolean runs on validated operands (``mesh_kernel.solid_ok`` and
+``checked_volume`` when the kernel provides them, a local check otherwise): an empty, missing or
+invalid solid skips the stage with a note instead of reaching manifold3d.
 
 The function never raises and never returns an invalid program: a stage that raises is skipped and
 logged, and an input that does not validate is returned unchanged with a log entry.
@@ -50,30 +83,139 @@ from typing import Any
 
 import numpy as np
 
-from ..core.dsl import Action
+from ..core.dsl import FLOAT_DP, Action
 from .executor import VoxelExecutor, resolve_fillets
 from .ops import NORMAL_TO_PLANE, PLANE_AXES, REGISTRY, action_label
 from .profiles import profile_bounds
 
 __all__ = ["cleanup_program", "default_min_feature", "LOSSLESS_TOL", "TIDY_TOL", "GRID", "MAX_DROP_EVALS",
-           "STAGES", "program_valid"]
+           "STAGES", "program_valid", "solid_ok", "auto_time_budget_ms", "SUCCESS_IOU"]
 
-LOSSLESS_TOL = 1e-4  # total IoU loss allowed for stages 1, 2, 3, 5, 6
+LOSSLESS_TOL = 1e-4  # total IoU loss allowed for stages merge, drop, order, tidy
+WRITE_MARGIN = 1e-5  # IoU kept in reserve for the difference between the guard and the scored, written result
+SUCCESS_IOU = 0.97  # a program at or above this never drops below it (decision 0035, item 3)
 TIDY_TOL = 0.02  # mm: equal radii/depths, tidy numbers
 GRID = 0.5  # mm: tidy numbers snap to multiples of this
 MAX_DROP_EVALS = 40  # exact evaluations in the drop stage
 MAX_TIDY_EVALS = 12
-TIME_BUDGET_MS = 1500.0  # no new evaluation is started after this (the final check always runs)
+TIME_BUDGET_MS = 1150.0  # upper end of the automatic time budget (a pass may overrun it by one evaluation)
+AUTO_BUDGET_BASE_MS = 60.0  # automatic time budget: this plus ...
+AUTO_BUDGET_PER_OP_MS = 5.0  # ... this per operation plus ...
+AUTO_BUDGET_PER_DIRT_MS = 150.0  # ... this per defect seen on the operations (near faces, slivers), at most TIME_BUDGET_MS
+UNIFY_EVALS_PER_OP = 1.0  # exact evaluations of the unify stage per operation (at least UNIFY_MIN_EVALS)
+UNIFY_MIN_EVALS = 4
+LOCAL_MAX_SHARE = 0.25  # local evaluation only for change boxes up to this share of the part's box
+UNIFY_BATCH_DEPTH = 3
+OVERLAP_MIN_TRIES = 4  # moves of _unify_overlaps tried at least (else half the program's length)
+OVERLAP_DEPTH = 1.05  # of min_feature: how deep a face is moved into another addition (_unify_overlaps)
+MICRO_GAP = 2e-3  # mm: faces this close are unified first, in one batch (rounding of the search's numbers)  # levels of halving when a batch of unifications is refused
+BODY_STAGE_MS = 300.0  # time the bodies stage may take once it sees an extra body
+MAX_BODY_UNDO = 4  # body counts spent undoing the last changes of a stage that added a body
+BODY_MAX_TRIALS = 24  # exact evaluations of the bodies stage
 SCREEN_TOL = 6e-4  # voxel IoU loss under which an exact evaluation is worth trying
 LONG_PROGRAM = 10  # programs at least this long get exact checks for every modest effect
 LONG_SCREEN_TOL = 0.02
 TINY_FRAC = 2e-4  # decision 0025: own effect below 0.02% of the part volume
 SCREEN_MAX_RES = 96
-STAGES = ("merge", "drop", "unify", "small", "order", "tidy")
-STAGE_SHARE = {"merge": 0.25, "drop": 0.35, "unify": 0.6, "small": 0.5}  # of the time left (others: all of it)
+STAGES = ("merge", "bodies", "unify", "drop", "small", "order", "tidy")
+COSMETIC_STAGES = ("drop", "order", "tidy")  # shorter or tidier programs, no dirt removed on real results
+STAGES_TIME_SHARE = 0.8  # of the pass's time for the stages; the rest is for the final checks
+COSMETIC_SHARE = 0.3  # of the pass's time, at most, for the cosmetic stages together
+DIRT_STAGES = ("unify", "bodies", "small")  # share the simplify budget; the others are lossless
+STAGE_SHARE = {"merge": 0.15, "bodies": 0.4, "unify": 0.7, "drop": 0.35, "small": 0.5}  # of the time left
 DIRT_CHECKED = ("unify", "tidy")  # stages that move faces: they may not add slivers or near-coincident faces
 COINCIDENT_EPS = 1e-6  # mm: faces closer than this are one face
 _INF = math.inf
+
+
+def auto_time_budget_ms(n_ops: int, dirt: int = 0) -> float:
+    """The automatic time budget of the pass for a program of ``n_ops`` operations with ``dirt``
+    defects estimated on its operations (``_proxy_dirt``): a clean program gets little time, a
+    dirty one the time to remove its dirt."""
+    return float(min(TIME_BUDGET_MS, AUTO_BUDGET_BASE_MS + AUTO_BUDGET_PER_OP_MS * max(0, int(n_ops))
+                     + AUTO_BUDGET_PER_DIRT_MS * max(0, int(dirt))))
+
+
+# ====================================================================== kernel safety
+
+class _KernelSkip(RuntimeError):
+    """An exact boolean was refused because an operand is missing, empty where it may not be, or
+    not a valid manifold; the stage that asked for it is skipped with this note."""
+
+
+def _stl_readback(vertices: np.ndarray, faces: np.ndarray):
+    """The mesh a reader gets from the binary STL of ``(vertices, faces)``: coordinates rounded to
+    float32, one vertex per triangle corner, then vertices merged within 1e-8 mm (what
+    ``trimesh.load`` does by default). numpy only: importing trimesh would cost seconds in a cold
+    command. A test compares it with ``trimesh.load`` on the bytes of the file."""
+    from .env import _merge_vertices
+    from .stl_io import Mesh
+
+    tri = np.asarray(vertices, dtype=np.float64)[np.asarray(faces, dtype=np.int64).reshape(-1, 3)]
+    soup = tri.astype(np.float32).astype(np.float64).reshape(-1, 3)
+    return Mesh(*_merge_vertices(soup, np.arange(len(soup), dtype=np.int64).reshape(-1, 3)))
+
+
+def _local_solid_ok(solid) -> bool:
+    """A Manifold that can safely enter a boolean: not None, status ``NoError``, finite volume."""
+    if solid is None:
+        return False
+    try:
+        st = solid.status()
+        name = getattr(st, "name", str(st))
+        if "NoError" not in str(name):
+            return False
+        v = float(solid.volume())
+    except Exception:  # noqa: BLE001 - anything odd is not ok
+        return False
+    return math.isfinite(v) and v >= 0.0
+
+
+def _kernel_helpers():
+    """``(solid_ok, checked_volume)``: package D's (contract K19) when importable, else local."""
+    try:
+        from .mesh_kernel import checked_volume as cv
+        from .mesh_kernel import solid_ok as ok
+        return ok, cv
+    except ImportError:
+        return _local_solid_ok, None
+
+
+def solid_ok(solid) -> bool:
+    """Whether ``solid`` may enter an exact boolean (the kernel's check, or a local one)."""
+    ok, _ = _kernel_helpers()
+    try:
+        return bool(ok(solid)) and _local_solid_ok(solid)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _checked(fn, *operands, what: str = "boolean") -> float:
+    """Volume returned by the boolean thunk ``fn`` after every operand is validated. Raises
+    :class:`_KernelSkip` (never lets the native call run) when an operand is not valid, and when
+    the kernel's ``checked_volume`` refuses it."""
+    for k, s in enumerate(operands):
+        if s is None:
+            raise _KernelSkip(f"{what}: operand {k} is missing; boolean not run")
+        if not (_is_empty(s) and _local_solid_ok(s)) and not solid_ok(s):  # empty operands are allowed
+            raise _KernelSkip(f"{what}: operand {k} is invalid; boolean not run")
+    _, cv = _kernel_helpers()
+    if cv is not None:
+        v = cv(fn)
+        if v is None:
+            raise _KernelSkip(f"{what}: refused by the kernel's checked_volume")
+        return float(v)
+    v = float(fn())
+    if not math.isfinite(v):
+        raise _KernelSkip(f"{what}: non-finite volume")
+    return v
+
+
+def _is_empty(s) -> bool:
+    try:
+        return bool(s.is_empty())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def default_min_feature(bounds) -> float:
@@ -88,6 +230,28 @@ def default_min_feature(bounds) -> float:
 # items back into a program with index steps.
 
 Item = tuple  # (id, Action)
+
+
+_MEMO: dict = {}  # memo of one pass (cleared by cleanup_program): Action keys and validity, by object
+
+
+def _akey(a: Action) -> str:
+    """``a.key()``, memoised per object for the pass (actions are never changed in place here)."""
+    k = ("k", id(a))
+    hit = _MEMO.get(k)
+    if hit is None or hit[0] is not a:
+        hit = _MEMO[k] = (a, a.key())
+    return hit[1]
+
+
+def _validate(a: Action) -> None:
+    """``REGISTRY.validate(a)``, memoised per object for the pass."""
+    k = ("v", id(a))
+    hit = _MEMO.get(k)
+    if hit is not None and hit[0] is a:
+        return
+    REGISTRY.validate(a)
+    _MEMO[k] = (a, True)
 
 
 def _as_action(a) -> Action:
@@ -118,11 +282,16 @@ def program_valid(program: list[Action]) -> str | None:
     """``None`` when every action passes ``ops.REGISTRY`` and the fillets resolve, else the reason."""
     try:
         for a in program:
-            REGISTRY.validate(a)
+            _validate(a)
         resolve_fillets(program)
     except Exception as e:  # noqa: BLE001 - any failure is a reason
         return f"{type(e).__name__}: {e}"
     return None
+
+
+def _same_items(a, b) -> bool:
+    """The same operations (ids and action objects) in the same order."""
+    return len(a) == len(b) and all(x[0] == y[0] and x[1] is y[1] for x, y in zip(a, b))
 
 
 def _remove_ids(items, ids) -> list[Item]:
@@ -184,6 +353,97 @@ def _box(a: Action) -> tuple[np.ndarray, np.ndarray]:
     lo[va], hi[va] = vmin, vmax
     lo[na], hi[na] = z0, z1
     return lo, hi
+
+
+def _change_box(old_items, new_items) -> tuple[np.ndarray, np.ndarray] | None:
+    """A world box outside which the solids of two programs agree, or ``None`` when it cannot be
+    given this way. The solid is a sequence of unions and differences of operand prisms, so when the
+    operations keep their order it changes only inside the operands that changed, appeared or
+    disappeared (a through-all hole spans the material present at its step whatever the extent, so
+    a changed addition does not change what a later hole removes). Infinite along the axis of a
+    changed through-all hole (the caller clips the box to the solids)."""
+    old_eff, new_eff = _effective(old_items), _effective(new_items)
+    common = [i for i in old_eff if i in new_eff]
+    if common != [i for i in new_eff if i in old_eff]:
+        return None  # the order changed
+    lo, hi = np.full(3, _INF), np.full(3, -_INF)
+    any_change = False
+    for i in set(old_eff) | set(new_eff):
+        a, b = old_eff.get(i), new_eff.get(i)
+        if a is not None and b is not None and _akey(a) == _akey(b):
+            continue
+        any_change = True
+        try:
+            for blo, bhi in _op_diff_boxes(a, b):
+                lo, hi = np.minimum(lo, blo), np.maximum(hi, bhi)
+        except Exception:  # noqa: BLE001 - an unknown profile: no box
+            return None
+    if not any_change:
+        return lo, hi  # an empty box (lo > hi): the solids agree everywhere
+    return lo, hi
+
+
+def _op_diff_boxes(a: Action | None, b: Action | None) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Boxes that together contain the symmetric difference of the prisms of two versions of one
+    operation (``None`` = absent): thin slabs when only some faces moved (a cap, rect sides, or
+    polygon vertices with their edges), else both whole boxes."""
+    if a is None or b is None:
+        return [_box(x) for x in (a, b) if x is not None]
+    pa, pb = a.params, b.params
+    whole = [_box(a), _box(b)]
+    if a.op != "extrude" or b.op != "extrude" or pa["plane"] != pb["plane"]:
+        return whole
+    ua, va, na = PLANE_AXES[pa["plane"]]
+    fa, fb = pa["profile"], pb["profile"]
+    za, zb = (float(pa["z0"]), float(pa["z1"])), (float(pb["z0"]), float(pb["z1"]))
+    out = []
+    if _num_equal(fa, fb, 0.0):  # caps moved
+        lo_a, hi_a = _box(a)
+        lo_b, hi_b = _box(b)
+        lo, hi = np.minimum(lo_a, lo_b), np.maximum(hi_a, hi_b)
+        for e in (0, 1):
+            if za[e] != zb[e]:
+                slo, shi = lo.copy(), hi.copy()
+                slo[na], shi[na] = min(za[e], zb[e]), max(za[e], zb[e])
+                out.append((slo, shi))
+        return out
+    if za != zb:
+        return whole
+    z0, z1 = min(za[0], zb[0]), max(za[1], zb[1])
+
+    def box2(u0, v0, u1, v1):
+        lo, hi = np.empty(3), np.empty(3)
+        lo[ua], hi[ua], lo[va], hi[va], lo[na], hi[na] = u0, u1, v0, v1, z0, z1
+        return lo, hi
+
+    if fa["type"] == fb["type"] == "rect" and not float(fa.get("rot", 0.0) or 0.0) \
+            and not float(fb.get("rot", 0.0) or 0.0) \
+            and float(fa.get("corner_r", 0.0) or 0.0) == float(fb.get("corner_r", 0.0) or 0.0) == 0.0:
+        sa = (float(fa["cx"]) - float(fa["w"]) / 2, float(fa["cx"]) + float(fa["w"]) / 2,
+              float(fa["cy"]) - float(fa["h"]) / 2, float(fa["cy"]) + float(fa["h"]) / 2)
+        sb = (float(fb["cx"]) - float(fb["w"]) / 2, float(fb["cx"]) + float(fb["w"]) / 2,
+              float(fb["cy"]) - float(fb["h"]) / 2, float(fb["cy"]) + float(fb["h"]) / 2)
+        u0, u1 = min(sa[0], sb[0]), max(sa[1], sb[1])
+        v0, v1 = min(sa[2], sb[2]), max(sa[3], sb[3])
+        for k in (0, 1):  # sides along u
+            if sa[k] != sb[k]:
+                out.append(box2(min(sa[k], sb[k]), v0, max(sa[k], sb[k]), v1))
+        for k in (2, 3):
+            if sa[k] != sb[k]:
+                out.append(box2(u0, min(sa[k], sb[k]), u1, max(sa[k], sb[k])))
+        return out
+    if fa["type"] == fb["type"] == "polygon" and len(fa["points"]) == len(fb["points"]):
+        qa = np.asarray(fa["points"], dtype=np.float64)
+        qb = np.asarray(fb["points"], dtype=np.float64)
+        moved = np.nonzero(np.any(qa != qb, axis=1))[0]
+        n = len(qa)
+        idx = sorted({int(i + d) % n for i in moved for d in (-1, 0, 1)})
+        if not idx:
+            return out
+        pts = np.concatenate([qa[idx], qb[idx]])
+        lo2, hi2 = pts.min(axis=0), pts.max(axis=0)
+        return [box2(lo2[0], lo2[1], hi2[0], hi2[1])]
+    return whole
 
 
 def _boxes_overlap(a, b, eps: float = 1e-7) -> bool:
@@ -280,6 +540,8 @@ class _Guard:
         self._vt = 0.0
         self._cache: dict = {}
         self._iou_cache: dict = {}
+        self._parts: dict = {}  # program key -> volume of its solid inside the target (exact mode)
+        self.local_evals = 0  # evaluations done locally (:meth:`_local_parts`)
         self._vex = None
         self._vtarget = None
         self._target_mesh = target_mesh
@@ -302,7 +564,7 @@ class _Guard:
                     tm = mk.mesh_to_manifold(self._target_mesh)
                 except Exception:  # noqa: BLE001
                     tm = None
-                if tm is not None and not tm.is_empty():
+                if tm is not None and solid_ok(tm) and not tm.is_empty():
                     self._target = tm
                     self._vt = float(tm.volume())
                     self._mode = "exact"
@@ -350,7 +612,7 @@ class _Guard:
         keys = []
         k: tuple = ()
         for a in eff:
-            k = (hash(k), a.key() if a is not None else "-")
+            k = (hash(k), _akey(a) if a is not None else "-")
             keys.append(k)
         step = getattr(mk, "_apply_action", None)  # the kernel's own step: same through-hole extent
         state, start = (m.Manifold(), None), 0
@@ -378,8 +640,12 @@ class _Guard:
             self._cache.clear()
         return state[0]
 
-    def iou(self, program: list[Action]) -> float:
-        k = tuple(a.key() for a in program)
+    def iou(self, program: list[Action], ref: list[Action] | None = None, box=None) -> float:
+        """IoU of ``program`` against the target. With ``ref`` (a program evaluated before) and
+        ``box = (lo, hi)`` (a world box outside which the two solids are known to agree), the exact
+        IoU is computed locally (:meth:`_local_parts`); the result is the same number up to
+        floating-point rounding."""
+        k = tuple(_akey(a) for a in program)
         hit = self._iou_cache.get(k)
         if hit is not None:
             return hit
@@ -390,9 +656,25 @@ class _Guard:
             if judge is not None:
                 v = float(judge.iou(program))
             else:
-                s = self.solid(program)
-                vs = float(s.volume())
-                vi = float((s ^ self._target).volume()) if vs > 0 else 0.0
+                parts = None
+                if ref is not None and box is not None:
+                    parts = self._local_parts(program, ref, box)
+                if parts is not None:
+                    self.local_evals += 1
+                    vi, vs = parts
+                    if vs <= 1e-12 * max(1.0, self._vt):
+                        raise _KernelSkip("program solid is empty; IoU not evaluated")
+                else:
+                    s = self.solid(program)
+                    if s is None or not _local_solid_ok(s) or _is_empty(s) or not solid_ok(s):
+                        kind = "missing" if s is None else ("empty" if _local_solid_ok(s) and _is_empty(s)
+                                                            else "invalid")
+                        raise _KernelSkip(f"program solid is {kind}; IoU not evaluated")
+                    vs = float(s.volume())
+                    T = self._target
+                    vi = _checked(lambda: (s ^ T).volume(), s, T, what="intersection with the target")
+                vi = max(0.0, min(vi, vs, self._vt))
+                self._parts[k] = (vi, vs)
                 union = vs + self._vt - vi
                 v = 1.0 if union <= 0 else max(0.0, min(1.0, vi / union))
         else:
@@ -404,10 +686,86 @@ class _Guard:
         self._iou_cache[k] = v
         return v
 
+    def _local_parts(self, program: list[Action], ref: list[Action], box) -> tuple[float, float] | None:
+        """``(vol(S & T), vol(S))`` of the solid ``S`` of ``program`` from the known values of the
+        solid ``R`` of ``ref``, when ``S`` and ``R`` agree outside the box ``B = box``:
+        ``vol(S & T) = vol(R & T) - vol(R & B & T) + vol(S & B & T)`` and likewise for ``vol(S)``.
+        ``S & B`` is built from the operations whose prisms meet ``B`` only, each clipped to ``B``
+        (unions and differences commute with the clipping, and an operation outside ``B`` changes
+        nothing inside it), so neither whole solid is built and the target is only cut by ``B``.
+        Through-all holes span the extent of every addition of both programs (they remove the
+        same material as with the kernel's running extent, which always contains the material).
+        ``None`` when it does not apply (then the caller evaluates the whole solid)."""
+        known = self._parts.get(tuple(_akey(a) for a in ref))
+        if known is None:
+            return None
+        vi_ref, vs_ref = known
+        mk = self._mk
+        fn = getattr(mk, "action_to_manifold", None)
+        if fn is None:
+            return None
+        try:
+            eff_new = [a for a in resolve_fillets(program) if a is not None]
+            eff_ref = [a for a in resolve_fillets(ref) if a is not None]
+            ext_lo, ext_hi = np.full(3, _INF), np.full(3, -_INF)
+            for a in eff_new + eff_ref:
+                if _is_add(a):
+                    blo, bhi = _box(a)
+                    ext_lo, ext_hi = np.minimum(ext_lo, blo), np.maximum(ext_hi, bhi)
+            if not (np.all(np.isfinite(ext_lo)) and np.all(np.isfinite(ext_hi))):
+                return None
+            lo = np.maximum(np.asarray(box[0], dtype=np.float64), ext_lo)
+            hi = np.minimum(np.asarray(box[1], dtype=np.float64), ext_hi)
+            if np.any(hi <= lo):
+                return float(vi_ref), float(vs_ref)  # no material can differ: the solids agree
+            if float(np.prod(hi - lo)) > LOCAL_MAX_SHARE * float(np.prod(ext_hi - ext_lo)):
+                return None  # a box this large costs about as much as the whole solid
+            pad = 1e-6 * max(1.0, float(np.max(np.abs(np.concatenate([ext_lo, ext_hi])))))
+            lo, hi = lo - pad, hi + pad
+            m = mk._require()
+            B = m.Manifold.cube((hi - lo).tolist()).translate(lo.tolist())
+            extent = (ext_lo, ext_hi)
+            seg = getattr(mk, "DEFAULT_SEGMENTS", 64)
+
+            def inside(eff):
+                out = []
+                for a in eff:
+                    alo, ahi = _box(a)
+                    if not (np.any(alo > hi) or np.any(ahi < lo)):  # else nothing of it lies in B
+                        out.append(a)
+                return out
+
+            def local(eff, state):
+                for a in eff:
+                    part = fn(a, None, seg, extent=extent)
+                    if part is not None:
+                        part = part ^ B
+                        state = state + part if _is_add(a) else state - part
+                return state
+
+            in_ref, in_new = inside(eff_ref), inside(eff_new)
+            n = 0  # the common prefix is built once (manifold3d evaluates a shared node once)
+            while n < min(len(in_ref), len(in_new)) and _akey(in_ref[n]) == _akey(in_new[n]):
+                n += 1
+            prefix = local(in_ref[:n], m.Manifold())
+            T = self._target
+            tb = T ^ B
+            out = []
+            for eff in (in_ref[n:], in_new[n:]):
+                piece = local(eff, prefix)
+                v_in = _checked(lambda: (piece ^ tb).volume(), piece, T, what="local intersection")
+                v_all = _checked(lambda: piece.volume(), piece, what="local volume")
+                out.append((v_in, v_all))
+        except (_KernelSkip, ValueError):
+            return None
+        (a_in, a_all), (b_in, b_all) = out
+        return float(vi_ref) - a_in + b_in, float(vs_ref) - a_all + b_all
+
     def effect(self, prog_a: list[Action], prog_b: list[Action]) -> tuple[float, list | None]:
         """Volume (mm^3) of the symmetric difference of two programs' solids and its bounding box."""
         if self.mode == "exact":
             sa, sb = self.solid(prog_a), self.solid(prog_b)
+            _checked(lambda: 0.0, sa, sb, what="effect of a removal")
             d = (sa - sb) + (sb - sa)
             vol = float(d.volume())
             if d.is_empty():
@@ -427,11 +785,136 @@ class _Guard:
         if self._target is None:
             t = getattr(self._judge, "_target", None) if self._judge else None
             self._target = t if t is not None else self._mk.mesh_to_manifold(self._target_mesh)
+        if not solid_ok(self._target) or _is_empty(self._target):
+            raise _KernelSkip("target solid is missing, empty or invalid")
         return self._target
+
+    def target_volume(self) -> float:
+        if self.mode == "exact":
+            return float(self.target_solid().volume())
+        return float(np.count_nonzero(self._vtarget)) * self._vex.pitch ** 3
+
+    def target_bodies(self) -> int:
+        """Connected bodies of the target (decision 0038: a body the target has is not extra)."""
+        if getattr(self, "_n_target_bodies", None) is None:
+            self._n_target_bodies = len(self.target_solid().decompose())
+        return self._n_target_bodies
+
+    def components(self, program: list[Action]) -> list:
+        """Connected bodies of a program's solid (exact mode), largest first; pieces of no volume
+        (zero-thickness shells the booleans leave) are not counted."""
+        s = self.solid(program)
+        if s is None or not _local_solid_ok(s):
+            raise _KernelSkip("program solid is " + ("missing" if s is None else "invalid") + "; bodies not counted")
+        if s.is_empty():
+            raise _KernelSkip("program solid is empty; bodies not counted")
+        tiny = 1e-9 * max(1.0, abs(float(s.volume())))  # zero-thickness shells are not bodies
+        return sorted((c for c in s.decompose() if abs(float(c.volume())) > tiny), key=lambda c: -float(c.volume()))
+
+    def written(self, program: list[Action]) -> tuple[int, float]:
+        """``(bodies, IoU)`` of a program's result as the written ``model.stl`` shows it, read back
+        the way ``trimesh`` defaults read it (the way results are scored, decisions 0024 and 0025;
+        done with numpy in :func:`_stl_readback`, because importing trimesh costs seconds in a cold
+        command, decision 0043): the
+        exporter's mesh (``export._exact_solid_mesh`` when importable, else the kernel solid built
+        in one pass) as float32 STL. Faces that coincide exactly can read back other than the
+        kernel solid: zero-thickness shells survive the trip or not depending on the order and
+        evaluation of the booleans, and merged vertices can change the volume, so this, not the
+        guard's own solid, is what the final check of the pass compares."""
+        key = ("written",) + tuple(_akey(a) for a in program)
+        hit = self._iou_cache.get(key)
+        if hit is not None:
+            return hit
+        try:
+            from .export import _exact_solid_mesh
+        except ImportError:  # pragma: no cover - an older exporter
+            _exact_solid_mesh = None
+        if _exact_solid_mesh is not None:
+            got = _exact_solid_mesh(program)
+            if got is None:
+                return 0, 0.0
+            v, f = np.asarray(got[0], dtype=np.float64), np.asarray(got[1], dtype=np.int64).reshape(-1, 3)
+        else:  # pragma: no cover
+            s = self._mk.program_to_manifold(program)
+            if not _local_solid_ok(s):
+                raise _KernelSkip("program solid is invalid; the written result not checked")
+            if s.is_empty():
+                return 0, 0.0
+            mesh = s.to_mesh64()
+            v = np.asarray(mesh.vert_properties, dtype=np.float64)[:, :3]
+            f = np.asarray(mesh.tri_verts, dtype=np.int64).reshape(-1, 3)
+        if not len(f):
+            return 0, 0.0
+        back = self._mk.mesh_to_manifold(_stl_readback(v, f))
+        if back is None or not _local_solid_ok(back):
+            raise _KernelSkip("the written result does not read back as a manifold")
+        T = self.target_solid()
+        vb = float(back.volume())
+        vi = _checked(lambda: (back ^ T).volume(), back, T, what="written result with the target")
+        union = vb + self._vt - vi
+        out = (len(back.decompose()), 1.0 if union <= 0 else max(0.0, min(1.0, vi / union)))
+        self._iou_cache[key] = out
+        return out
+
+    def written_bodies(self, program: list[Action]) -> int:
+        """Connected bodies of the written result (:meth:`written`)."""
+        return self.written(program)[0]
+
+    def bound(self, old_actions: list, new_actions: list) -> float | None:
+        """Upper bound of the IoU loss when the operands ``old_actions`` (effective extrude/hole
+        actions, ``None`` for absent) become ``new_actions`` and nothing else changes: each union or
+        difference is 1-Lipschitz in the volume of the symmetric difference of an operand, so the
+        solid changes by at most ``d = sum |P_k xor P_k'|``, and with ``I <= U`` and ``U >=
+        volume(target)`` the IoU drops by at most ``2 d / volume(target)``. ``None`` when it cannot be
+        bounded this way (voxel guard, through-all holes, a kernel without ``action_to_manifold``)."""
+        if self.mode != "exact":
+            return None
+        mk = self._mk
+        fn = getattr(mk, "action_to_manifold", None)
+        if fn is None:
+            return None
+        d = 0.0
+        for a, b in zip(old_actions, new_actions):
+            if a is not None and b is not None and _akey(a) == _akey(b):
+                continue
+            d2 = _prism_change_2d(mk, a, b)
+            if d2 is not None:  # the same prism moved: a 2D boolean of the profiles is enough
+                d += d2
+                continue
+            parts = []
+            for x in (a, b):
+                if x is None:
+                    parts.append(None)
+                    continue
+                if x.op == "hole" and (x.params.get("z0") is None or x.params.get("z1") is None):
+                    return None
+                try:
+                    parts.append(fn(x))
+                except Exception:  # noqa: BLE001
+                    return None
+            pa, pb = parts
+            if pa is None and pb is None:
+                continue
+            if pa is None or pb is None:
+                one = pa if pb is None else pb
+                if not solid_ok(one):
+                    return None
+                d += float(one.volume())
+                continue
+            if not (solid_ok(pa) and solid_ok(pb)):
+                return None
+            d += _checked(lambda: (pa - pb).volume(), pa, pb, what="bound") + \
+                _checked(lambda: (pb - pa).volume(), pa, pb, what="bound")
+        vt = self.target_volume()
+        if vt <= 0:
+            return None
+        return 2.0 * d / vt
 
     def extra_pieces(self, program: list[Action]) -> list[tuple]:
         """Connected pieces of (program solid minus target): ``(lo, hi, volume)`` (exact mode)."""
-        diff = self.solid(program) - self.target_solid()
+        s, t = self.solid(program), self.target_solid()
+        _checked(lambda: 0.0, s, t, what="pieces outside the target")
+        diff = s - t
         out = []
         if diff.is_empty():
             return out
@@ -442,8 +925,46 @@ class _Guard:
 
     def part_volume(self, program: list[Action]) -> float:
         if self.mode == "exact":
-            return float(self.solid(program).volume())
+            s = self.solid(program)
+            if s is None or not _local_solid_ok(s):
+                raise _KernelSkip("program solid is missing or invalid; volume not measured")
+            return float(s.volume())
         return float(np.count_nonzero(self._vex.execute(program))) * self._vex.pitch ** 3
+
+
+def _prism_change_2d(mk, a, b) -> float | None:
+    """Upper bound of the volume of ``P(a) xor P(b)`` for two extrudes on one plane (or two bounded
+    holes on one axis), from 2D booleans of their profiles: with profiles ``A``, ``B`` and slabs
+    ``[a0, a1]``, ``[b0, b1]``, the symmetric difference of the prisms is at most
+    ``|A xor B| * max depth + max(|A|, |B|) * (|a0 - b0| + |a1 - b1|)``. ``None`` when it does not
+    apply (then the 3D booleans decide)."""
+    cs_fn = getattr(mk, "_cross_section", None)
+    if cs_fn is None or a is None or b is None or a.op != b.op or a.params.get("plane") != b.params.get("plane"):
+        return None
+    pa, pb = a.params, b.params
+    if a.op == "hole":
+        if pa.get("z0") is None or pa.get("z1") is None or pb.get("z0") is None or pb.get("z1") is None:
+            return None
+        A = {"type": "circle", "cx": pa["cx"], "cy": pa["cy"], "r": pa["r"]}
+        B = {"type": "circle", "cx": pb["cx"], "cy": pb["cy"], "r": pb["r"]}
+    elif a.op == "extrude" and pa.get("mode") == pb.get("mode"):
+        A, B = pa["profile"], pb["profile"]
+    else:
+        return None
+    try:
+        seg = int(getattr(mk, "DEFAULT_SEGMENTS", 96))
+        ca = cs_fn(A, seg)
+        if _num_equal(A, B, 0.0):
+            cb, sym = ca, 0.0
+        else:
+            cb = cs_fn(B, seg)
+            sym = float((ca - cb).area()) + float((cb - ca).area())
+        a0, a1, b0, b1 = (float(pa["z0"]), float(pa["z1"]), float(pb["z0"]), float(pb["z1"]))
+        area = max(float(ca.area()), float(cb.area()))
+    except Exception:  # noqa: BLE001 - fall back to the 3D booleans
+        return None
+    v = sym * max(a1 - a0, b1 - b0) + area * (abs(a0 - b0) + abs(a1 - b1))
+    return v if math.isfinite(v) and v >= 0 else None
 
 
 class _Screen:
@@ -465,9 +986,13 @@ class _Screen:
             f = int(math.ceil(max(grid.shape) / SCREEN_MAX_RES))
             if f > 1:
                 shp = tuple(s // f for s in grid.shape)
-                g = grid[: shp[0] * f, : shp[1] * f, : shp[2] * f]
-                g = g.reshape(shp[0], f, shp[1], f, shp[2], f).mean(axis=(1, 3, 5)) >= 0.5
-                grid, pitch = g, float(pitch) * f
+                u = np.ascontiguousarray(grid[: shp[0] * f, : shp[1] * f, : shp[2] * f]).view(np.uint8)
+                acc = np.zeros(shp, dtype=np.uint16)
+                for i in range(f):  # block sums by strided views (several times faster than a float mean)
+                    for j in range(f):
+                        for k in range(f):
+                            acc += u[i::f, j::f, k::f]
+                grid, pitch = 2 * acc >= f ** 3, float(pitch) * f
             self.target = grid
             self.n_target = int(np.count_nonzero(grid))
             self.ex = VoxelExecutor(grid.shape, origin, float(pitch))
@@ -570,7 +1095,7 @@ class _State:
                  hints, preferred, log):
         self.items = items
         self.guard = guard
-        self.screen = screen
+        self._screen = screen  # a _Screen, or a callable that builds one when first needed
         self.min_feature = min_feature
         self.budget = budget
         self.hints = hints
@@ -578,25 +1103,66 @@ class _State:
         self.log = log
         self.target_mesh = None
         self.base = None  # exact (or voxel) IoU of the input, computed lazily
-        self.cur = None  # IoU of self.items when known
-        self.lossless_loss = 0.0  # net loss of stages 1, 2, 3, 5, 6
-        self.small_loss = 0.0  # net loss of stage 4
+        self.cur = None  # IoU of self.items when known (None after a change kept on a bound)
+        self.lossless_loss = 0.0  # net loss (upper bound) of the lossless stages
+        self.small_loss = 0.0  # net loss (upper bound) of the dirt stages (unify, bodies, small)
         self.next_id = 0
         self.unproven = False
         self.deadline = None  # perf_counter time after which no evaluation is started
+        self.hard_deadline = None  # the caller's deadline (or the pass's own budget)
         self.timed_out = False  # True once the stage's time is spent (logged once per stage)
         self.stage = None
         self._dirt_cache = None  # (items, proxy dirt of those items)
+        self.pass_end = None  # latest end of the pass: its start plus TIME_BUDGET_MS, or the caller's deadline
+        self.bodies_of = None  # (items, bodies) counted at the end of the last stage that changed the solid
+        self.change_snaps: list = []  # state before each change of the current stage (see :meth:`snap`)
+        self.input_items = items  # the items of the input program
+        self.known = None  # the last items whose exact IoU was evaluated (reference of local evaluations)
+        self.final_program = None  # set by the final check when it falls back
+        self.geom_changed = False  # a change of this stage was evaluated or bounded (not identical)
+
+    @property
+    def screen(self) -> "_Screen":
+        if not isinstance(self._screen, _Screen):
+            self._screen = self._screen()
+        return self._screen
 
     def program(self, items=None) -> list[Action]:
         return _emit(self.items if items is None else items)
 
+    def cap(self) -> float:
+        """Total IoU loss the pass may still have: ``budget``, and never below ``SUCCESS_IOU`` for a
+        program that starts at or above it, both less ``WRITE_MARGIN`` (the written float32 result is
+        scored, not this guard's solid)."""
+        c = self.budget
+        if self.base is not None and self.base >= SUCCESS_IOU:
+            c = min(c, self.base - SUCCESS_IOU)
+        return max(0.0, c - WRITE_MARGIN)
+
+    def _eval(self, items) -> float:
+        """Guard IoU of ``items``, locally from the last evaluated items when that applies."""
+        prog = _emit(items)
+        box = None if self.known is None else _change_box(self.known, items)
+        if box is None:
+            return self.guard.iou(prog)
+        return self.guard.iou(prog, _emit(self.known), box)
+
     def ensure_base(self):
         if self.base is None:
             self.base = self.guard.iou(self.log["_input_program"])
+            self.known = self.input_items
         if self.cur is None:
-            self.cur = self.guard.iou(self.program())
+            self.cur = self._eval(self.items)
+            self.known = self.items
+            # the bounds spent since the last evaluation are replaced by the exact loss
+            self.small_loss = (self.base - self.cur) - self.lossless_loss
         return self.base
+
+    def _fits(self, loss: float, dirt: bool) -> bool:
+        total = self.lossless_loss + self.small_loss + loss
+        if total > self.cap() + 1e-12:
+            return False
+        return dirt or self.lossless_loss + loss <= LOSSLESS_TOL + 1e-12
 
     def dirt_grows(self, new_items, stage: str) -> bool:
         """True when a change of the geometry stages (unify, tidy) would add a sliver or a pair of
@@ -608,8 +1174,23 @@ class _State:
             self._dirt_cache = (self.items, _proxy_dirt(self.items, self.min_feature))
         return _proxy_dirt(new_items, self.min_feature) > self._dirt_cache[1]
 
-    def try_change(self, new_items, stage: str, ops, note: str, *, small: bool = False) -> bool:
-        """Evaluate ``new_items`` and keep them if the guard holds."""
+    def snap(self) -> None:
+        """Remember the state before a change of the geometry, so that the stage can be undone from
+        that change on (:meth:`restore`) instead of as a whole."""
+        self.change_snaps.append((self.items, self.cur, self.lossless_loss, self.small_loss, self.known,
+                                  self.unproven, len(self.log["changes"]), len(self.log["removed_small"])))
+
+    def restore(self, k: int) -> None:
+        """Undo the changes of the current stage from its ``k``-th on."""
+        (self.items, self.cur, self.lossless_loss, self.small_loss, self.known, self.unproven, nc,
+         nr) = self.change_snaps[k]
+        del self.log["changes"][nc:]
+        del self.log["removed_small"][nr:]
+        del self.change_snaps[k:]
+
+    def try_change(self, new_items, stage: str, ops, note: str, *, small: bool | None = None) -> bool:
+        """Evaluate ``new_items`` and keep them if the guard holds. ``small``: the change spends the
+        dirt stages' budget (default: when ``stage`` is one of ``DIRT_STAGES``)."""
         if self.out_of_time():
             return False
         try:
@@ -620,27 +1201,30 @@ class _State:
             return False
         if self.dirt_grows(new_items, stage):
             return False
+        small = (stage in DIRT_STAGES) if small is None else bool(small)
         self.ensure_base()
         before = self.cur
-        after = self.guard.iou(prog)
+        try:
+            after = self._eval(new_items)
+        except _KernelSkip:
+            return False  # this candidate's solid cannot be evaluated (e.g. empty): not taken
         loss = before - after
-        if small:
-            ok = self.small_loss + loss <= self.budget + 1e-12
-        else:
-            ok = self.lossless_loss + loss <= LOSSLESS_TOL + 1e-12
-        if not ok:
+        if not self._fits(loss, small):
             return False
+        self.snap()
         if small:
             self.small_loss += loss
         else:
             self.lossless_loss += loss
         self.items = new_items
+        self.known = new_items
         self.cur = after
+        self.geom_changed = True
         self.log["changes"].append({"stage": stage, "ops": sorted(int(o) for o in ops), "iou_before": before,
                                     "iou_after": after, "note": note})
         return True
 
-    def apply_proven(self, new_items, stage: str, ops, note: str) -> bool:
+    def apply_proven(self, new_items, stage: str, ops, note: str, *, topology: bool = True) -> bool:
         """Keep a change that leaves the solid identical by construction (no evaluation)."""
         try:
             prog = _emit(new_items)
@@ -648,11 +1232,49 @@ class _State:
             return False
         if program_valid(prog) is not None or self.dirt_grows(new_items, stage):
             return False
+        self.snap()
         self.items = new_items
         self.unproven = True
+        if topology:  # same point set, but bodies that only touch may split: counted at the stage's end
+            self.geom_changed = True
         self.log["changes"].append({"stage": stage, "ops": sorted(int(o) for o in ops), "iou_before": self.cur,
                                     "iou_after": self.cur, "note": note + " (identical solid by construction)"})
         return True
+
+    def try_bounded(self, new_items, stage: str, ops, note: str) -> bool:
+        """Keep a change of a dirt stage on an upper bound of its IoU loss (:meth:`_Guard.bound`)
+        when the bound fits the budget left; otherwise evaluate it (:meth:`try_change`)."""
+        if self.out_of_time():
+            return False
+        try:
+            prog = _emit(new_items)
+        except ValueError:
+            return False
+        if program_valid(prog) is not None or self.dirt_grows(new_items, stage):
+            return False
+        old_eff, new_eff = _effective(self.items), _effective(new_items)
+        ids = sorted(set(old_eff) | set(new_eff))
+        b = self.guard.bound([old_eff.get(i) for i in ids], [new_eff.get(i) for i in ids])
+        if b is not None:
+            if self.base is None:
+                self.base = self.guard.iou(self.log["_input_program"])
+                self.known = self.input_items
+                if [_akey(a) for a in self.program()] == [_akey(a) for a in self.log["_input_program"]]:
+                    self.cur = self.base
+            if self._fits(b, True):
+                self.snap()
+                self.small_loss += b
+                self.items = new_items
+                self.cur = None
+                self.unproven = True
+                self.geom_changed = True
+                self.log["changes"].append({"stage": stage, "ops": sorted(int(o) for o in ops), "iou_before": None,
+                                            "iou_after": None, "note": f"{note} (bounded: loss <= {b:.2e})"})
+                return True
+        return self.try_change(new_items, stage, ops, note, small=True)
+
+    def past_hard_deadline(self) -> bool:
+        return self.hard_deadline is not None and time.perf_counter() >= self.hard_deadline
 
     def out_of_time(self) -> bool:
         """True once the time budget is spent, or would be by one more evaluation of the average
@@ -681,13 +1303,12 @@ def _stage_merge(st: _State) -> None:
     # stop actions carry no geometry
     if any(a.op == "stop" for _, a in st.items):
         ids = [iid for iid, a in st.items if a.op == "stop"]
-        st.apply_proven([(i, a) for i, a in st.items if a.op != "stop"], "merge", ids, "removed stop")
+        st.apply_proven([(i, a) for i, a in st.items if a.op != "stop"], "merge", ids, "removed stop", topology=False)
     changed = True
     rounds = 0
     while changed and rounds < 50:
         rounds += 1
         changed = _merge_cylinders(st) or _merge_slabs(st) or _cancel_pairs(st)
-    _block_fill(st)
 
 
 def _between_conflict(items, i, j, box, kinds) -> bool:
@@ -885,6 +1506,13 @@ def _block_fill(st: _State) -> None:
         trial_prog = _emit(base + rest)
     except ValueError:
         return
+    # cheap first: on the voxel screen, the material the block adds must fall into few enough pieces
+    # to be cut away again; only then the exact pieces (a boolean with the target) are worth computing
+    if st.screen.ok and st.screen.target is not None and \
+            _screen_pieces(st, trial_prog, cur_prog) + len(holes) + 1 >= len(adds):
+        return
+    if st.out_of_time():
+        return
     # what is still in excess of the target must be boxes or cylinders
     pieces = st.guard.extra_pieces(trial_prog)
     vpart = max(st.guard.part_volume(cur_prog), 1e-9)
@@ -901,6 +1529,23 @@ def _block_fill(st: _State) -> None:
         return
     new = base + [(st.new_id(), c) for c in cuts] + rest
     st.try_change(new, "merge", adds, f"block: {len(adds)} additions -> 1 block and {len(holes) + len(cuts)} cuts")
+
+
+def _screen_pieces(st: _State, trial_prog, cur_prog) -> int:
+    """Connected pieces (above 0.02% of the part's voxels) of ``trial_prog`` outside the target on
+    the voxel screen (the exact rule of the block stage, on voxels); 0 when scipy is missing (the
+    exact check decides then)."""
+    try:
+        from scipy import ndimage
+    except ImportError:  # pragma: no cover
+        return 0
+    g_cur = st.screen.grid(cur_prog)
+    extra = st.screen.grid(trial_prog) & ~st.screen.target
+    lab, n = ndimage.label(extra)
+    if not n:
+        return 0
+    sizes = np.bincount(lab.ravel())[1:]
+    return int(np.count_nonzero(sizes >= max(2, TINY_FRAC * int(np.count_nonzero(g_cur)))))
 
 
 def _fit_cut(lo, hi, vol):
@@ -1007,6 +1652,7 @@ def _drop_loss(st: _State, new_items, ids, ref_prog) -> float:
 
 
 def _stage_drop(st: _State) -> None:
+    _block_fill(st)  # a shorter program, like the removals below: after the dirt stages had their time
     evals = 0
     # cuts that touch nothing: identical solid without them
     k = 0
@@ -1024,6 +1670,8 @@ def _stage_drop(st: _State) -> None:
     for iid, a in st.items:
         if a.op not in ("extrude", "hole", "fillet"):
             continue
+        if st.out_of_time():
+            return
         new = _remove_ids(st.items, [iid])
         if not any(_is_add(x) for _, x in new):
             continue
@@ -1104,20 +1752,72 @@ def _faces(items):
                 out += [(ua, cx - w / 2, iid, ("u0",)), (ua, cx + w / 2, iid, ("u1",)),
                         (va, cy - h / 2, iid, ("v0",)), (va, cy + h / 2, iid, ("v1",))]
             elif pr["type"] == "polygon":
-                # a face only where an edge is parallel to the axis (both ends share the coordinate)
-                pts = [(float(q[0]), float(q[1])) for q in pr["points"]]
-                edges = list(zip(pts, pts[1:] + pts[:1]))
-                us = sorted({a[0] for a, b in edges if a[0] == b[0]})
-                vs = sorted({a[1] for a, b in edges if a[1] == b[1]})
-                out += [(ua, u, iid, ("pu", u)) for u in us] + [(va, v, iid, ("pv", v)) for v in vs]
+                out += [(ax, v, iid, key) for ax, v, key in _polygon_axis_faces(pr["points"], ua, va)]
         elif e.op == "hole" and p.get("z0") is not None and p.get("z1") is not None:
             out.append((na, float(p["z0"]), iid, ("z0",)))
             out.append((na, float(p["z1"]), iid, ("z1",)))
     return out
 
 
+AXIS_EDGE_TOL = 4e-5  # |du| / length below which a polygon edge is a face along u (cleanliness counts
+# faces as parallel when 1 - |cos| < 1e-9, i.e. below about 4.5e-5)
+
+
+def _polygon_axis_faces(points, ua: int, va: int) -> list[tuple[int, float, tuple]]:
+    """Faces of a polygon profile along its plane's axes: ``(world axis, value, key)`` for every
+    edge parallel to an axis (within ``AXIS_EDGE_TOL``), edges on one line merged; ``key`` is
+    ``("pu" | "pv", point indices)`` and setting it moves those points' coordinate."""
+    pts = [(float(q[0]), float(q[1])) for q in points]
+    n = len(pts)
+    out = []
+    for c, (name, ax) in enumerate((("pu", ua), ("pv", va))):
+        groups: list = []  # [value, set of indices]
+        for k in range(n):
+            a, b = pts[k], pts[(k + 1) % n]
+            length = math.hypot(b[0] - a[0], b[1] - a[1])
+            if length <= 0 or abs(a[c] - b[c]) > AXIS_EDGE_TOL * length:
+                continue
+            v = 0.5 * (a[c] + b[c])
+            for g in groups:
+                if abs(g[0] - v) <= COINCIDENT_EPS:
+                    g[1].update((k, (k + 1) % n))
+                    break
+            else:
+                groups.append([v, {k, (k + 1) % n}])
+        for v, idx in sorted(groups, key=lambda g: g[0]):
+            vals = [pts[i][c] for i in idx]
+            if max(vals) - min(vals) <= 1e-12:
+                v = vals[0]  # an exact face keeps its exact value
+            out.append((ax, v, (name, tuple(sorted(idx)))))
+    return out
+
+
+def _written(v: float) -> float:
+    """``v`` as a program file stores it (``FLOAT_DP`` decimals)."""
+    return round(float(v), FLOAT_DP)
+
+
+def _rect_side_values(lo: float, hi: float, keep_lo: bool, keep_hi: bool) -> tuple[float, float]:
+    """``(centre, size)`` of a rect side pair ``lo``, ``hi`` such that the written centre and size
+    give the written sides exactly: a size of an odd number of grid steps (``10**-FLOAT_DP``) puts
+    a side half a step off the grid, i.e. a near-coincident face where the sides were meant to meet
+    another face, so the side not kept moves out by one step (outwards: a side that touched
+    another face keeps touching it, it does not open a gap)."""
+    q = 10.0 ** -FLOAT_DP
+    a, b = _written(lo), _written(hi)
+    if round((b - a) / q) % 2:
+        if keep_lo and not keep_hi:
+            b += q
+        else:
+            a -= q
+    return _written((a + b) / 2), _written(b - a)
+
+
 def _set_faces(action: Action, sets: dict) -> Action | None:
-    """Set faces of one action: ``sets`` maps keys of :func:`_faces` to new values."""
+    """Set faces of one action: ``sets`` maps keys of :func:`_faces` to new values. Values are
+    stored as a program file writes them (``FLOAT_DP`` decimals), and a rect keeps its moved sides
+    exact after that rounding (:func:`_rect_side_values`)."""
+    sets = {k: _written(v) for k, v in sets.items()}
     p = copy.deepcopy(action.params)
     if "z0" in [k[0] for k in sets] or "z1" in [k[0] for k in sets]:
         for k, v in sets.items():
@@ -1131,13 +1831,19 @@ def _set_faces(action: Action, sets: dict) -> Action | None:
         u1 = sets.get(("u1",), u1)
         v0 = sets.get(("v0",), v0)
         v1 = sets.get(("v1",), v1)
-        if any(k[0] in ("u0", "u1", "v0", "v1") for k in sets):
-            pr["cx"], pr["w"] = (u0 + u1) / 2, u1 - u0
-            pr["cy"], pr["h"] = (v0 + v1) / 2, v1 - v0
+        if any(k[0] in ("u0", "u1") for k in sets):
+            pr["cx"], pr["w"] = _rect_side_values(u0, u1, ("u0",) in sets, ("u1",) in sets)
+        if any(k[0] in ("v0", "v1") for k in sets):
+            pr["cy"], pr["h"] = _rect_side_values(v0, v1, ("v0",) in sets, ("v1",) in sets)
     elif pr is not None and pr["type"] == "polygon":
+        pr["points"] = [[float(q[0]), float(q[1])] for q in pr["points"]]
         for k, v in sets.items():
             if k[0] in ("pu", "pv"):
                 c = 0 if k[0] == "pu" else 1
+                if isinstance(k[1], tuple):  # point indices (:func:`_polygon_axis_faces`)
+                    for i in k[1]:
+                        pr["points"][i][c] = float(v)
+                    continue
                 for q in pr["points"]:
                     if abs(float(q[c]) - k[1]) <= 1e-12:
                         q[c] = float(v)
@@ -1149,35 +1855,292 @@ def _set_faces(action: Action, sets: dict) -> Action | None:
     return a
 
 
-def _stage_unify(st: _State) -> None:
+def _op_boxes(items) -> dict:
+    """id -> finite bounding box of the effective extrude/hole prism."""
+    out = {}
+    for iid, e in _effective(items).items():
+        lo, hi = _box(e)
+        out[iid] = (np.maximum(lo, -1e12), np.minimum(hi, 1e12))
+    return out
+
+
+def _near_clusters(items, mf: float) -> list[tuple[int, list, int]]:
+    """Clusters of near-coincident faces: ``(axis, faces, pairs)`` with ``faces`` entries of
+    :func:`_faces`. Two faces of different operations are linked when they are parallel, closer than
+    ``mf`` and further apart than ``COINCIDENT_EPS``, and their operations overlap in projection
+    (within ``mf``) -- the rule of decision 0025 estimated on the operations. Clusters with the
+    most linked pairs come first."""
+    faces = _faces(items)
+    boxes = _op_boxes(items)
+    out = []
+    for axis in range(3):
+        fs = sorted((f for f in faces if f[0] == axis), key=lambda f: f[1])
+        others = [x for x in range(3) if x != axis]
+        parent = list(range(len(fs)))
+
+        def find(k):
+            while parent[k] != k:
+                parent[k] = parent[parent[k]]
+                k = parent[k]
+            return k
+
+        linked = set()
+        for i in range(len(fs)):
+            for j in range(i + 1, len(fs)):
+                gap = fs[j][1] - fs[i][1]
+                if gap >= mf:
+                    break
+                a_id, b_id = fs[i][2], fs[j][2]
+                if a_id == b_id or gap <= COINCIDENT_EPS or a_id not in boxes or b_id not in boxes:
+                    continue
+                (alo, ahi), (blo, bhi) = boxes[a_id], boxes[b_id]
+                if not all(alo[o] <= bhi[o] + mf and blo[o] <= ahi[o] + mf for o in others):
+                    continue
+                parent[find(i)] = find(j)
+                linked.add((min(a_id, b_id), max(a_id, b_id)))
+        if not linked:
+            continue
+        groups: dict = {}
+        for k in range(len(fs)):
+            groups.setdefault(find(k), []).append(fs[k])
+        for cl in groups.values():
+            if len(cl) < 2:
+                continue
+            ids = {f[2] for f in cl}
+            n = sum(1 for p in linked if p[0] in ids and p[1] in ids)
+            if n:
+                out.append((axis, cl, n))
+    out.sort(key=lambda t: (-t[2], t[0], t[1][0][1]))
+    return out
+
+
+def _unify_targets(st: _State, axis: int, cl: list, vol: dict) -> list[float]:
+    """Values to try for one cluster, best first: a mesh hint inside it, the value of the largest
+    operation, then the other values by the volume of the operations that hold them."""
+    vals = [f[1] for f in cl]
+    lo, hi = min(vals), max(vals)
+    out: list[float] = []
+    hint = [h for h in _hint_planes(st.hints, axis) if lo - TIDY_TOL <= h <= hi + TIDY_TOL]
+    if hint:
+        out.append(min(hint, key=lambda h: min(abs(h - v) for v in vals)))
+    weight: dict = {}
+    for f in cl:
+        k = round(f[1], 9)
+        weight[k] = weight.get(k, 0.0) + vol.get(f[2], 0.0)
+    for k in sorted(weight, key=lambda k: (-weight[k], k)):
+        v = next(f[1] for f in cl if round(f[1], 9) == k)
+        if all(abs(v - o) > 1e-12 for o in out):
+            out.append(v)
+    return out
+
+
+def _unify_faces(st: _State) -> None:
+    """Near-coincident faces set to one value, cluster by cluster; whole clusters first, then the
+    single pairs of a cluster that cannot move as a whole. Spends at most
+    ``max(UNIFY_MIN_EVALS, UNIFY_EVALS_PER_OP * operations)`` exact evaluations (changes kept on a
+    bound cost none)."""
     mf = st.min_feature
-    if mf > 0:
-        faces = _faces(st.items)
+    n_ops = sum(1 for _, a in st.items if a.op in ("extrude", "hole", "fillet"))
+    max_evals = max(UNIFY_MIN_EVALS, int(round(UNIFY_EVALS_PER_OP * n_ops)))
+    ev0 = st.guard.evals
+    tried: set = set()
+    _unify_micro(st)
+    _snap_vertices(st)
+    clusters = _near_clusters(st.items, mf)
+    if len(clusters) > 1:
+        vol = {iid: _prism_volume(a) for iid, a in _effective(st.items).items()}
+        picks = []
+        for axis, cl, _n in clusters:
+            if len({f[2] for f in cl}) == len(cl):
+                targets = _unify_targets(st, axis, cl, vol)
+                if targets:
+                    picks.append((axis, cl, targets[0]))
+        _unify_batch(st, picks)
+    _unify_overlaps(st, max(OVERLAP_MIN_TRIES, n_ops // 2))
+    for _round in range(3 * max(1, n_ops)):
+        if st.out_of_time() or st.guard.evals - ev0 >= max_evals:
+            return
+        clusters = _near_clusters(st.items, mf)
         eff = _effective(st.items)
         vol = {iid: _prism_volume(a) for iid, a in eff.items()}
-        for axis in range(3):
-            fs = sorted((f for f in faces if f[0] == axis), key=lambda f: f[1])
-            clusters, cur = [], []
-            for f in fs:
-                if cur and f[1] - cur[0][1] >= mf:
-                    clusters.append(cur)
-                    cur = []
-                cur.append(f)
-            if cur:
-                clusters.append(cur)
-            for cl in clusters:
-                vals = [f[1] for f in cl]
-                if max(vals) - min(vals) <= 1e-9 or len({f[2] for f in cl}) < 2:
+        progressed = False
+        for axis, cl, _n in clusters:
+            ids = [f[2] for f in cl]
+            if len(ids) != len(set(ids)):
+                continue  # two faces of one operation: a sliver, left to the small stage
+            key = (axis, tuple(sorted((f[2], round(f[1], 9)) for f in cl)))
+            if key in tried:
+                continue
+            tried.add(key)
+            for target in _unify_targets(st, axis, cl, vol)[:3]:
+                if st.out_of_time() or st.guard.evals - ev0 >= max_evals:
+                    return
+                if _apply_face_sets(st, cl, target, f"faces along {'xyz'[axis]} near {target:.3f} set to one value"):
+                    progressed = True
+                    break
+            else:
+                progressed = _unify_pairs(st, axis, cl, ev0, max_evals) or progressed
+            if progressed:
+                break  # faces moved: recompute the clusters
+        if not progressed:
+            return
+
+
+def _unify_micro(st: _State) -> None:
+    """Faces of a near cluster closer than ``MICRO_GAP`` to each other (rounding of the search's
+    numbers, a rect side half a grid step off) set to one value: the value of the largest
+    operation among them, in one batch. Such moves change the solid by almost nothing, so their
+    bound fits and they cost no evaluation."""
+    clusters = _near_clusters(st.items, st.min_feature)
+    if not clusters:
+        return
+    vol = {iid: _prism_volume(a) for iid, a in _effective(st.items).items()}
+    picks = []
+    for axis, cl, _n in clusters:
+        group: list = []
+        for f in sorted(cl, key=lambda f: f[1]) + [None]:
+            if f is not None and (not group or f[1] - group[-1][1] <= MICRO_GAP):
+                group.append(f)
+                continue
+            ids = [g[2] for g in group]
+            if len(group) > 1 and len(set(ids)) == len(ids) and group[-1][1] - group[0][1] > COINCIDENT_EPS:
+                on_grid = [g for g in group if abs(_written(g[1]) - g[1]) <= 1e-9] or group
+                target = _written(max(on_grid, key=lambda g: (vol.get(g[2], 0.0), -g[2]))[1])
+                picks.append((axis, group, target))
+            group = [f] if f is not None else []
+    _unify_batch(st, picks)
+
+
+def _unify_overlaps(st: _State, max_tries: int) -> None:
+    """Two additions where a face of one lies inside the other, closer than ``min_feature`` to the
+    other's opposite face, make a near-coincident pair, and making those faces meet exactly would
+    split the solid (:func:`_makes_touch`). The face is moved through the other addition instead:
+    flush with its far face (the same orientation: one face), else ``OVERLAP_DEPTH * min_feature``
+    past the near face. Inside the other's material the solid does not change, which the exact
+    evaluation confirms. At most ``max_tries`` changes are tried."""
+    mf = st.min_feature
+    tried: set = set()
+    for _round in range(max_tries):
+        if st.out_of_time():
+            return
+        eff = _effective(st.items)
+        adds = {i: _box(a) for i, a in eff.items() if _is_add(a)}
+        faces = _faces(st.items)
+        found = None
+        for i, (alo, ahi) in adds.items():
+            for j, (blo, bhi) in adds.items():
+                if i == j:
                     continue
-                ids = [f[2] for f in cl]
-                if len(ids) != len(set(ids)):
-                    continue  # two faces of one operation: a sliver, left to stage 4
-                hint = [h for h in _hint_planes(st.hints, axis) if min(vals) - TIDY_TOL <= h <= max(vals) + TIDY_TOL]
-                if hint:
-                    target = min(hint, key=lambda h: min(abs(h - v) for v in vals))
-                else:
-                    target = max(cl, key=lambda f: (vol.get(f[2], 0.0), -f[2]))[1]
-                _apply_face_sets(st, cl, target, f"faces along {'xyz'[axis]} near {target:.3f} set to one value")
+                for ax in range(3):
+                    others = [o for o in range(3) if o != ax]
+                    if not all(alo[o] < bhi[o] - 1e-9 and blo[o] < ahi[o] - 1e-9 for o in others):
+                        continue
+                    # (face value of i, the near face of j, the far face of j, inward sign)
+                    for v, near, far, sgn in ((ahi[ax], blo[ax], bhi[ax], 1.0), (alo[ax], bhi[ax], blo[ax], -1.0)):
+                        d = sgn * (v - near)  # how far i's face is inside j
+                        if not (COINCIDENT_EPS < d < mf and sgn * (far - v) > 0):
+                            continue
+                        if not (alo[ax] < near < ahi[ax]):
+                            continue  # i must reach across j's near face
+                        fs = [f for f in faces if f[2] == i and f[0] == ax and abs(f[1] - v) <= 1e-9]
+                        for new_v in (_written(far), _written(near + sgn * OVERLAP_DEPTH * mf)):
+                            if sgn * (far - new_v) < 0 or (i, ax, new_v) in tried or not fs:
+                                continue
+                            found = (i, j, ax, new_v, fs)
+                            break
+                        if found:
+                            break
+                    if found:
+                        break
+                if found:
+                    break
+            if found:
+                break
+        if found is None:
+            return
+        i, j, ax, new_v, fs = found
+        tried.add((i, ax, new_v))
+        got = _face_sets(st.items, fs, new_v)
+        if got is not None and st.try_change(got[0], "unify", got[1], f"face of {i} along {'xyz'[ax]} moved "
+                                             f"through {j} (to {new_v:.3f}): the two no longer have near faces",
+                                             small=True):
+            eff = _effective(st.items)
+            (alo, ahi), (blo, bhi) = _box(eff[i]), _box(eff[j])
+            if np.all(alo >= blo - 1e-9) and np.all(ahi <= bhi + 1e-9):  # i now inside j: likely redundant
+                st.try_change(_remove_ids(st.items, [i]), "unify", [i], f"removed {i}: inside {j} after the move",
+                              small=True)
+
+
+def _snap_vertices(st: _State) -> None:
+    """Polygon profiles on one plane whose vertices lie within ``MICRO_GAP`` of each other (a
+    profile the search found twice, with rounding differences): the vertices of the smaller
+    operation are set to the larger one's, so their slanted edges become one face instead of a
+    near-coincident pair. One change, bounded or evaluated."""
+    eff = _effective(st.items)
+    polys = [(iid, a) for iid, a in eff.items() if a.op == "extrude" and a.params["profile"]["type"] == "polygon"]
+    if len(polys) < 2:
+        return
+    vol = {iid: _prism_volume(a) for iid, a in polys}
+    moved: dict = {}  # id -> new points
+    for x in range(len(polys)):
+        for y in range(x + 1, len(polys)):
+            (i, a), (j, b) = polys[x], polys[y]
+            if a.params["plane"] != b.params["plane"]:
+                continue
+            big, small = (i, j) if (vol[i], -i) >= (vol[j], -j) else (j, i)
+            if small in moved or big in moved:
+                continue
+            ref = np.asarray(eff[big].params["profile"]["points"], dtype=np.float64)
+            pts = np.asarray(eff[small].params["profile"]["points"], dtype=np.float64)
+            dist = np.linalg.norm(pts[:, None, :] - ref[None, :, :], axis=2)
+            k = np.argmin(dist, axis=1)
+            near = (dist[np.arange(len(pts)), k] <= MICRO_GAP) & (dist[np.arange(len(pts)), k] > 1e-9)
+            if not near.any():
+                continue
+            new = pts.copy()
+            new[near] = ref[k[near]]
+            moved[small] = new.tolist()
+    if not moved:
+        return
+    new_items = list(st.items)
+    for n, (iid, a) in enumerate(new_items):
+        if iid in moved and a.op == "extrude":
+            p = copy.deepcopy(a.params)
+            p["profile"]["points"] = moved[iid]
+            na = Action(a.op, p)
+            try:
+                REGISTRY.validate(na)
+            except ValueError:
+                return
+            new_items[n] = (iid, na)
+    st.try_bounded(new_items, "unify", sorted(moved), f"vertices of {len(moved)} polygon(s) set to those of a "
+                                                         "nearly identical profile")
+
+
+def _unify_pairs(st: _State, axis: int, cl: list, ev0: int, max_evals: int) -> bool:
+    """One operation's faces of a cluster moved onto another operation's value (both directions)."""
+    by_id: dict = {}
+    for f in cl:
+        by_id.setdefault(f[2], []).append(f)
+    ids = sorted(by_id)
+    for a in ids:
+        for b in ids:
+            if a == b:
+                continue
+            target = by_id[b][0][1]
+            if all(abs(f[1] - target) <= 1e-12 for f in by_id[a]):
+                continue
+            if st.out_of_time() or st.guard.evals - ev0 >= max_evals:
+                return False
+            if _apply_face_sets(st, by_id[a], target, f"faces of {a} along {'xyz'[axis]} set to {target:.3f} "
+                                                       f"(the value of {b})"):
+                return True
+    return False
+
+
+def _stage_unify(st: _State) -> None:
+    if st.min_feature > 0:
+        _unify_faces(st)
     _unify_radii(st)
     _unify_depths(st)
     # faces that now coincide can make slabs touch or holes line up: merge again
@@ -1189,23 +2152,86 @@ def _stage_unify(st: _State) -> None:
         c["note"] += " (after unify)"
 
 
-def _apply_face_sets(st, faces, target, note) -> bool:
+def _face_sets(items, faces, target):
+    """``(new items, ids)`` with ``faces`` (entries of :func:`_faces`) set to ``target``, or ``None``."""
     by_id: dict = {}
     for _, v, iid, key in faces:
         if abs(v - target) > 1e-12:
             by_id.setdefault(iid, {})[key] = target
     if not by_id:
-        return False
-    new = list(st.items)
+        return None
+    new = list(items)
     for k, (iid, a) in enumerate(new):
         if iid in by_id:
             if a.op not in ("extrude", "hole"):
-                return False
+                return None
             na = _set_faces(a, by_id[iid])
             if na is None:
-                return False
+                return None
             new[k] = (iid, na)
-    return st.try_change(new, "unify", list(by_id), note)
+    return new, list(by_id)
+
+
+def _makes_touch(old_items, new_items, ids) -> bool:
+    """True when a change of the operations ``ids`` turns two additions that overlapped into two
+    that only touch (a face of one exactly on the opposite face of the other, their boxes
+    overlapping across): manifold3d keeps such solids apart, so the result would gain a body."""
+    old_eff, new_eff = _effective(old_items), _effective(new_items)
+    adds_new = {i: _box(a) for i, a in new_eff.items() if _is_add(a)}
+    adds_old = {i: _box(a) for i, a in old_eff.items() if _is_add(a)}
+    for i in ids:
+        if i not in adds_new or i not in adds_old:
+            continue
+        for j, (blo, bhi) in adds_new.items():
+            if j == i or j not in adds_old:
+                continue
+            alo, ahi = adds_new[i]
+            olo, ohi = adds_old[i]
+            plo, phi = adds_old[j]
+            for ax in range(3):
+                others = [o for o in range(3) if o != ax]
+                if not all(alo[o] < bhi[o] - 1e-9 and blo[o] < ahi[o] - 1e-9 for o in others):
+                    continue
+                for new_gap, old_gap in ((blo[ax] - ahi[ax], plo[ax] - ohi[ax]), (alo[ax] - bhi[ax], olo[ax] - phi[ax])):
+                    if abs(new_gap) <= 1e-9 and old_gap < -1e-9:
+                        return True
+    return False
+
+
+def _apply_face_sets(st, faces, target, note) -> bool:
+    got = _face_sets(st.items, faces, target)
+    if got is None or _makes_touch(st.items, got[0], got[1]):
+        return False
+    return st.try_bounded(got[0], "unify", got[1], note)
+
+
+def _unify_batch(st: _State, picks: list, depth: int = 0) -> None:
+    """Many clusters unified in one change (one bound or one evaluation instead of one per
+    cluster); when the change is refused, the two halves are tried apart (``UNIFY_BATCH_DEPTH``
+    levels), and what is left goes to the cluster-by-cluster loop. A batch that gives the solid more
+    bodies is undone by the stage's body check (:func:`_undo_new_bodies`)."""
+    if not picks or st.out_of_time():
+        return
+    new, ids, used = st.items, set(), []
+    for axis, cl, target in picks:
+        got = _face_sets(new, cl, target)
+        if got is not None and not _makes_touch(new, got[0], got[1]):
+            new = got[0]
+            ids.update(got[1])
+            used.append((axis, target))
+    if not used:
+        return
+    note = (f"{len(used)} groups of near faces set to one value each "
+            f"({', '.join(f'{chr(120 + ax)} = {v:.3f}' for ax, v in used[:6])}{', ...' if len(used) > 6 else ''})")
+    if len(used) == 1:
+        note = f"faces along {'xyz'[used[0][0]]} near {used[0][1]:.3f} set to one value"
+    if st.try_bounded(new, "unify", sorted(ids), note):
+        return
+    if len(picks) == 1 or depth >= UNIFY_BATCH_DEPTH:
+        return
+    half = len(picks) // 2
+    _unify_batch(st, picks[:half], depth + 1)
+    _unify_batch(st, picks[half:], depth + 1)
 
 
 def _radius_of(a: Action):
@@ -1257,7 +2283,7 @@ def _unify_radii(st: _State) -> None:
             target = max(counts, key=lambda v: (counts[v], v))
         ids = {iid for _, iid in cl}
         new = [(iid, _with_radius(a, target) if iid in ids else a) for iid, a in st.items]
-        st.try_change(new, "unify", ids, f"{len(ids)} radii set to {target:.4f}")
+        st.try_change(new, "unify", ids, f"{len(ids)} radii set to {target:.4f}", small=False)
 
 
 def _depth_items(items):
@@ -1318,7 +2344,7 @@ def _unify_depths(st: _State) -> None:
                 new[k] = (iid, na)
                 ids.append(iid)
         if ok:
-            st.try_change(new, "unify", ids, f"{len(ids)} depths set to {target:.4f}")
+            st.try_change(new, "unify", ids, f"{len(ids)} depths set to {target:.4f}", small=False)
 
 
 def _proxy_dirt(items, mf: float) -> int:
@@ -1352,7 +2378,217 @@ def _proxy_dirt(items, mf: float) -> int:
     return n + len(pairs)
 
 
-# ====================================================================== stage 4: small features
+# ====================================================================== stage 4: bodies
+
+def _settable_faces(a: Action) -> list[tuple[int, float, int, tuple]]:
+    """Faces of an extrude or bounded hole that :func:`_set_faces` can move:
+    ``(world axis, value, outward sign, key)``."""
+    p = a.params
+    ua, va, na = PLANE_AXES[p["plane"]]
+    out = []
+    if a.op == "hole" and (p.get("z0") is None or p.get("z1") is None):
+        return out
+    out += [(na, float(p["z0"]), -1, ("z0",)), (na, float(p["z1"]), 1, ("z1",))]
+    if a.op != "extrude":
+        return out
+    pr = p["profile"]
+    if pr["type"] == "rect" and not float(pr.get("rot", 0.0) or 0.0):
+        cx, cy, w, h = float(pr["cx"]), float(pr["cy"]), float(pr["w"]), float(pr["h"])
+        out += [(ua, cx - w / 2, -1, ("u0",)), (ua, cx + w / 2, 1, ("u1",)),
+                (va, cy - h / 2, -1, ("v0",)), (va, cy + h / 2, 1, ("v1",))]
+    elif pr["type"] == "polygon":
+        us = [float(q[0]) for q in pr["points"]]
+        vs = [float(q[1]) for q in pr["points"]]
+        out += [(ua, min(us), -1, ("pu", min(us))), (ua, max(us), 1, ("pu", max(us))),
+                (va, min(vs), -1, ("pv", min(vs))), (va, max(vs), 1, ("pv", max(vs)))]
+    return out
+
+
+def _bbox(solid) -> tuple[np.ndarray, np.ndarray]:
+    b = solid.bounding_box()
+    return np.array(b[:3], dtype=np.float64), np.array(b[3:], dtype=np.float64)
+
+
+def _box_solid(m, lo, hi):
+    size = np.maximum(np.asarray(hi, float) - np.asarray(lo, float), 0.0)
+    return m.Manifold.cube(size.tolist()).translate(np.asarray(lo, float).tolist())
+
+
+def _body_candidates(st: _State, comp, others: list) -> list[tuple[float, list, str, list]]:
+    """Changes that may join the body ``comp`` to one of ``others`` or remove it, cheapest first:
+    ``(rank, new items, note, ops)``."""
+    m = st.guard._mk._require()
+    mf = max(st.min_feature, 1e-3)
+    clo, chi = _bbox(comp)
+    tol = 1e-6 * max(1.0, float(np.max(np.abs(np.concatenate([clo, chi]))))) + 1e-6
+    eff = _effective(st.items)
+    byid = dict(st.items)
+    boxes = {iid: _box(e) for iid, e in eff.items()}
+
+    def touches(lo, hi, grow):
+        return bool(np.all(lo <= chi + grow) and np.all(clo <= hi + grow))
+
+    makers = [iid for iid, e in eff.items() if _is_add(e)  # additions with volume inside the body's box
+              and bool(np.all(np.minimum(boxes[iid][1], chi) - np.maximum(boxes[iid][0], clo) > tol))]
+    other_boxes = [(_bbox(o), o) for o in others]
+    cands: list = []
+    # 1. join: a face of an addition that makes the body moves into a neighbouring body
+    for iid in makers:
+        a = byid[iid]
+        for ax, v, s, key in _settable_faces(eff[iid]):
+            lo, hi = boxes[iid]
+            plo, phi = np.maximum(lo, clo), np.minimum(hi, chi)
+            if np.any(phi[[x for x in range(3) if x != ax]] - plo[[x for x in range(3) if x != ax]] <= 0):
+                continue
+            plo, phi = plo.copy(), phi.copy()
+            reach = 4.0 * mf  # the probe: the face's footprint on the body, swept outwards
+            plo[ax], phi[ax] = (v, v + reach) if s > 0 else (v - reach, v)
+            for (dlo, dhi), d in other_boxes:
+                if np.any(dlo > phi + tol) or np.any(plo > dhi + tol):
+                    continue
+                probe = _box_solid(m, plo, phi)
+                if not (solid_ok(probe) and solid_ok(d)):
+                    continue
+                hit = probe ^ d
+                hv = float(hit.volume())
+                if hv <= 0:
+                    continue
+                hlo, hhi = _bbox(hit)
+                c, far = (hlo[ax], hhi[ax]) if s > 0 else (hhi[ax], hlo[ax])
+                gap = (c - v) * s
+                if gap > mf:
+                    continue  # bodies further apart than min_feature are not joined (a bridge nobody drew)
+                cover = hv / max(float(probe.volume()), 1e-12)
+                opts = []
+                if abs(far - (v + s * reach)) > tol and abs(far - c) > tol:
+                    opts.append(far)  # onto the neighbour's far face: no new face near another
+                pen = min(mf, 0.5 * abs(far - c))
+                if pen > 1e-9:
+                    opts.append(c + s * pen)
+                for k, new_v in enumerate(opts):
+                    na = _set_faces(a, {key: new_v})
+                    if na is None:
+                        continue
+                    dist = (new_v - v) * s
+                    cands.append((k - cover + dist / reach, _replace(st.items, iid, na),
+                                  f"joined a body to its neighbour: face {key[0]} of {iid} moved by {dist:.3f}",
+                                  [iid]))
+    # 1b. join: an addition of a neighbour grows under or beside the body, up to the body's far side
+    #     (a body that touches its neighbour only along an edge has no face to move into it)
+    for (dlo, dhi), _d in other_boxes:
+        if not touches(dlo, dhi, tol):
+            continue
+        for iid, e in eff.items():
+            if iid in makers or not _is_add(e):
+                continue
+            lo, hi = boxes[iid]
+            if not (np.all(lo <= dhi + tol) and np.all(dlo <= hi + tol)):
+                continue
+            for ax, v, s, key in _settable_faces(e):
+                rest = [x for x in range(3) if x != ax]
+                if np.any(np.minimum(hi, chi)[rest] - np.maximum(lo, clo)[rest] < -tol):
+                    continue
+                near_side, far = (clo[ax], chi[ax]) if s > 0 else (chi[ax], clo[ax])
+                if (near_side - v) * s < -tol or (near_side - v) * s > tol or (far - v) * s > 4 * mf:
+                    continue
+                na = _set_faces(byid[iid], {key: far})
+                if na is not None:
+                    cands.append((1.5 + abs(far - v) / (4 * mf), _replace(st.items, iid, na),
+                                  f"joined a body to its neighbour: face {key[0]} of {iid} moved under it to "
+                                  f"{far:.3f}", [iid]))
+    # 2. remove: the additions that only make the body
+    inside = [iid for iid in makers if np.all(boxes[iid][0] >= clo - tol) and np.all(boxes[iid][1] <= chi + tol)]
+    if inside and len(inside) < len([1 for e in eff.values() if _is_add(e)]):
+        cands.append((10.0, _remove_ids(st.items, inside), f"removed a body: operations {inside}", inside))
+    # 3. shorten an addition that makes the body at one of its ends
+    for iid in makers:
+        if iid in inside:
+            continue
+        lo, hi = boxes[iid]
+        for ax, v, s, key in _settable_faces(eff[iid]):
+            if s > 0 and chi[ax] >= hi[ax] - tol and clo[ax] > lo[ax] + tol:
+                new_v = clo[ax]
+            elif s < 0 and clo[ax] <= lo[ax] + tol and chi[ax] < hi[ax] - tol:
+                new_v = chi[ax]
+            else:
+                continue
+            na = _set_faces(byid[iid], {key: new_v})
+            if na is not None:
+                cands.append((20.0 + abs(new_v - v) / mf, _replace(st.items, iid, na),
+                              f"removed a body: face {key[0]} of {iid} moved to {new_v:.3f}", [iid]))
+    # 4. lengthen a cut next to the body over it
+    for iid, e in eff.items():
+        if not _is_cut(e) or iid not in boxes or not touches(*boxes[iid], tol + 1e-3):
+            continue
+        lo, hi = boxes[iid]
+        for ax, v, s, key in _settable_faces(e):
+            rest = [x for x in range(3) if x != ax]
+            if np.any(np.minimum(hi, chi)[rest] - np.maximum(lo, clo)[rest] <= 0):
+                continue
+            far = chi[ax] if s > 0 else clo[ax]
+            dist = (far - v) * s
+            if dist <= tol or dist > 4 * mf:
+                continue
+            new_v = far + s * min(1e-3, 0.1 * mf)
+            na = _set_faces(byid[iid], {key: new_v})
+            if na is not None:
+                cands.append((30.0 + dist / mf, _replace(st.items, iid, na),
+                              f"removed a body: cut {iid} lengthened over it ({key[0]} to {new_v:.3f})", [iid]))
+    cands.sort(key=lambda c: c[0])
+    return cands
+
+
+def _stage_bodies(st: _State) -> None:
+    """Join or remove bodies of the result that the target does not have (decision 0038)."""
+    g = st.guard
+    if g.mode != "exact" or not st.items:
+        return
+    n_t = g.target_bodies()
+    if st.deadline is not None and st.pass_end is not None:
+        # extra bodies are not in the estimate the time budget was made from: once one is seen, the
+        # stage may take BODY_STAGE_MS (within the pass's upper limit and the caller's deadline)
+        try:
+            n_now = len(g.components(st.program()))
+            st.bodies_of = (st.items, n_now)
+            extra = n_now > n_t
+        except _KernelSkip:
+            extra = False
+        if extra:
+            st.deadline = max(st.deadline, min(st.pass_end, time.perf_counter() + BODY_STAGE_MS / 1000.0))
+            st.timed_out = False
+    if st.bodies_of is not None and _same_items(st.bodies_of[0], st.items) and st.bodies_of[1] is not None \
+            and st.bodies_of[1] <= n_t:
+        return  # counted at the end of the last stage: no body to join or remove
+    trials = 0
+    for _round in range(8):
+        comps = g.components(st.program())
+        if len(comps) <= n_t or st.out_of_time():
+            return
+        done = False
+        for comp in sorted(comps[n_t:], key=lambda c: float(c.volume())):
+            others = [c for c in comps if c is not comp]
+            for _, new, note, ops in _body_candidates(st, comp, others):
+                if trials >= BODY_MAX_TRIALS or st.out_of_time():
+                    return
+                try:
+                    prog = _emit(new)
+                except ValueError:
+                    continue
+                if program_valid(prog) is not None:
+                    continue
+                trials += 1
+                if len(g.components(prog)) >= len(comps):
+                    continue
+                if st.try_change(new, "bodies", ops, note, small=True):
+                    done = True
+                    break
+            if done:
+                break
+        if not done:
+            return
+
+
+# ====================================================================== stage 5: small features
 
 def _min_dim(a: Action, eff: Action) -> float:
     p = eff.params
@@ -1375,6 +2611,14 @@ def _min_dim(a: Action, eff: Action) -> float:
 
 
 def _polygon_min_width(pts: np.ndarray) -> float:
+    k = ("w", pts.tobytes())
+    hit = _MEMO.get(k)
+    if hit is None:
+        hit = _MEMO[k] = (None, _polygon_min_width_raw(pts))
+    return hit[1]
+
+
+def _polygon_min_width_raw(pts: np.ndarray) -> float:
     """Smallest width of a polygon over the directions of its edge normals (rotating calipers on
     the vertices; for concave polygons a lower bound of nothing, an upper bound of the thinnest arm)."""
     n = len(pts)
@@ -1409,6 +2653,8 @@ def _stage_small(st: _State) -> None:
         sliver = _min_dim(a, ref) < mf
         tiny = False
         key = 0.0
+        if g0 is not None and st.out_of_time():
+            g0 = None  # no time left to screen the rest: slivers only
         if g0 is not None:
             new = _remove_ids(st.items, [iid])
             try:
@@ -1450,7 +2696,7 @@ def _stage_small(st: _State) -> None:
                                             "reason": "sliver" if sliver else "tiny"})
 
 
-# ====================================================================== stage 5: order
+# ====================================================================== stage 6: order
 
 def _stage_order(st: _State) -> None:
     items = st.items
@@ -1488,7 +2734,7 @@ def _stage_order(st: _State) -> None:
         st.apply_proven(new, "order", moved or [i for i, a in items if a.op == "fillet"], note)
 
 
-# ====================================================================== stage 6: tidy
+# ====================================================================== stage 7: tidy
 
 def _tidy_value(v: float, prefs=()) -> float | None:
     best = None
@@ -1538,7 +2784,12 @@ def _tidy_action(a: Action, preferred: dict) -> Action:
             pr["cx"], pr["cy"] = t(pr["cx"]), t(pr["cy"])
             pr["r"] = t(pr["r"], pd)
         else:
-            pr["points"] = [[t(x), t(y)] for x, y in pr["points"]]
+            # only coordinates of faces (levels with an edge parallel to the axis): moving the end of a
+            # slanted edge turns that edge and can lay it next to another face
+            pts = [(float(x), float(y)) for x, y in pr["points"]]
+            n = len(pts)
+            flat = [{pts[j][c] for j in range(n) if pts[j][c] == pts[(j + 1) % n][c]} for c in (0, 1)]
+            pr["points"] = [[t(x) if x in flat[0] else x, t(y) if y in flat[1] else y] for x, y in pts]
             if pr.get("corner_r"):
                 pr["corner_r"] = t(pr["corner_r"], pf)
     return Action(a.op, p)
@@ -1552,12 +2803,12 @@ def _stage_tidy(st: _State) -> None:
             new.append((iid, a))
             continue
         na = _tidy_action(a, st.preferred)
-        if na.key() != a.key():
+        if _akey(na) != _akey(a):
             try:
                 REGISTRY.validate(na)
             except ValueError:
                 na = a
-        if na.key() != a.key():
+        if _akey(na) != _akey(a):
             changed.append(iid)
         new.append((iid, na))
     if not changed:
@@ -1573,33 +2824,41 @@ def _stage_tidy(st: _State) -> None:
 
 # ====================================================================== the pass
 
-_STAGE_FUNCS = (("merge", _stage_merge), ("drop", _stage_drop), ("unify", _stage_unify),
-                ("small", _stage_small), ("order", _stage_order), ("tidy", _stage_tidy))
+_STAGE_FUNCS = (("merge", _stage_merge), ("bodies", _stage_bodies), ("unify", _stage_unify),
+                ("drop", _stage_drop), ("small", _stage_small), ("order", _stage_order), ("tidy", _stage_tidy))
 
 
 def cleanup_program(program, target_mesh, *, min_feature: float | None = None, simplify_budget: float = 1e-3,
                     hints: dict | None = None, preferred: dict | None = None, voxel_ctx=None, judge=None,
-                    stages=STAGES, time_budget_ms: float | None = TIME_BUDGET_MS):
+                    stages=STAGES, time_budget_ms: float | str | None = "auto", deadline: float | None = None):
     """Clean a finished program under an accuracy guard (decision 0026, contract K4).
 
     ``program``: list of :class:`Action` (or action dicts); ``target_mesh``: the target in the
     program's frame; ``min_feature``: ``None`` = ``max(0.4, 0.004 * bbox diagonal)`` of the target,
-    0 turns stage 4 off; ``simplify_budget``: IoU loss allowed to stage 4; ``hints``: mesh hints
+    0 turns the small stage off; ``simplify_budget``: IoU loss allowed to the whole pass (a program
+    at or above ``SUCCESS_IOU`` never drops below it); ``hints``: mesh hints
     (``mesh_hints.extract_hints``); ``preferred``: ``{"diameter": [...], "depth": [...],
     "fillet_r": [...], "length": [...]}``; ``voxel_ctx``: ``(target_grid, origin, pitch)``, used for
     the voxel screen and, when the target is not a valid manifold, for the guard; ``judge``: an
     optional ``mesh_kernel.ExactJudge`` of the same target to share its caches; ``stages``: the
-    stages to run (default all six); ``time_budget_ms``: no new candidate is evaluated after this
-    (``None``: no limit); the final check of the result is always made.
+    stages to run (default all of ``STAGES``); ``time_budget_ms``: no new candidate is evaluated
+    after this many milliseconds (``"auto"``: :func:`auto_time_budget_ms` of the program's length;
+    ``None``: no limit of its own); ``deadline``: an absolute ``time.perf_counter()`` value (the
+    run's deadline, contract K18): nothing is started that would end after it, and once it is
+    reached the best program so far is returned with ``log["deadline"] = True``.
 
     Returns ``(program, log)``; ``log`` has ``changes``, ``removed_small``, ``iou_before``,
     ``iou_after``, ``ops_before``, ``ops_after``, ``program_before``, ``guard`` (``"exact"`` or
-    ``"voxel"``), ``ms``, ``evals`` and ``min_feature``. Never raises.
+    ``"voxel"``), ``ms``, ``evals``, ``min_feature``, ``budget_ms`` (the pass's own time budget),
+    ``deadline`` (True when the caller's deadline stopped the pass), ``stage_ms`` (time per stage),
+    ``bodies_before``/``bodies_after`` (connected bodies of the solid, when counted) and
+    ``target_bodies``. Never raises.
     """
     t0 = time.perf_counter()
     log: dict[str, Any] = {"changes": [], "removed_small": [], "iou_before": None, "iou_after": None,
                            "ops_before": 0, "ops_after": 0, "program_before": [], "guard": None, "ms": 0.0,
-                           "evals": 0, "min_feature": None}
+                           "evals": 0, "min_feature": None, "budget_ms": None, "deadline": False, "stage_ms": {},
+                           "bodies_before": None, "bodies_after": None, "target_bodies": None}
     try:
         prog_in = [_as_action(a) for a in program]
     except Exception as e:  # noqa: BLE001
@@ -1611,21 +2870,146 @@ def cleanup_program(program, target_mesh, *, min_feature: float | None = None, s
     log["program_before"] = [a.to_dict() for a in prog_in]
     out = list(prog_in)
     try:
-        out = _run(prog_in, target_mesh, log, min_feature, simplify_budget, hints, preferred, voxel_ctx, judge,
-                   stages, None if time_budget_ms is None else t0 + float(time_budget_ms) / 1000.0)
-    except Exception as e:  # noqa: BLE001 - the pass never loses the program
-        log["changes"].append({"stage": "pass", "ops": [], "iou_before": None, "iou_after": None,
-                               "note": f"clean-up failed ({type(e).__name__}: {e}); program returned unchanged"})
-        out = list(prog_in)
+        hard = None if deadline is None else float(deadline)
+        if hard is not None and not math.isfinite(hard):
+            hard = None
+    except (TypeError, ValueError):
+        hard = None
+    if time_budget_ms == "auto":
+        own_ms: float | None = auto_time_budget_ms(sum(1 for a in prog_in if a.op != "stop"),
+                                                   _input_dirt(prog_in, target_mesh, voxel_ctx, min_feature))
+    else:
+        own_ms = None if time_budget_ms is None else max(0.0, float(time_budget_ms))
+    log["budget_ms"] = own_ms
+    own = None if own_ms is None else t0 + own_ms / 1000.0
+    limit = own if hard is None else (hard if own is None else min(own, hard))
+    if hard is not None and time.perf_counter() >= hard:
+        log["deadline"] = True
+        log["changes"].append({"stage": "budget", "ops": [], "iou_before": None, "iou_after": None,
+                               "note": "deadline already reached: program returned unchanged"})
+    else:
+        _MEMO.clear()
+        try:
+            out = _run(prog_in, target_mesh, log, min_feature, simplify_budget, hints, preferred, voxel_ctx, judge,
+                       stages, limit, hard)
+        except Exception as e:  # noqa: BLE001 - the pass never loses the program
+            log["changes"].append({"stage": "pass", "ops": [], "iou_before": None, "iou_after": None,
+                                   "note": f"clean-up failed ({type(e).__name__}: {e}); program returned unchanged"})
+            out = list(prog_in)
+        finally:
+            _MEMO.clear()
     if program_valid(out) is not None:
         out = list(prog_in)
+    if hard is not None and time.perf_counter() >= hard:
+        log["deadline"] = True
     log.pop("_input_program", None)
     log["ops_after"] = len(out)
     log["ms"] = (time.perf_counter() - t0) * 1000.0
     return out, log
 
 
-def _run(prog_in, target_mesh, log, min_feature, budget, hints, preferred, voxel_ctx, judge, stages, deadline=None):
+def _resolve_min_feature(target_mesh, voxel_ctx, min_feature) -> float:
+    if min_feature is None:
+        if target_mesh is not None and len(getattr(target_mesh, "faces", [])):
+            min_feature = default_min_feature(np.asarray(target_mesh.bounds))
+        elif voxel_ctx is not None:
+            g, o, p = voxel_ctx
+            min_feature = default_min_feature([o, np.asarray(o) + np.asarray(np.shape(g)) * float(p)])
+        else:
+            min_feature = 0.4
+    return max(0.0, float(min_feature))
+
+
+def _input_dirt(prog_in, target_mesh, voxel_ctx, min_feature) -> int:
+    """Defects of the input estimated on its operations (for the automatic time budget); 0 when
+    they cannot be estimated."""
+    try:
+        if program_valid(prog_in) is not None:
+            return 0
+        mf = _resolve_min_feature(target_mesh, voxel_ctx, min_feature)
+        return _proxy_dirt(_to_items([a for a in prog_in if a.op != "stop"]), mf) if mf > 0 else 0
+    except Exception:  # noqa: BLE001 - an estimate only
+        return 0
+
+
+def _count_bodies(st: _State, items) -> int | None:
+    """Connected bodies of the solid of ``items`` (exact guard only), ``None`` when not countable."""
+    if st.guard.mode != "exact":
+        return None
+    try:
+        return len(st.guard.components(_emit(items)))
+    except (_KernelSkip, ValueError):
+        return None
+
+
+def _written_check(st: _State, out: list[Action], prog_in: list[Action], log: dict, hard_deadline,
+                   snapshots=()) -> list[Action]:
+    """The result as written (:meth:`_Guard.written`) is what is scored: it may not have more bodies
+    than the input's written result, and its IoU may not be below the input's (as built, or as
+    written when the input itself reads back lower) by more than the guard allows. Zero-thickness shells
+    and faces that coincide exactly can read back other than the guard's solid. Falls back to the
+    program before the order stage, else to the input program. Skipped (with a note) when the
+    pass's time is used up. Sets ``log["iou_written"]``."""
+    # (the snapshots are tried from the last stage back while the time lasts)
+    g = st.guard
+    if g.mode != "exact" or [_akey(a) for a in out] == [_akey(a) for a in prog_in]:
+        return out
+    if hard_deadline is not None:
+        expected = 2.0 * (g.eval_ms / g.evals) / 1000.0 if g.evals else 0.0  # about two evaluations
+        if time.perf_counter() + expected >= hard_deadline:
+            log["changes"].append({"stage": "budget", "ops": [], "iou_before": None, "iou_after": None,
+                                   "note": "written result not checked: the time budget is used up"})
+            return out
+    try:
+        base = st.base if st.base is not None else g.iou(prog_in)
+        allowed = st.cap() + 1e-9
+        n_out, i_out = g.written(out)
+        log["iou_written"] = i_out
+        if n_out <= g.target_bodies() and base - i_out <= allowed:
+            return out
+        n_in, i_in = g.written(prog_in)
+    except (_KernelSkip, ValueError) as e:
+        log["changes"].append({"stage": "guard", "ops": [], "iou_before": None, "iou_after": None,
+                               "note": f"written result not checked ({e})"})
+        return out
+
+    def fits(n, i):  # as written, compared with the input as built or as written
+        return n <= max(n_in, g.target_bodies()) and (base - i <= allowed or i_in - i <= allowed)
+
+    if fits(n_out, i_out):
+        return out
+    why = (f"the written result would have {n_out} bodies (input {n_in}) and IoU {i_out:.5f} "
+           f"(input {i_in:.5f} as written, {base:.5f} as built)")
+    seen = {tuple(_akey(a) for a in out), tuple(_akey(a) for a in prog_in)}
+    for name, items in reversed(list(snapshots)):
+        if name not in ("small", "drop", "unify", "bodies"):
+            continue
+        if hard_deadline is not None and time.perf_counter() >= hard_deadline:
+            break
+        try:
+            prog = _emit(items)
+            k = tuple(_akey(a) for a in prog)
+            if k in seen:
+                continue
+            seen.add(k)
+            n_s, i_s = g.written(prog)
+            if fits(n_s, i_s) and base - g.iou(prog) <= allowed:
+                log["changes"].append({"stage": "guard", "ops": [], "iou_before": None, "iou_after": None,
+                                       "note": f"{why}; program after stage {name} returned"})
+                log["iou_after"] = g.iou(prog)
+                log["iou_written"] = i_s
+                return prog
+        except (_KernelSkip, ValueError):
+            continue
+    log["changes"].append({"stage": "guard", "ops": [], "iou_before": None, "iou_after": None,
+                           "note": f"{why}; input program returned"})
+    log["iou_after"] = log["iou_before"]
+    log["iou_written"] = i_in
+    return list(prog_in)
+
+
+def _run(prog_in, target_mesh, log, min_feature, budget, hints, preferred, voxel_ctx, judge, stages, deadline=None,
+         hard_deadline=None):
     log["_input_program"] = prog_in
     bad = program_valid(prog_in)
     if bad is not None:
@@ -1636,65 +3020,155 @@ def _run(prog_in, target_mesh, log, min_feature, budget, hints, preferred, voxel
         return []
     guard = _Guard(target_mesh, voxel_ctx, judge)
     log["guard"] = guard.mode
-    if min_feature is None:
-        if target_mesh is not None and len(getattr(target_mesh, "faces", [])):
-            min_feature = default_min_feature(np.asarray(target_mesh.bounds))
-        elif voxel_ctx is not None:
-            g, o, p = voxel_ctx
-            min_feature = default_min_feature([o, np.asarray(o) + np.asarray(np.shape(g)) * float(p)])
-        else:
-            min_feature = 0.4
-    min_feature = max(0.0, float(min_feature))
+    min_feature = _resolve_min_feature(target_mesh, voxel_ctx, min_feature)
     log["min_feature"] = min_feature
-    screen = _Screen(target_mesh, voxel_ctx, prog_in)
+    def screen():
+        return _Screen(target_mesh, voxel_ctx, prog_in)
+
     st = _State(_to_items(prog_in), guard, screen, min_feature, max(0.0, float(budget)), hints, preferred, log)
     st.next_id = len(prog_in)
     st.deadline = deadline
+    st.hard_deadline = hard_deadline
+    if deadline is not None:
+        st.pass_end = time.perf_counter() + TIME_BUDGET_MS / 1000.0
+        if hard_deadline is not None:
+            st.pass_end = min(st.pass_end, hard_deadline)
     st.target_mesh = target_mesh
     if judge is not None and getattr(judge, "ok", False):
         st.ensure_base()
-    snapshots = [(None, list(st.items), 0.0, 0.0)]
+    snapshots = [(None, list(st.items))]
+    n_bodies = None  # bodies of st.items, when counted
+    run_t0 = time.perf_counter()
+    cosmetic_end = None  # drop, order and tidy share COSMETIC_SHARE of the pass's time
+    # the stages end early enough to leave the final checks (one evaluation, one count) their time
+    stage_end = None if deadline is None else run_t0 + STAGES_TIME_SHARE * max(0.0, deadline - run_t0)
     for name, fn in _STAGE_FUNCS:
         if name not in stages:
             continue
+        if hard_deadline is not None and time.perf_counter() >= hard_deadline:
+            log["changes"].append({"stage": "budget", "ops": [], "iou_before": None, "iou_after": None,
+                                   "note": f"deadline reached before stage {name}: later stages not run"})
+            break
+        ts = time.perf_counter()
         before = (list(st.items), st.cur, st.lossless_loss, st.small_loss, len(log["changes"]),
-                  len(log["removed_small"]))
-        if deadline is not None:  # each stage may spend a share of what is left, so later stages get time
-            now = time.perf_counter()
-            st.deadline = min(deadline, now + STAGE_SHARE.get(name, 1.0) * max(0.0, deadline - now))
+                  len(log["removed_small"]), st.unproven)
+        if stage_end is not None:  # each stage may spend a share of what is left, so later stages get time
+            st.deadline = min(stage_end, ts + STAGE_SHARE.get(name, 1.0) * max(0.0, stage_end - ts))
+            if name in COSMETIC_STAGES:
+                if cosmetic_end is None:
+                    cosmetic_end = ts + COSMETIC_SHARE * max(0.0, stage_end - run_t0)
+                st.deadline = min(st.deadline, cosmetic_end)
             st.timed_out = False
         st.stage = name
+        st.geom_changed = False
+        st.change_snaps = []
         try:
             fn(st)
+            if guard.mode == "exact" and st.geom_changed:
+                # a stage may never add a body (decision 0025's bodies_extra)
+                if st.past_hard_deadline():
+                    raise _KernelSkip("the deadline came before its bodies could be counted")
+                if n_bodies is None and st.bodies_of is not None and _same_items(st.bodies_of[0], before[0]):
+                    n_bodies = st.bodies_of[1]  # counted by the bodies stage
+                    log["bodies_before"] = n_bodies if log["bodies_before"] is None else log["bodies_before"]
+                if n_bodies is None:
+                    n_bodies = _count_bodies(st, before[0])
+                    log["bodies_before"] = n_bodies if log["bodies_before"] is None else log["bodies_before"]
+                n_new = _count_bodies(st, st.items)
+                if n_bodies is not None and n_new is not None and n_new > n_bodies:
+                    n_new = _undo_new_bodies(st, n_bodies, n_new)
+                n_bodies = n_new
+                st.bodies_of = (st.items, n_bodies)
         except Exception as e:  # noqa: BLE001 - skip the stage, keep the program
             st.items, st.cur, st.lossless_loss, st.small_loss = before[0], before[1], before[2], before[3]
+            st.unproven = before[6]
             del log["changes"][before[4]:]
             del log["removed_small"][before[5]:]
             log["changes"].append({"stage": name, "ops": [], "iou_before": None, "iou_after": None,
                                    "note": f"stage skipped ({type(e).__name__}: {e})"})
-        snapshots.append((name, list(st.items), st.lossless_loss, st.small_loss))
+        log["stage_ms"][name] = round((time.perf_counter() - ts) * 1000.0, 2)
+        snapshots.append((name, list(st.items)))
+    if log["bodies_before"] is None and guard.mode == "exact" and "bodies" in stages:
+        log["bodies_before"] = n_bodies
+    log["bodies_after"] = n_bodies
+    try:
+        log["target_bodies"] = guard.target_bodies() if guard.mode == "exact" else None
+    except _KernelSkip:
+        log["target_bodies"] = None
     out = st.program()
     if st.base is not None:  # something was evaluated: check the final program once more
-        base = st.ensure_base()
-        final = guard.iou(out)
-        allowed = LOSSLESS_TOL + max(0.0, st.small_loss) + 1e-9
-        if base - final > allowed:
-            # should not happen: a change applied without an evaluation was not identical after all
-            for name, items, _, small in reversed(snapshots):
-                prog = _emit(items)
-                v = guard.iou(prog)
-                if base - v <= LOSSLESS_TOL + max(0.0, small) + 1e-9:
-                    log["changes"].append({"stage": "guard", "ops": [], "iou_before": final, "iou_after": v,
-                                           "note": f"final check failed; reverted to the program after "
-                                                   f"stage {name or 'input'}"})
-                    out, final = prog, v
-                    break
-            else:
-                out, final = list(prog_in), base
-        log["iou_before"] = base
-        log["iou_after"] = final
+        if not _final_check(st, guard, out, snapshots, prog_in, log, deadline):
+            out = st.final_program
+    elif st.unproven:
+        log["iou_before"] = log["iou_after"] = None
+    out = _written_check(st, out, prog_in, log, deadline, snapshots)
     log["evals"] = guard.evals
     return out
+
+
+def _undo_new_bodies(st: _State, n_bodies: int, n_new: int) -> int:
+    """The changes of the current stage gave the solid more bodies (``n_bodies -> n_new``): undo
+    them from the last one back until the count is no longer above ``n_bodies`` (at most
+    ``MAX_BODY_UNDO`` counts, then the whole stage). Returns the count after the undo. Raises
+    :class:`_KernelSkip` (the stage is skipped as a whole) when no undo is possible."""
+    snaps = st.change_snaps
+    for k in range(len(snaps) - 1, max(-1, len(snaps) - 1 - MAX_BODY_UNDO), -1):
+        if st.past_hard_deadline():
+            break
+        n = _count_bodies(st, snaps[k][0])
+        if n is not None and n <= n_bodies:
+            undone = len(snaps) - k
+            st.restore(k)
+            st.log["changes"].append({"stage": st.stage, "ops": [], "iou_before": None, "iou_after": None,
+                                      "note": f"last {undone} change(s) undone: they would add a body "
+                                              f"({n_bodies} -> {n_new})"})
+            return n
+    raise _KernelSkip(f"its changes would add a body ({n_bodies} -> {n_new})")
+
+
+def _final_check(st, guard, out, snapshots, prog_in, log, hard_deadline) -> bool:
+    """Evaluate the final program once more; on failure set ``st.final_program`` to the last stage
+    snapshot that holds the guard. Returns True when ``out`` stands. Skipped (and ``out`` kept, its
+    changes having been checked or bounded one by one) when the pass's time is used up."""
+    if hard_deadline is not None:
+        expected = (guard.eval_ms / guard.evals) / 1000.0 if guard.evals else 0.0
+        if time.perf_counter() + expected >= hard_deadline:
+            log["changes"].append({"stage": "budget", "ops": [], "iou_before": None, "iou_after": None,
+                                   "note": "final check not run: the time budget is used up (every change was "
+                                           "evaluated or bounded when it was made)"})
+            log["iou_before"] = st.base
+            log["iou_after"] = st.cur
+            return True
+    base = st.base
+    allowed = st.cap() + 1e-9
+    try:
+        final = guard.iou(out)
+    except _KernelSkip as e:
+        log["changes"].append({"stage": "guard", "ops": [], "iou_before": None, "iou_after": None,
+                               "note": f"final check skipped ({e}); input program returned"})
+        st.final_program = list(prog_in)
+        log["iou_before"] = log["iou_after"] = base
+        return False
+    if base - final <= allowed:
+        log["iou_before"], log["iou_after"] = base, final
+        return True
+    # should not happen: a change applied without an evaluation was not identical after all
+    for name, items in reversed(snapshots[:-1]):
+        prog = _emit(items)
+        try:
+            v = guard.iou(prog)
+        except _KernelSkip:
+            continue
+        if base - v <= allowed:
+            log["changes"].append({"stage": "guard", "ops": [], "iou_before": final, "iou_after": v,
+                                   "note": f"final check failed; reverted to the program after "
+                                           f"stage {name or 'input'}"})
+            st.final_program = prog
+            log["iou_before"], log["iou_after"] = base, v
+            return False
+    st.final_program = list(prog_in)
+    log["iou_before"] = log["iou_after"] = base
+    return False
 
 
 # ====================================================================== measurement (not used by the pass)

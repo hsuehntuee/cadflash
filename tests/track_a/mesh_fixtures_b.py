@@ -15,6 +15,7 @@ __all__ = [
     "FIXTURES", "make", "bracket", "l_bracket", "flange", "box",
     "rotate", "random_rotation", "fixed_rotation", "planar_mask", "axis_error_deg", "drop_faces",
     "FIXED_AXIS", "FIXED_ANGLE_DEG", "thin_box", "two_boxes", "hollow_block", "light",
+    "three_boxes", "nine_cubes", "box_with_debris",
 ]
 
 FIXED_AXIS = (0.3, 0.5, 0.8)
@@ -96,6 +97,34 @@ def hollow_block():
     return _to_trimesh(m.Manifold.cube([40, 40, 40]) - m.Manifold.cube([20, 20, 20]).translate([10, 10, 10]))
 
 
+def three_boxes():
+    """Three separate bodies in a row: 40x30x10, 20x20x10 and 10x10x10 (volumes 12000, 4000, 1000)."""
+    import manifold3d as m
+
+    return _to_trimesh(m.Manifold.cube([40, 30, 10]) + m.Manifold.cube([20, 20, 10]).translate([50, 0, 0])
+                       + m.Manifold.cube([10, 10, 10]).translate([80, 0, 0]))
+
+
+def nine_cubes():
+    """Nine separate cubes on a line, sides 12, 11, ..., 4 mm, 6 mm gaps: more bodies than one
+    target takes (decision 0038: at most 8)."""
+    import manifold3d as m
+
+    part, x = None, 0.0
+    for side in range(12, 3, -1):
+        c = m.Manifold.cube([side, side, side]).translate([x, 0, 0])
+        part = c if part is None else part + c
+        x += side + 6.0
+    return _to_trimesh(part)
+
+
+def box_with_debris():
+    """A 40x30x10 box and a 0.1 mm speck 5 mm beside it (a body far below any feature size)."""
+    import manifold3d as m
+
+    return _to_trimesh(m.Manifold.cube([40, 30, 10]) + m.Manifold.cube([0.1, 0.1, 0.1]).translate([45, 15, 5]))
+
+
 def light(mesh):
     """The same mesh as a ``cadflash.track_a.stl_io.Mesh``."""
     from cadflash.track_a.stl_io import Mesh
@@ -104,7 +133,8 @@ def light(mesh):
 
 
 FIXTURES = {"bracket": bracket, "l_bracket": l_bracket, "flange": flange, "box": box, "thin_box": thin_box,
-            "two_boxes": two_boxes, "hollow_block": hollow_block}
+            "two_boxes": two_boxes, "hollow_block": hollow_block, "three_boxes": three_boxes,
+            "nine_cubes": nine_cubes, "box_with_debris": box_with_debris}
 _CACHE: dict = {}
 
 

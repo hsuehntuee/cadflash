@@ -1,21 +1,26 @@
 """Track A commands: ``convert`` (alias ``mesh2cad``), batch conversion of a folder, and the ``demo a``
 runner.
 
-``run_mesh2cad`` is the pipeline around the loop (plan M2, package C): load (numpy STL reader),
-repair, pick a body, align and put the part in its canonical pose, choose the voxel resolution from
-the part (``--res auto``), run the loop, snap, clean up, build the parameter table, export, accept by
-the exact kernel IoU (decision 0024), rerun at a higher resolution when the voxel and the exact
-IoU disagree, write STEP outside the timed path (decision 0031) and write ``summary.json``.
-Heavy modules (trimesh, CadQuery) are imported only where they are needed.
+``run_mesh2cad`` is the pipeline around the loop (plans M2 and M3, package C): load (numpy STL
+reader), repair, choose the bodies (the whole file is one target, decision 0038), align and put the
+part in its canonical pose, choose the voxel resolution from the part (``--res auto``), run the loop
+(one or more passes, each judged by the exact IoU of its program), then the finish stages once, on
+the kept pass: snap, clean-up, parameter table, export, acceptance of the written ``model.stl``
+against the whole file (decision 0024), cleanliness report and unexplained regions; STEP outside the
+timed path (decision 0031); ``summary.json``. Everything up to ``summary.json`` (STEP excluded) runs
+under a time budget (decision 0039). Heavy modules (trimesh, CadQuery) are imported only where they
+are needed.
 """
 from __future__ import annotations
 
 import json
+import math
 import time
 from pathlib import Path
 
 __all__ = ["register", "run_demo", "run_mesh2cad", "convert_folder", "make_policy", "format_timings",
-           "load_profile", "DEFAULT_IOU_DONE", "AUTO_MAX_PASSES", "AUTO_BUDGET_MS", "GAP_TRIGGER"]
+           "load_profile", "DEFAULT_IOU_DONE", "AUTO_MAX_PASSES", "AUTO_BUDGET_MS", "GAP_TRIGGER",
+           "DEFAULT_TIME_BUDGET", "BODY_MODES"]
 
 # The env's own default is 0.985 (SPEC 2.3). The CLI asks for more: at 0.985 small holes are often
 # left out because the remaining gain is below the threshold, which reads as a wrong part. The loop
@@ -27,8 +32,17 @@ GAP_TRIGGER = 0.01  # a pass whose voxel IoU exceeds its exact IoU by more than 
 TIE_IOU = 1e-4  # passes whose exact IoU differ by at most this are a tie (fewer operations wins)
 FILE_GAP = 1e-3  # model.stl and the program disagree by more than this: say so in the summary
 UNIT_NOTE_MIN, UNIT_NOTE_MAX = 5.0, 2000.0  # decision 0034: outside this box size, warn about units
+DEFAULT_TIME_BUDGET = 20.0  # seconds, load to summary.json, STEP excluded (decision 0039, contract K18)
+# the loop stops this long before the deadline so the finish stages fit: max(MIN, FRAC * budget),
+# at most half the budget
+LOOP_RESERVE_MIN_S, LOOP_RESERVE_FRAC = 0.5, 0.15
+LOOP_RESERVE_S_PER_100K = 1.5
+# the stages after the acceptance, in units of one boolean against the target (the read-back's
+# time): each is started only when the budget still holds its cost
+POST_COST = {"cleanliness": 3.0, "unexplained": 2.5, "residual_kinds": 4.0}
+BODY_MODES = ("whole", "largest", "each")  # contract K17; "all" is an alias of "each"
 
-_SEARCH_DEFAULTS = {"beam": 1, "depth": 2, "hints": None, "min_feature": None, "ranker": None}
+_SEARCH_DEFAULTS = {"beam": 1, "depth": 2, "hints": None, "min_feature": None, "ranker": None, "deadline": None}
 
 
 def _accepts(cls, name: str) -> bool:
@@ -44,19 +58,21 @@ def _accepts(cls, name: str) -> bool:
 def make_policy(name: str = "search", **kw):
     """Policy factory (contracts C2, K7). ``"search"`` -> ``GreedyResidualPolicy(**kw)``; keyword
     arguments equal to the contract defaults (``beam=1``, ``depth=2``, ``hints=None``,
-    ``min_feature=None``, ``ranker=None``) are not passed, and ``min_feature`` / ``ranker`` are dropped
-    when the installed policy does not take them, so the call also works with an older policy.
+    ``min_feature=None``, ``ranker=None``, ``deadline=None``) are not passed, and ``min_feature`` /
+    ``ranker`` / ``deadline`` are dropped when the installed policy does not take them, so the call
+    also works with an older policy (the deadline is then enforced between decisions by the caller).
     Any other name is looked up in ``cadflash.model.neural_policy`` (``make_policy(name, **kw)``
     there if it exists, else a class whose ``name`` attribute matches)."""
     if name == "search":
         from .search_policy import GreedyResidualPolicy
 
         kw = {k: v for k, v in kw.items() if not (k in _SEARCH_DEFAULTS and v == _SEARCH_DEFAULTS[k])}
-        for k in ("min_feature", "ranker"):
+        for k in ("min_feature", "ranker", "deadline"):
             if k in kw and not _accepts(GreedyResidualPolicy, k):
                 kw.pop(k)
         return GreedyResidualPolicy(**kw)
     kw = {k: v for k, v in kw.items() if not (k in ("min_feature", "ranker") and v is None)}
+    kw.pop("deadline", None)  # other policies: enforced between decisions by the caller
     try:
         from ..model import neural_policy as npol
     except ImportError as e:
@@ -72,14 +88,36 @@ def make_policy(name: str = "search", **kw):
 
 
 class _Recorder:
-    """Policy proxy that keeps the last decision (for the policy's ``unexplained``, contract K6)."""
+    """Policy proxy that keeps the last decision (for the policy's ``unexplained``, contract K6) and
+    enforces ``deadline`` (absolute ``time.perf_counter()``) between decisions: past it, once the
+    program has at least one step, the next decision is ``stop``. A policy that honours the
+    deadline itself (contract K16) reports it as ``budget_exhausted`` in its step info; either way
+    ``budget_stop`` is set."""
 
-    def __init__(self, policy):
+    def __init__(self, policy, deadline: float | None = None):
         self._policy = policy
         self.last = None
+        self.deadline = deadline
+        self.budget_stop = False
+        self._last_s = 0.0  # how long the last decision took: the next one is not started if it would end late
 
     def decide(self, obs):
+        if self.deadline is not None and time.perf_counter() + self._last_s >= self.deadline and getattr(
+                obs, "program", None):
+            from ..core.dsl import Action
+            from ..core.policy import Candidate, Decision
+
+            self.budget_stop = True
+            c = Candidate(Action("stop", {}), 0.0, 1.0, {"reason": "time budget used up", "budget_exhausted": True})
+            return Decision(c, [c], [], [], {"observe": 0.0, "decide": 0.0}, label="stop: time budget")
+        t = time.perf_counter()
         d = self._policy.decide(obs)
+        self._last_s = time.perf_counter() - t
+        info = getattr(d, "info", None)
+        meta = getattr(getattr(d, "chosen", None), "meta", None)
+        if (isinstance(info, dict) and info.get("budget_exhausted")) or (
+                isinstance(meta, dict) and meta.get("budget_exhausted")):
+            self.budget_stop = True
         self.last = d
         return d
 
@@ -222,6 +260,44 @@ def _next_res(r: int):
     return higher[0] if higher else None
 
 
+class _Budget:
+    """The run's time budget (decision 0039, contract K18): an absolute deadline, the stages that
+    were cut, and the deadline the loop works to (the finish stages need a reserve)."""
+
+    def __init__(self, seconds, t0: float):
+        s = float(seconds or 0.0)
+        self.seconds = s if s > 0 and math.isfinite(s) else 0.0
+        self.deadline = t0 + self.seconds if self.seconds else None
+        self.cuts: list[str] = []
+
+    def left(self) -> float:
+        return math.inf if self.deadline is None else self.deadline - time.perf_counter()
+
+    def loop_deadline(self, deadline: float | None = None, triangles: int = 0) -> float | None:
+        """The loop's deadline: ``max(LOOP_RESERVE_MIN_S, LOOP_RESERVE_FRAC * budget)`` (at most half
+        the budget) before ``deadline``, plus ``LOOP_RESERVE_S_PER_100K`` per 100k target triangles
+        (each boolean of the finish stages costs about that much more on a dense target), the
+        whole reserve at most 60 % of the budget."""
+        d = self.deadline if deadline is None else deadline
+        if d is None:
+            return None
+        reserve = min(max(LOOP_RESERVE_MIN_S, LOOP_RESERVE_FRAC * self.seconds), 0.5 * self.seconds)
+        reserve = min(reserve + LOOP_RESERVE_S_PER_100K * max(int(triangles), 0) / 1e5, 0.6 * self.seconds)
+        return d - reserve
+
+    def cut(self, stage: str) -> None:
+        if stage not in self.cuts:
+            self.cuts.append(stage)
+
+    @property
+    def exhausted(self) -> bool:
+        return bool(self.cuts)
+
+    def as_dict(self) -> dict:
+        return {"seconds": self.seconds, "exhausted": self.exhausted, "stage": self.cuts[0] if self.cuts else None,
+                **({"stages": list(self.cuts)} if len(self.cuts) > 1 else {})}
+
+
 def _move_pass(src: Path, dst: Path) -> None:
     import os
     import shutil
@@ -232,18 +308,168 @@ def _move_pass(src: Path, dst: Path) -> None:
     shutil.rmtree(src, ignore_errors=True)
 
 
+def _patch_trace(path: Path, logs: list, update: dict, extra_ms: float) -> None:
+    """Rewrite the last event (``run.end``) of a closed trace: insert ``logs`` (``(level, msg)``)
+    before it and merge ``update`` into its data. Only the tail of the file is read. Used after the
+    finish stages ran outside the loop (they belong to the kept pass's run)."""
+    from ..core.dsl import jsonable
+
+    with open(path, "rb+") as fh:
+        fh.seek(0, 2)
+        size = fh.tell()
+        chunk = 4096
+        while True:
+            start = max(0, size - chunk)
+            fh.seek(start)
+            tail = fh.read(size - start)
+            body = tail.rstrip(b"\n")
+            cut = body.rfind(b"\n")
+            if cut >= 0 or start == 0:
+                break
+            chunk *= 4
+        pos = start + cut + 1  # start of the last line (0 when the trace has one line)
+        last = json.loads(tail[cut + 1:].decode("utf-8"))
+        seq, t_ms = int(last["seq"]), float(last["t_ms"])
+        lines = []
+        for i, (level, msg) in enumerate(logs):
+            ev = dict(last, seq=seq + i, type="log", step=-1, t_ms=round(t_ms + extra_ms * (i + 1) / (len(logs) + 1), 3),
+                      data={"level": level, "msg": str(msg)})
+            lines.append(ev)
+        end = dict(last, seq=seq + len(logs), t_ms=round(t_ms + extra_ms, 3),
+                   data=jsonable({**last["data"], **update}))
+        lines.append(end)
+        fh.seek(pos)
+        fh.truncate()
+        fh.write(b"".join((json.dumps(ev, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+                          for ev in lines))
+
+
+def _next_pass(passes, r: int, ms: float, elapsed: float, pass_budget_ms: float, loop_left_ms: float,
+               skipped: list, budget: _Budget):
+    """The resolution of the next ``--res auto`` pass, or None. One step up the ladder from the
+    highest resolution tried; a pass is only started when its expected end (this pass's time
+    scaled by ``(res / r) ** 2``) is within ``pass_budget_ms`` of the first pass's start and
+    before the loop's deadline (a pass that cannot finish is not started, decision 0039)."""
+    c = _next_res(max(q["res"] for q in passes))
+    if c is None:
+        return None
+    est = ms * (c / r) ** 2
+    if elapsed + est > pass_budget_ms:
+        skipped.append({"res": int(c), "reason": f"expected to end after {pass_budget_ms:.0f} ms "
+                                                 f"({elapsed:.0f} ms so far, about {est:.0f} ms more)"})
+        return None
+    if est > loop_left_ms:
+        skipped.append({"res": int(c), "reason": f"the time budget leaves {max(loop_left_ms, 0.0):.0f} ms for the "
+                                                 f"loop, the pass needs about {est:.0f} ms"})
+        budget.cut("passes")
+        return None
+    return c
+
+
+def _readback_iou(result_mesh, mesh, cache: dict, key: str) -> tuple[float | None, str | None]:
+    """IoU of a read-back STL (see :func:`_read_result_mesh`) against ``mesh``, as
+    ``metrics.mesh_volume_iou`` measures it; the target solid is kept in ``cache[key]``."""
+    if result_mesh is None or mesh is None:
+        return None, None
+    try:
+        from . import mesh_kernel as mk
+
+        if not getattr(mk, "HAVE_MANIFOLD", False):
+            return None, None
+        if key not in cache:
+            cache[key] = mk.mesh_to_manifold(mesh)
+        got = mk.mesh_to_manifold(result_mesh)
+        if got is not None and cache[key] is not None:
+            return float(mk.volume_iou(got, cache[key])), "exact"
+        from .metrics import mesh_volume_iou
+
+        iou, method = mesh_volume_iou(result_mesh, mesh, res=128)
+        return float(iou), "exact" if method == "exact" else "voxel128"
+    except Exception:
+        return None, None
+
+
+def _stl_readback_iou(result_mesh, env) -> tuple[float | None, str | None]:
+    """IoU of the written STL file (float32 as stored, see :func:`_read_result_mesh`) against the
+    whole file as loaded (``env.score_mesh`` when bodies were left out of the target, else
+    ``env.mesh``; decision 0038), measured as ``metrics.mesh_volume_iou`` measures it: exact booleans
+    when both are valid manifolds (``"exact"``), else both voxelised at 128^3 in one frame
+    (``"voxel128"``). ``(None, None)`` when there is no file, no target or no manifold3d."""
+    whole = getattr(env, "score_mesh", None)
+    if whole is not None:
+        return _readback_iou(result_mesh, whole, env.target_cache, "score_solid")
+    return _readback_iou(result_mesh, env.mesh, env.target_cache, "target_solid")
+
+
+def _status(loop_status, exact, partial: bool) -> str:
+    """Contract K14: ``failed`` (the loop failed), ``partial`` (bodies of the file were left out),
+    ``converged`` (exact IoU of model.stl against the whole file >= 0.97), else ``approximate``."""
+    from .env import SUCCESS_IOU
+
+    if loop_status == "failed":
+        return "failed"
+    if partial:
+        return "partial"
+    if exact is not None and exact >= SUCCESS_IOU:
+        return "converged"
+    return "approximate"
+
+
+def _bodies_record(prep, mode: str) -> dict:
+    b = dict(prep.info.get("bodies") or {"n": 1, "converted": 1, "dropped_small": 0})
+    b["mode"] = mode
+    b.setdefault("converted", 1)
+    b.setdefault("dropped_small", 0)
+    return {k: b[k] for k in ("n", "converted", "mode", "dropped_small", "selected", "volumes_mm3", "triangles")
+            if k in b}
+
+
+def _residual_kinds(program, env, budget: _Budget, notes: list, boolean_ms: float) -> tuple[list | None, float]:
+    """Contract K15 (package A) when importable and the budget allows: the residual regions with
+    their kinds, against the whole file. ``(regions or None, ms)``."""
+    try:
+        from .residual_kinds import classify_residual
+    except ImportError:
+        return None, 0.0
+    if not program:
+        return None, 0.0
+    if budget.left() * 1000.0 < POST_COST["residual_kinds"] * boolean_ms:
+        budget.cut("residual_kinds")
+        return None, 0.0
+    t = time.perf_counter()
+    kw = {"hints": env.mesh_hints, "max_regions": 8}
+    if budget.deadline is not None and _accepts(classify_residual, "deadline"):
+        kw["deadline"] = budget.deadline
+    try:
+        from .env import jsonable_tree
+
+        target = env.score_mesh if env.score_mesh is not None else env.mesh
+        regions = jsonable_tree(classify_residual(program, target, **kw))
+    except Exception as e:
+        notes.append(f"residual kinds failed ({type(e).__name__}: {e})")
+        regions = None
+    return regions, (time.perf_counter() - t) * 1000.0
+
+
 def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, beam, depth, step, cleanup,
-                      min_feature, simplify_budget, preferred, ranker, time_budget_ms, t0, import_ms, notes,
-                      config_extra) -> dict:
-    """Passes at one or more resolutions, STEP, cleanliness and summary.json for one prepared part."""
+                      min_feature, simplify_budget, preferred, ranker, pass_budget_ms, budget, t0, import_ms, notes,
+                      config_extra, body_mode="whole", partial=False, deadline=None) -> dict:
+    """Passes at one or more resolutions, then the finish stages once on the kept pass, STEP,
+    cleanliness and summary.json for one prepared part. ``deadline`` (default the budget's) is the
+    absolute time this part must be done by."""
     from .env import SUCCESS_IOU, MeshToCadEnv, default_min_feature
-    from .voxelize import RES_LADDER, resolution_for_wall
+    from .voxelize import resolution_for_wall
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    deadline = budget.deadline if deadline is None else deadline
+    tris = int(prep.info.get("triangles") or 0)
+    if prep.score_mesh is not None:
+        tris = max(tris, len(prep.score_mesh.faces))
+    loop_deadline = budget.loop_deadline(deadline, tris)
     bounds = prep.info["bounds"]
     mf = float(min_feature) if min_feature is not None else default_min_feature(bounds)
     finish_opts = {"cleanup": bool(cleanup), "min_feature": mf, "simplify_budget": float(simplify_budget),
-                   "preferred": preferred}
+                   "preferred": preferred, "defer": True}
     auto = isinstance(res, str)
     wall, wall_src = (None, "n/a")
     if auto:
@@ -255,7 +481,7 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
     def new_policy():
         if not isinstance(policy, str):
             return policy
-        return make_policy(policy, beam=beam, depth=depth, min_feature=mf, ranker=ranker)
+        return make_policy(policy, beam=beam, depth=depth, min_feature=mf, ranker=ranker, deadline=loop_deadline)
 
     passes, runs = [], []
     t_first = time.perf_counter()
@@ -268,45 +494,31 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
             shutil.rmtree(pdir, ignore_errors=True)
         tp = time.perf_counter()
         env = MeshToCadEnv.from_prepared(prep, res=r, iou_done=iou_done, finish_options=finish_opts)
-        rec = _Recorder(new_policy())
+        rec = _Recorder(new_policy(), deadline=loop_deadline)
         out = _run(env, rec, pdir, max_steps)
-        prog_exact = env.final_info.get("exact_iou")
-        # the written model.stl, read back as any reader sees it, is what is accepted (decision 0024):
-        # it is the file the user gets and the one every benchmark scores
-        rm = _read_result_mesh(pdir / "model.stl")
-        file_exact, file_method = _stl_readback_iou(rm, env)
-        exact = round(file_exact, 6) if file_exact is not None else prog_exact
+        if rec.budget_stop:
+            budget.cut("loop")
+        exact = env.final_info.get("exact_iou")  # the loop's program, before snap and clean-up
         ms = (time.perf_counter() - tp) * 1000.0
         vox = float((out.get("metrics") or {}).get("iou", 0.0))
         p = {"res": int(r), "exact_iou": exact, "voxel_iou": round(vox, 6),
-             "iou_method": file_method or env.final_info.get("iou_method"), "ops": len(out.get("program") or []),
+             "iou_method": env.final_info.get("iou_method"), "ops": len(out.get("program") or []),
              "loop_status": out.get("status"), "ms": round(ms, 1)}
-        if prog_exact is not None and exact is not None and abs(exact - prog_exact) > FILE_GAP:
-            p["program_exact_iou"] = prog_exact
         passes.append(p)
-        runs.append((env, out, pdir, rec, rm, prog_exact))
+        runs.append((env, out, pdir, rec, ms))
         if not auto or len(runs) >= AUTO_MAX_PASSES:
             break
-        bad = exact is None or exact < SUCCESS_IOU or (vox - exact) > GAP_TRIGGER
-        if not bad:
+        if not (exact is None or exact < SUCCESS_IOU or (vox - exact) > GAP_TRIGGER):
             break
-        # next: one step up the ladder from the highest resolution tried; when that is not possible
-        # (top of the ladder, or over the time budget) and the first pass was above the ladder's
-        # base, the base resolution once (cheap, and the search is at its best there)
-        tried = {q["res"] for q in passes}
-        cands = [c for c in (_next_res(max(tried)), RES_LADDER[0]) if c is not None and c not in tried]
-        elapsed = (time.perf_counter() - t_first) * 1000.0
-        chosen = None
-        for c in cands:
-            est = ms * (c / r) ** 2
-            if elapsed + est <= time_budget_ms:
-                chosen = c
-                break
-            skipped.append({"res": int(c), "reason": f"expected to end after {time_budget_ms:.0f} ms "
-                                                     f"({elapsed:.0f} ms so far, about {est:.0f} ms more)"})
-        if chosen is None:
+        if rec.budget_stop:
             break
-        r = chosen
+        now = time.perf_counter()
+        loop_left = math.inf if loop_deadline is None else (loop_deadline - now) * 1000.0
+        nxt = _next_pass(passes, r, ms, (now - t_first) * 1000.0, pass_budget_ms, loop_left, skipped, budget)
+        if nxt is None:
+            break
+        r = nxt
+        env.release()  # the previous pass's grids and prefix cache are not needed while the next one runs
 
     def key(i):
         p = passes[i]
@@ -319,29 +531,145 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
         ei, oi = key(i)
         if ei > eb + TIE_IOU or (abs(ei - eb) <= TIE_IOU and oi < ob):
             best = i
-    for i, (_, _, pdir, _, _, _) in enumerate(runs):
-        if i == best or pdir == out_dir:
+    for i, run in enumerate(runs):
+        if i == best or run[2] == out_dir:
             continue
         import shutil
 
-        shutil.rmtree(pdir, ignore_errors=True)
+        shutil.rmtree(run[2], ignore_errors=True)
     if runs[best][2] != out_dir:
         _move_pass(runs[best][2], out_dir)
-    env, out, _, rec, result_mesh, prog_exact = runs[best]
+    env, out, _, rec, pass_ms = runs[best]
+    runs = None  # the other passes' envs (grids, caches) can go
     for i, p in enumerate(passes):
         p["kept"] = i == best
-    total_ms = (time.perf_counter() - t0) * 1000.0  # STEP and the cleanliness report are not in it
-    fi = env.finish_info
-    ft = fi.get("timings", {})
-    program = env.program()
-    exact = passes[best]["exact_iou"]
     loop_status = out.get("status")
-    if loop_status == "failed":
-        status = "failed"
-    elif exact is not None and exact >= SUCCESS_IOU:
-        status = "converged"
+
+    # ---- finish stages, once, on the kept pass (snap, clean-up, parameters, export, acceptance)
+    tf = time.perf_counter()
+    logs: list = []
+    env.log = lambda level, msg: logs.append((level, msg))
+    fi = {"timings": {}}
+    if loop_status != "failed":
+        try:
+            outputs_fin = env.complete_finish(out_dir, deadline=deadline)
+        except Exception as e:  # as the loop does: the run fails, the trace stays valid
+            outputs_fin = {}
+            loop_status = "failed"
+            out["error"] = f"finish failed: {type(e).__name__}: {e}"
+            logs.append(("error", out["error"]))
+        fi = env.finish_info
+        for c in fi.get("budget_cut") or ():
+            budget.cut(c)
     else:
-        status = "approximate"
+        outputs_fin = {}
+    prog_exact = env.final_info.get("exact_iou")
+    program = env.program()
+    # the written model.stl, read back as any reader sees it, is what is accepted (decision 0024):
+    # it is the file the user gets and the one every benchmark scores; against the whole file
+    t = time.perf_counter()
+    result_mesh = _read_result_mesh(out_dir / "model.stl") if loop_status != "failed" else None
+    file_exact, file_method = _stl_readback_iou(result_mesh, env)
+    conv_exact = None
+    if env.score_mesh is not None and result_mesh is not None:
+        conv_exact = _readback_iou(result_mesh, env.mesh, env.target_cache, "target_solid")[0]
+    readback_ms = (time.perf_counter() - t) * 1000.0
+    # the read-back is one boolean of the result against this target on this machine now: the
+    # optional stages after it are started only when the budget holds their cost in such units
+    boolean_ms = max(readback_ms / (2.0 if conv_exact is not None else 1.0), 1.0)
+    if file_exact is not None:
+        exact = round(file_exact, 6)
+    elif env.score_mesh is None:
+        exact = prog_exact
+    else:
+        exact = None
+    if conv_exact is not None:
+        conv_exact = round(conv_exact, 6)
+    # the program's own IoU, against the same target as the file's when the two can differ
+    file_vs_prog = conv_exact if env.score_mesh is not None else exact
+    try:
+        metrics = dict(env.metrics().values)
+    except Exception:
+        metrics = dict(out.get("metrics") or {})
+    finish_ms = (time.perf_counter() - tf) * 1000.0
+    update = {"outputs": {k: str(v) for k, v in outputs_fin.items()}, "metrics": metrics,
+              "program": [a.to_dict() for a in program]}
+    if loop_status == "failed":
+        update["status"] = "failed"
+        if out.get("error"):
+            update["error"] = out["error"]
+    try:
+        _patch_trace(out_dir / "trace.jsonl", logs, update, finish_ms)
+    except Exception as e:  # the outputs matter more than the trace's last event
+        notes.append(f"trace not updated after the finish stages ({type(e).__name__}: {e})")
+    out.update(update)
+    passes[best]["final_exact_iou"] = exact
+    if prog_exact is not None and file_vs_prog is not None and abs(file_vs_prog - prog_exact) > FILE_GAP:
+        passes[best]["program_exact_iou"] = prog_exact
+    if file_method:
+        passes[best]["iou_method"] = file_method
+
+    status = _status(loop_status, exact, partial)
+
+    # ---- the written model.stl read back (float32, vertices merged, as any reader sees it). Faces of
+    # different operations closer than float32 resolution, or bodies that only touch, become one
+    # non-manifold surface on reading, so the file can score lower than the program; the accepted
+    # IoU is the file's and the summary says when the two differ.
+    if prog_exact is not None and file_vs_prog is not None and abs(file_vs_prog - prog_exact) > FILE_GAP:
+        notes.append(f"model.stl as written scores IoU {file_vs_prog:.4f} against the input, the program itself "
+                     f"{prog_exact:.4f}: faces that nearly coincide or bodies that only touch become one "
+                     f"surface when the file is read; the file's IoU is the result")
+
+    # ---- cleanliness report (package A, contract K1). The faces, bodies and sliver triangles are read
+    # from model.stl as written (``result_mesh``), which also keeps trimesh (about 1.5 s to import) out
+    # of the command. Bodies are counted against the bodies of the target (decision 0038 item 5).
+    clean, clean_line, clean_ms = None, None, None
+    n_target_bodies = int((prep.info.get("bodies") or {}).get("converted", 1) or 1)
+    if program:
+        try:
+            from .cleanliness import cleanliness_report, format_cleanliness
+        except ImportError:
+            cleanliness_report = format_cleanliness = None
+        if cleanliness_report is not None and budget.left() * 1000.0 < POST_COST["cleanliness"] * boolean_ms:
+            budget.cut("cleanliness")
+            notes.append("cleanliness report skipped: the time budget is used up")
+        elif cleanliness_report is not None:
+            t = time.perf_counter()
+            try:
+                from .env import jsonable_tree
+
+                ckw = {"min_feature": mf, "input_bodies": n_target_bodies}
+                if result_mesh is not None and _accepts(cleanliness_report, "result_mesh"):
+                    ckw["result_mesh"] = result_mesh
+                if deadline is not None and _accepts(cleanliness_report, "deadline"):
+                    ckw["deadline"] = deadline
+                clean = jsonable_tree(cleanliness_report(program, env.mesh, **ckw))
+                clean_line = format_cleanliness(clean)
+            except Exception as e:
+                notes.append(f"cleanliness report failed ({type(e).__name__}: {e})")
+                clean = None
+            clean_ms = (time.perf_counter() - t) * 1000.0
+
+    # ---- unexplained (contracts K6, K15): exact boxes > the policy's > our voxel estimate; kinds
+    t = time.perf_counter()
+    from .env import jsonable_tree, residual_regions
+
+    unexplained = None
+    if program:
+        if budget.left() * 1000.0 >= POST_COST["unexplained"] * boolean_ms:
+            unexplained = residual_regions(env, program)
+        else:  # exact booleans against the target: past the budget only the voxel estimate
+            budget.cut("unexplained")
+            unexplained = residual_regions(env, program, exact=False)
+    if unexplained is None or unexplained.get("method") != "exact":
+        pu = _policy_unexplained(rec)
+        if pu:
+            unexplained = dict(jsonable_tree(pu), method=pu.get("method", "policy"))
+    residual_ms = (time.perf_counter() - t) * 1000.0
+    kinds, kinds_ms = _residual_kinds(program, env, budget, notes, boolean_ms)
+    if kinds is not None:
+        unexplained = dict(unexplained or {}, regions=kinds)
+    total_ms = (time.perf_counter() - t0) * 1000.0  # load to summary.json; STEP is not in it
 
     # ---- STEP, outside the timed path (decision 0031)
     outputs = dict(out.get("outputs") or {})
@@ -353,58 +681,13 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
         if (out_dir / "model.step").exists():
             outputs["step"] = "model.step"
 
-    # ---- the written model.stl was read back in its pass (float32, vertices merged, as any reader
-    # sees it). Faces of different operations closer than float32 resolution, or bodies that only
-    # touch, become one non-manifold surface on reading, so the file can score lower than the
-    # program; the accepted IoU is the file's and the summary says when the two differ.
-    if prog_exact is not None and exact is not None and abs(exact - prog_exact) > FILE_GAP:
-        notes.append(f"model.stl as written scores IoU {exact:.4f} against the input, the program itself "
-                     f"{prog_exact:.4f}: faces that nearly coincide or bodies that only touch become one "
-                     f"surface when the file is read; the file's IoU is the result")
-
-    # ---- cleanliness report (package A, contract K1), also outside total_ms. The faces, bodies and
-    # sliver triangles are read from model.stl as written (``result_mesh``), which also keeps
-    # trimesh (about 1.5 s to import) out of the command.
-    clean, clean_line, clean_ms = None, None, None
-    if program:
-        try:
-            from .cleanliness import cleanliness_report, format_cleanliness
-        except ImportError:
-            cleanliness_report = format_cleanliness = None
-        if cleanliness_report is not None:
-            t = time.perf_counter()
-            try:
-                import inspect
-
-                from .env import jsonable_tree
-
-                ckw = {"min_feature": mf, "input_bodies": 1}
-                if result_mesh is not None and "result_mesh" in inspect.signature(cleanliness_report).parameters:
-                    ckw["result_mesh"] = result_mesh
-                clean = jsonable_tree(cleanliness_report(program, env.mesh, **ckw))
-                clean_line = format_cleanliness(clean)
-            except Exception as e:
-                notes.append(f"cleanliness report failed ({type(e).__name__}: {e})")
-                clean = None
-            clean_ms = (time.perf_counter() - t) * 1000.0
-
-    # ---- unexplained (contract K6): exact boxes > the policy's > our voxel estimate; outside total_ms
-    t = time.perf_counter()
-    from .env import jsonable_tree, residual_regions
-
-    unexplained = residual_regions(env, program) if program else None
-    if unexplained is None or unexplained.get("method") != "exact":
-        pu = _policy_unexplained(rec)
-        if pu:
-            unexplained = dict(jsonable_tree(pu), method=pu.get("method", "policy"))
-    residual_ms = (time.perf_counter() - t) * 1000.0
-
     tm = env.input_info["timings"]
+    ft = fi.get("timings", {})
     out["status"] = status
     out["loop_status"] = loop_status
     out["exact_iou"] = exact
-    out["voxel_iou"] = fi.get("voxel_iou")
-    out["iou_method"] = passes[best]["iou_method"]
+    out["voxel_iou"] = fi.get("voxel_iou", passes[best]["voxel_iou"])
+    out["iou_method"] = file_method or env.final_info.get("iou_method")
     out["res_used"] = passes[best]["res"]
     out["passes"] = passes
     out["load_ms"] = tm["load_ms"] + tm["repair_ms"]
@@ -412,11 +695,13 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
     out["align_ms"] = tm["align_ms"]
     out["voxelize_ms"] = tm["voxelize_ms"]
     out["hints_ms"] = tm["hints_ms"]
-    finish_ms = sum(float(ft.get(k, 0.0)) for k in ("snap_ms", "cleanup_ms", "params_ms", "export_ms", "exact_ms"))
     out["cleanup_ms"] = float(ft.get("cleanup_ms", 0.0))
-    out["export_ms"] = finish_ms - out["cleanup_ms"]
-    out["loop_ms"] = max(out["wall_ms"] - finish_ms, 0.0)
-    out["passes_ms"] = float(sum(p["ms"] for p in passes))
+    # the finish stages other than the clean-up: snap, parameter table, export, the program's exact
+    # IoU and the read-back of model.stl (once per run, on the kept pass)
+    out["export_ms"] = sum(float(ft.get(k, 0.0)) for k in ("snap_ms", "params_ms", "export_ms", "exact_ms")) \
+        + readback_ms
+    out["loop_ms"] = float(sum(p["ms"] for p in passes))  # every pass's loop (and its exact measure)
+    out["passes_ms"] = out["loop_ms"]
     out["total_ms"] = total_ms
     out["import_ms"] = import_ms
     if step_ms is not None:
@@ -424,12 +709,19 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
     out["frame"] = env.frame()
     out["outputs"] = outputs
     out["input"] = {k: env.input_info.get(k) for k in ("path", "triangles", "watertight", "repair", "align", "bounds",
-                                                       "scale", "bodies") if k in env.input_info}
+                                                       "scale") if k in env.input_info}
+    out["bodies"] = _bodies_record(prep, body_mode)
+    out["budget"] = budget.as_dict()
+    out["program_exact_iou"] = prog_exact
 
     summary = {k: out.get(k) for k in ("status", "loop_status", "steps", "metrics", "outputs", "frame", "input")}
     summary.update(exact_iou=exact, voxel_iou=out["voxel_iou"], iou_method=out["iou_method"],
                    program_exact_iou=prog_exact, res_used=out["res_used"], passes=passes)
-    out["program_exact_iou"] = prog_exact
+    summary["bodies"] = out["bodies"]
+    if env.score_mesh is not None:
+        summary["exact_iou_converted"] = conv_exact
+        out["exact_iou_converted"] = conv_exact
+    summary["budget"] = out["budget"]
     if auto:
         summary["res_auto"] = {"thinnest_wall_mm": None if wall is None else round(float(wall), 4),
                                "wall_source": wall_src, "first_res": passes[0]["res"]}
@@ -440,16 +732,17 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
     for k in ("snap_ms", "params_ms", "exact_ms"):
         if k in ft:
             timings[k] = round(float(ft[k]), 3)
+    timings["readback_ms"] = round(readback_ms, 3)
+    timings["finish_ms"] = round(finish_ms, 3)
     if step_ms is not None:
         timings["step_ms"] = round(step_ms, 3)
     if clean_ms is not None:
         timings["cleanliness_ms"] = round(clean_ms, 3)
     timings["unexplained_ms"] = round(residual_ms, 3)
+    if kinds_ms:
+        timings["residual_kinds_ms"] = round(kinds_ms, 3)
     summary["timings"] = timings
     summary.update({k: timings[k] for k in _STAGE_KEYS})
-    bodies = env.input_info.get("bodies")
-    if bodies is not None:
-        summary["bodies"] = bodies
     if clean is not None:
         summary["cleanliness"] = clean
     if fi.get("cleanup") is not None:
@@ -467,7 +760,7 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
                          "policy": getattr(rec, "name", str(policy)), "iou_done": iou_done,
                          "align": bool(env.aligned), "beam": beam, "depth": depth, "min_feature": round(mf, 4),
                          "simplify_budget": simplify_budget, "cleanup": bool(cleanup), "step": bool(step),
-                         **config_extra}
+                         "time_budget": budget.seconds, **config_extra}
     if notes:
         summary["notes"] = list(notes)
     if out.get("error"):
@@ -495,32 +788,6 @@ def _read_result_mesh(path: Path):
         return Mesh(*_merge_vertices(v, f))
     except Exception:
         return None
-
-
-def _stl_readback_iou(result_mesh, env) -> tuple[float | None, str | None]:
-    """IoU of the written STL file (float32 as stored, see :func:`_read_result_mesh`) against the
-    env's target mesh, measured as ``metrics.mesh_volume_iou`` measures it: exact booleans when both
-    are valid manifolds (``"exact"``), else both voxelised at 128^3 in one frame (``"voxel128"``).
-    ``(None, None)`` when there is no file, no target or no manifold3d."""
-    if result_mesh is None or env.mesh is None:
-        return None, None
-    try:
-        from . import mesh_kernel as mk
-
-        if not getattr(mk, "HAVE_MANIFOLD", False):
-            return None, None
-        cache = env.target_cache
-        if "target_solid" not in cache:
-            cache["target_solid"] = mk.mesh_to_manifold(env.mesh)
-        got = mk.mesh_to_manifold(result_mesh)
-        if got is not None and cache["target_solid"] is not None:
-            return float(mk.volume_iou(got, cache["target_solid"])), "exact"
-        from .metrics import mesh_volume_iou
-
-        iou, method = mesh_volume_iou(result_mesh, env.mesh, res=128)
-        return float(iou), "exact" if method == "exact" else "voxel128"
-    except Exception:
-        return None, None
 
 
 def _write_step(program, out_dir: Path, table) -> str | None:
@@ -573,35 +840,140 @@ def _units_note(bounds) -> str | None:
     return None
 
 
+def _whole_iou_of_bodies(dirs, whole_mesh) -> float | None:
+    """``--body each``: IoU of the union of the bodies' model.stl files, moved back into the input
+    frame with their frame.json, against the whole file (scaled as the runs were). None when it
+    cannot be measured exactly."""
+    import numpy as np
+
+    try:
+        from . import mesh_kernel as mk
+        from .stl_io import Mesh
+
+        if not getattr(mk, "HAVE_MANIFOLD", False):
+            return None
+        target = mk.mesh_to_manifold(whole_mesh)
+        union = None
+        for d in dirs:
+            rm = _read_result_mesh(d / "model.stl")
+            if rm is None:
+                continue
+            R = np.asarray(json.loads((d / "frame.json").read_text(encoding="utf-8"))["rotation"], dtype=np.float64)
+            solid = mk.mesh_to_manifold(Mesh(np.asarray(rm.vertices) @ R, np.asarray(rm.faces)))  # R^T p
+            if solid is None:
+                return None
+            union = solid if union is None else union + solid
+        if target is None or union is None:
+            return None
+        return round(float(mk.volume_iou(union, target)), 6)
+    except Exception:
+        return None
+
+
+def _run_each(path, out_dir: Path, loaded, *, align, canonical, scale, notes, budget, t0, kw) -> dict:
+    """``--body each`` (the M2 ``all``): every body into ``out_dir/body_<k>``; a top summary.json
+    with the bodies, the whole-file IoU of their union and the budget. Bodies that the time budget
+    no longer reaches are not converted (the top status is then ``partial``)."""
+    from .env import Mesh, prepare_mesh, split_bodies
+
+    mesh0, _ = loaded
+    if scale != 1.0:
+        import numpy as np
+
+        mesh0 = Mesh(np.asarray(mesh0.vertices, dtype=np.float64) * float(scale), np.asarray(mesh0.faces))
+    n_bodies = len(split_bodies(mesh0))
+    results, dirs = [], []
+    for k in range(n_bodies):
+        if k and budget.left() <= 0:
+            budget.cut("bodies")
+            break
+        tb = time.perf_counter()
+        prep = prepare_mesh(path, align=align, canonical=canonical, scale=scale, body=k, loaded=loaded)
+        prep.info["bodies"]["converted"] = 1
+        prep.score_mesh = None  # a body's folder is scored against that body; the top summary has the file
+        bnotes = list(notes)
+        un = _units_note(prep.info["bounds"])
+        if un:
+            bnotes.append(un)
+        # each remaining body gets an equal share of what is left
+        dl = None if budget.deadline is None else tb + max(budget.left(), 0.0) / (n_bodies - k)
+        d = out_dir / f"body_{k + 1}"
+        results.append(_convert_prepared(prep, d, t0=tb, notes=bnotes, body_mode="each", deadline=dl,
+                                         budget=budget, **kw))
+        dirs.append(d)
+    whole = _whole_iou_of_bodies(dirs, mesh0)
+    first = dict(results[0])
+    first.pop("exact_iou_converted", None)
+    first["bodies_list"] = [{"body": k + 1, "dir": f"body_{k + 1}", "status": r["status"], "exact_iou": r["exact_iou"],
+                             "ops": len(r.get("program") or [])} for k, r in enumerate(results)]
+    first["bodies"] = {"n": n_bodies, "converted": len(results), "mode": "each", "dropped_small": 0}
+    first["exact_iou_bodies"] = [r["exact_iou"] for r in results]
+    first["exact_iou"] = whole
+    first["budget"] = budget.as_dict()
+    first["total_ms"] = (time.perf_counter() - t0) * 1000.0
+    if all(r["status"] == "failed" for r in results):
+        status = "failed"
+    elif len(results) < n_bodies:
+        status = "partial"
+    elif whole is not None:
+        status = _status(None, whole, False)
+    else:
+        status = "converged" if all(r["status"] == "converged" for r in results) else "approximate"
+    first["status"] = status
+    top = {"input": {"path": Path(path).name if isinstance(path, (str, Path)) else None},
+           "status": status, "exact_iou": whole, "bodies": first["bodies"], "bodies_list": first["bodies_list"],
+           "n_bodies": n_bodies, "budget": first["budget"], "total_ms": round(first["total_ms"], 3)}
+    (out_dir / "summary.json").write_text(json.dumps(top, indent=1, default=str), encoding="utf-8")
+    first["summary"] = str(out_dir / "summary.json")
+    return first
+
+
 def run_mesh2cad(path, out_dir, res="auto", max_steps: int = 32, policy="search",
                  iou_done: float = DEFAULT_IOU_DONE, align: bool = True, beam: int = 1, depth: int = 2, *,
                  step: bool = True, cleanup: bool = True, min_feature: float | None = None,
-                 simplify_budget: float = 1e-3, body: str = "largest", profile=None, scale: float = 1.0,
-                 canonical: bool = True, time_budget_ms: float = AUTO_BUDGET_MS) -> dict:
-    """Mesh file -> editable program (contracts C7, K9, K14). Writes trace.jsonl, program.json,
-    program_raw.json, model.py, model.scad, model.stl, frame.json, params.json (when the parameter
-    table exists), model.step (``step=True`` and CadQuery installed, after the timed part) and
-    summary.json into ``out_dir``.
+                 simplify_budget: float = 1e-3, body: str = "whole", profile=None, scale: float = 1.0,
+                 canonical: bool = True, time_budget: float | None = DEFAULT_TIME_BUDGET,
+                 pass_budget_ms: float = AUTO_BUDGET_MS) -> dict:
+    """Mesh file -> editable program (contracts C7, K9, K14, K17, K18). Writes trace.jsonl,
+    program.json, program_raw.json, model.py, model.scad, model.stl, frame.json, params.json (when
+    the parameter table exists), model.step (``step=True`` and CadQuery installed, after the timed
+    part) and summary.json into ``out_dir``.
 
     ``res`` is ``"auto"`` (from the part's thinnest wall, with up to ``AUTO_MAX_PASSES`` passes when
-    the exact and voxel IoU disagree) or an int (one pass). Returns the ``run.end`` data of the kept
-    pass with ``status`` replaced by the accepted status (``converged`` only at exact IoU >= 0.97,
-    else ``approximate``, or ``failed``; the loop's own word is ``loop_status``) plus ``exact_iou``,
-    ``voxel_iou``, ``iou_method``, ``res_used``, ``passes``, the stage timings ``load_ms, align_ms,
-    voxelize_ms, hints_ms, loop_ms, cleanup_ms, export_ms, total_ms`` (``total_ms``: everything after
-    the one-off imports, all passes, STEP excluded; ``step_ms`` alone) and ``frame``.
+    the exact and voxel IoU disagree; ``pass_budget_ms`` bounds the passes) or an int (one pass).
+    Each pass is judged by the exact IoU of its program; the finish stages (snap, clean-up,
+    parameter table, export, acceptance) run once, on the kept pass. Returns the ``run.end`` data of
+    the kept pass with ``status`` replaced by the accepted status (``converged`` only at an exact IoU
+    of model.stl >= 0.97 against the whole file as loaded; ``partial`` when bodies of the file were
+    left out; else ``approximate``, or ``failed``; the loop's own word is ``loop_status``) plus
+    ``exact_iou``, ``voxel_iou``, ``iou_method``, ``res_used``, ``passes``, ``bodies``, ``budget``,
+    the stage timings ``load_ms, align_ms, voxelize_ms, hints_ms, loop_ms, cleanup_ms, export_ms,
+    total_ms`` (``total_ms``: load to summary.json after the one-off imports, STEP excluded;
+    ``step_ms`` alone) and ``frame``.
 
-    ``body``: ``"largest"`` converts the largest connected body, ``"all"`` each body into
-    ``out_dir/body_<k>``. ``profile``: a profile file or dict (contract K8). ``scale`` multiplies the
-    input. ``policy`` is a name for :func:`make_policy` or a policy object."""
+    ``body`` (contract K17): ``"whole"`` (default) converts the whole file as one target (at most
+    ``env.MAX_BODIES`` bodies, the largest; more -> ``partial``), ``"largest"`` the largest body
+    (``partial`` when there are more), ``"each"`` (alias ``"all"``) each body into
+    ``out_dir/body_<k>``. ``time_budget`` (seconds; 0 or None = none, contract K18) is a deadline,
+    not a kill: the loop stops at its next decision, a pass that cannot finish is not started, the
+    snap and then the clean-up are skipped, and the outputs are always written; ``budget`` in the
+    summary says what was cut. ``profile``: a profile file or dict (contract K8). ``scale``
+    multiplies the input. ``policy`` is a name for :func:`make_policy` or a policy object."""
     ti = time.perf_counter()
     _preload()
     import_ms = (time.perf_counter() - ti) * 1000.0
-    from .env import load_mesh, prepare_mesh, split_bodies
+    from .env import load_mesh, prepare_mesh
 
     t0 = time.perf_counter()
     out_dir = Path(out_dir)
     notes: list[str] = []
+    if body == "all":
+        body = "each"
+    if body not in BODY_MODES:
+        raise ValueError(f"body must be one of {', '.join(BODY_MODES)} (or all), got {body!r}")
+    if time_budget is not None and (not isinstance(time_budget, (int, float)) or time_budget < 0):
+        raise ValueError(f"time budget must be >= 0 seconds (0 = none), got {time_budget!r}")
+    budget = _Budget(time_budget, t0)
     preferred, ranker, cfg = None, None, {}
     if profile is not None:
         prof = profile if isinstance(profile, dict) else load_profile(profile)
@@ -609,8 +981,6 @@ def run_mesh2cad(path, out_dir, res="auto", max_steps: int = 32, policy="search"
         ranker = _load_ranker(prof.get("_ranker_path"), notes)
         cfg["profile"] = Path(profile).name if isinstance(profile, (str, Path)) else prof.get("_name", "dict")
         cfg["ranker"] = ranker is not None
-    if body not in ("largest", "all"):
-        raise ValueError(f"body must be 'largest' or 'all', got {body!r}")
     if not (isinstance(res, str) and res == "auto"):
         res = int(res)
     cfg["body"] = body
@@ -619,41 +989,34 @@ def run_mesh2cad(path, out_dir, res="auto", max_steps: int = 32, policy="search"
     loaded = load_mesh(path)
     kw = dict(res=res, max_steps=max_steps, policy=policy, iou_done=iou_done, beam=beam, depth=depth, step=step,
               cleanup=cleanup, min_feature=min_feature, simplify_budget=simplify_budget, preferred=preferred,
-              ranker=ranker, time_budget_ms=time_budget_ms, import_ms=import_ms, config_extra=cfg)
-    n_bodies = None
-    if body == "all":
-        bodies = split_bodies(loaded[0])
-        n_bodies = len(bodies)
-    if body == "all" and n_bodies > 1:
-        results = []
-        for k in range(n_bodies):
-            tb = time.perf_counter()
-            prep = prepare_mesh(path, align=align, canonical=canonical, scale=scale, body=k, loaded=loaded)
-            bnotes = list(notes)
-            un = _units_note(prep.info["bounds"])
-            if un:
-                bnotes.append(un)
-            results.append(_convert_prepared(prep, out_dir / f"body_{k + 1}", t0=tb, notes=bnotes, **kw))
-        first = dict(results[0])
-        first["bodies"] = [{"body": k + 1, "dir": f"body_{k + 1}", "status": r["status"], "exact_iou": r["exact_iou"],
-                            "ops": len(r.get("program") or [])} for k, r in enumerate(results)]
-        first["total_ms"] = (time.perf_counter() - t0) * 1000.0
-        top = {"input": {"path": Path(path).name if isinstance(path, (str, Path)) else None},
-               "bodies": first["bodies"], "n_bodies": n_bodies, "total_ms": round(first["total_ms"], 3),
-               "status": "converged" if all(r["status"] == "converged" for r in results) else (
-                   "failed" if all(r["status"] == "failed" for r in results) else "approximate")}
-        (out_dir / "summary.json").write_text(json.dumps(top, indent=1, default=str), encoding="utf-8")
-        first["summary"] = str(out_dir / "summary.json")
-        return first
+              ranker=ranker, pass_budget_ms=pass_budget_ms, import_ms=import_ms, config_extra=cfg)
+    if body == "each":
+        from .env import split_bodies
+
+        if len(split_bodies(loaded[0])) > 1:
+            return _run_each(path, out_dir, loaded, align=align, canonical=canonical, scale=scale, notes=notes,
+                             budget=budget, t0=t0, kw=kw)
     prep = prepare_mesh(path, align=align, canonical=canonical, scale=scale,
-                        body="largest" if body == "largest" else "all", loaded=loaded)
-    nb = (prep.info.get("bodies") or {}).get("n", 1) if body == "largest" else 1
-    if nb > 1:
-        notes.append(f"the input has {nb} separate bodies; converted the largest (--body all converts each)")
+                        body="largest" if body == "largest" else "whole", loaded=loaded, min_feature=min_feature)
+    b = prep.info.get("bodies") or {}
+    n, conv, dropped = int(b.get("n", 1)), int(b.get("converted", 1)), int(b.get("dropped_small", 0))
+    partial = n - dropped > conv
+    if body == "largest" and n > 1:
+        notes.append(f"the input has {n} separate bodies; converted the largest, the result is partial "
+                     f"(--body whole converts the whole file)")
+    elif partial:
+        notes.append(f"the input has {n} separate bodies; converted the {conv} largest as one part, the result "
+                     f"is partial (--body each converts every body into its own folder)")
+    if dropped:
+        from .env import DEBRIS_FRAC
+
+        notes.append(f"{dropped} tiny bodies (under {DEBRIS_FRAC:g} x the smallest feature size) were left out of "
+                     f"the search; the IoU still counts them")
     un = _units_note(prep.info["bounds"])
     if un:
         notes.append(un)
-    return _convert_prepared(prep, out_dir, t0=t0, notes=notes, **kw)
+    return _convert_prepared(prep, out_dir, t0=t0, notes=notes, budget=budget, partial=partial,
+                             body_mode=body, **kw)
 
 
 _STAGE_KEYS = ("load_ms", "align_ms", "voxelize_ms", "hints_ms", "loop_ms", "export_ms", "total_ms")
@@ -684,8 +1047,23 @@ def format_result(res: dict) -> str:
     method = {"exact": "exact kernel", "voxel128": "128^3 voxels: the input is not a closed manifold"}.get(
         res.get("iou_method"), res.get("iou_method"))
     etxt = f"IoU {ex:.4f} ({method})" if isinstance(ex, (int, float)) else "IoU not measured"
+    b = res.get("bodies") if isinstance(res.get("bodies"), dict) else {}
+    if b.get("n", 1) > 1:
+        etxt += f" against the whole file ({b.get('converted')} of {b['n']} bodies converted)"
+        if isinstance(res.get("exact_iou_converted"), (int, float)):
+            etxt += f", {res['exact_iou_converted']:.4f} against the converted bodies"
     return (f"result: {res.get('status')}, {etxt}{vtxt}; {len(res.get('program') or [])} operations{pr} "
             f"(loop status {res.get('loop_status')})")
+
+
+def format_budget(res: dict) -> str | None:
+    """The one line printed when the time budget ran out (decision 0039), else None."""
+    b = res.get("budget") or {}
+    if not b.get("exhausted"):
+        return None
+    stages = b.get("stages") or [b.get("stage")]
+    return (f"time budget: {b.get('seconds'):g} s used up (cut: {', '.join(str(s) for s in stages)}); the outputs "
+            f"were written; --time-budget 0 removes the limit")
 
 
 def _print_one(res: dict, args_path: str, verbose: bool = True) -> None:
@@ -712,6 +1090,9 @@ def _print_one(res: dict, args_path: str, verbose: bool = True) -> None:
     print(format_result(res))
     if res.get("cleanliness_line"):
         print(res["cleanliness_line"])
+    line = format_budget(res)
+    if line:
+        print(line)
     print(format_timings(res))
 
 
@@ -731,7 +1112,7 @@ def _options(args) -> dict:
     return dict(res=args.res, max_steps=args.max_steps, policy=args._policy, iou_done=args.iou_done,
                 align=not args.no_align, beam=args.beam, depth=args.depth, step=not args.no_step,
                 cleanup=not args.no_cleanup, min_feature=args.min_feature, simplify_budget=args.simplify_budget,
-                body=args.body, profile=args._profile, scale=args.scale)
+                body=args.body, profile=args._profile, scale=args.scale, time_budget=args.time_budget)
 
 
 def convert_folder(folder, out, **opts) -> dict:
@@ -754,16 +1135,19 @@ def convert_folder(folder, out, **opts) -> dict:
                        voxel_iou=r.get("voxel_iou"), iou_method=r.get("iou_method"), res_used=r.get("res_used"),
                        passes=len(r.get("passes") or []), ops=len(r.get("program") or []),
                        clean=(r.get("cleanliness") or {}).get("clean"), total_ms=round(r["total_ms"], 1),
-                       step_ms=None if r.get("step_ms") is None else round(r["step_ms"], 1))
+                       step_ms=None if r.get("step_ms") is None else round(r["step_ms"], 1),
+                       budget_exhausted=bool((r.get("budget") or {}).get("exhausted")))
         except Exception as e:  # one bad file does not stop the batch
             row.update(status="failed", error=f"{type(e).__name__}: {e}")
         rows.append(row)
         ex = row.get("exact_iou")
         print(f"{p.name}: {row['status']}" + (f", exact IoU {ex:.4f}" if isinstance(ex, (int, float)) else "")
               + (f", {row['ops']} operations, res {row['res_used']}, {row['total_ms']:.0f} ms" if "ops" in row else "")
+              + (", time budget used up" if row.get("budget_exhausted") else "")
               + (f" ({row['error']})" if row.get("error") else ""))
     summary = {"folder": folder.name, "n": len(rows), "converged": sum(r["status"] == "converged" for r in rows),
                "approximate": sum(r["status"] == "approximate" for r in rows),
+               "partial": sum(r["status"] == "partial" for r in rows),
                "failed": sum(r["status"] == "failed" for r in rows),
                "wall_ms": round((time.perf_counter() - t0) * 1000.0, 1), "files": rows}
     (out / "summary.json").write_text(json.dumps(summary, indent=1, default=str), encoding="utf-8")
@@ -779,7 +1163,7 @@ def convert_folder(folder, out, **opts) -> dict:
     (out / "summary.md").write_text(table, encoding="utf-8")
     print(table, end="")
     print(f"{summary['converged']}/{summary['n']} converged (exact IoU >= 0.97), {summary['approximate']} approximate, "
-          f"{summary['failed']} failed; {summary['wall_ms'] / 1000.0:.1f} s; summary: {out / 'summary.json'}")
+          f"{summary['partial']} partial, {summary['failed']} failed; {summary['wall_ms'] / 1000.0:.1f} s; summary: {out / 'summary.json'}")
     return summary
 
 
@@ -792,7 +1176,7 @@ def _cmd_convert(args) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
     for name, v, lo in (("--scale", args.scale, None), ("--min-feature", args.min_feature, 0.0),
-                        ("--simplify-budget", args.simplify_budget, 0.0)):
+                        ("--simplify-budget", args.simplify_budget, 0.0), ("--time-budget", args.time_budget, 0.0)):
         if v is not None and (v < 0 if lo is not None else v <= 0):
             print(f"error: {name} must be {'>= 0' if lo is not None else '> 0'} (got {v})", file=sys.stderr)
             return 2
@@ -831,8 +1215,8 @@ def _cmd_convert(args) -> int:
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-    if res.get("bodies"):
-        for b in res["bodies"]:
+    if res.get("bodies_list"):
+        for b in res["bodies_list"]:
             ex = b.get("exact_iou")
             print(f"body {b['body']}: {b['status']}" + (f", exact IoU {ex:.4f}" if isinstance(ex, (int, float)) else "")
                   + f", {b['ops']} operations -> {b['dir']}/")
@@ -855,8 +1239,13 @@ def _add_convert_args(p) -> None:
                    help="smallest feature size in mm (default max(0.4, 0.4%% of the diagonal); 0 keeps small features)")
     p.add_argument("--simplify-budget", type=float, default=1e-3, metavar="F",
                    help="exact IoU the clean-up may spend on removing small features (default 0.001)")
-    p.add_argument("--body", choices=("largest", "all"), default="largest",
-                   help="multi-body files: convert the largest body (default) or each body into its own folder")
+    p.add_argument("--body", choices=BODY_MODES + ("all",), default="whole", metavar="{whole,largest,each}",
+                   help="multi-body files: whole (default: the whole file is one part, up to 8 bodies), largest "
+                        "(the largest body only; the result is partial) or each (every body into its own "
+                        "folder; 'all' is an alias)")
+    p.add_argument("--time-budget", type=float, default=DEFAULT_TIME_BUDGET, metavar="SECONDS",
+                   help="time limit from loading to summary.json, STEP excluded (default 20; 0 = none). The "
+                        "search stops early and the finish stages are shortened; the outputs are always written")
     p.add_argument("--profile", default=None, metavar="FILE", help="personal profile from 'cadflash learn'")
     p.add_argument("--scale", type=float, default=1.0, metavar="F",
                    help="multiply the input coordinates (e.g. 25.4 for a file in inches)")

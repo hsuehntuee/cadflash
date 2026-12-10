@@ -212,7 +212,8 @@ def test_unlink_splits_shared_parameter():
         assert len({q["name"] for q in t2["params"]}) == len(t2["params"])
         # the split parameters now move one feature each
         q = new[0]
-        out = apply_params(prog, t2, {q["name"]: min(q["max"], q["value"] * 1.02)})
+        v = q["value"] * 1.02 if q["value"] else q["value"] + 0.1  # a shared position may be 0 (concentric)
+        out = apply_params(prog, t2, {q["name"]: min(q["max"], v)})
         changed = [i for i, (a, b) in enumerate(zip(prog, out)) if a.to_dict() != b.to_dict()]
         assert len(changed) == 1
     with pytest.raises(ParamError):

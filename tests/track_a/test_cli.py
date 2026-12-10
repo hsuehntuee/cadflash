@@ -70,7 +70,9 @@ def test_register_adds_convert_alias_and_optional_commands():
     assert {"convert", "mesh2cad"} <= set(sub.choices)
     a = ap.parse_args(["mesh2cad", "x.stl"])
     b = ap.parse_args(["convert", "x.stl"])
-    assert a.func is b.func and a.res == "auto" and b.body == "largest"
+    assert a.func is b.func and a.res == "auto" and b.body == "whole"  # M3 default (decision 0038)
+    assert b.time_budget == 20.0  # decision 0039
+    assert ap.parse_args(["convert", "x.stl", "--body", "all"]).body == "all"  # alias of each
     for mod, cmd in (("cadflash.track_a.edit_cli", "edit"), ("cadflash.model.learn_cli", "learn")):
         try:
             __import__(mod)
@@ -89,6 +91,7 @@ def test_run_mesh2cad_keeps_positional_contract(tmp_path):
     for k in ("res", "max_steps", "policy", "iou_done", "align", "beam", "depth"):
         assert k in params
     sig = inspect.signature(run_mesh2cad).parameters
-    for k in ("step", "cleanup", "min_feature", "simplify_budget", "body", "profile", "scale"):
+    assert sig["body"].default == "whole" and sig["time_budget"].default == 20.0  # K17, K18
+    for k in ("step", "cleanup", "min_feature", "simplify_budget", "body", "profile", "scale", "time_budget"):
         assert sig[k].kind is inspect.Parameter.KEYWORD_ONLY and sig[k].default is not inspect.Parameter.empty, k
     assert list(inspect.signature(run_demo).parameters)[:3] == ["seed", "out_dir", "policy"]

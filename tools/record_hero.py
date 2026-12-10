@@ -9,7 +9,9 @@ What it does:
    fallback) through Playwright, using the browsers already installed (nothing is downloaded).
 3. Drives the page only through ``window.__cadflash`` and the program editor, captures screenshots,
    and writes a looping GIF with an adaptive palette (Pillow) plus ``hero.png`` (the last frame).
-4. Copies one small trace per track to ``examples/`` and checks them with the schema validator.
+4. Copies one small trace per track to ``examples/`` with the run's ``summary.json`` fields added to
+   its ``run.end`` event (exact IoU, status, residual kinds, bodies, time budget: what the viewer
+   shows next to a run), and checks them with the schema validator.
 
 Every number on screen comes from the traces of step 1; playback is slowed, and the page shows by
 how much ("real time ... shown Nx slower").
@@ -31,7 +33,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 BROWSER_ARGS = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
 LAYOUT_W, LAYOUT_H = 1280, 720  # CSS pixels of the recorded page; scaled to --width by device pixel ratio
-MAX_GIF_BYTES = 8 * 1024 * 1024
+MAX_GIF_BYTES = 5 * 1000 * 1000  # README media budget (M3): under 5 MB
 MAX_EXAMPLE_BYTES = 1024 * 1024
 
 
@@ -290,13 +292,16 @@ def write_examples(items, examples: Path) -> list[dict]:
 
     examples.mkdir(parents=True, exist_ok=True)
     written = []
+    from cadflash.ui.meshcodec import inject_end_data, load_run_extras
+
     for track, trace, how in items:
         dst = examples / f"track_{track}_trace.jsonl"
-        size = trace.stat().st_size
+        text = inject_end_data(trace.read_text(encoding="utf-8"), load_run_extras(trace))
+        size = len(text.encode("utf-8"))
         if size > MAX_EXAMPLE_BYTES:
-            log(f"example for track {track}: {trace} is {size} bytes, over 1 MB; skipped")
+            log(f"example for track {track}: {trace} with its summary is {size} bytes, over 1 MB; skipped")
             continue
-        shutil.copyfile(trace, dst)
+        dst.write_text(text, encoding="utf-8", newline="\n")
         validate_trace(read_trace(dst))
         written.append({"file": dst.name, "bytes": dst.stat().st_size, "how": how})
     return written
@@ -324,9 +329,11 @@ def examples_readme(written, args) -> str:
         lines.append(f"| `{w['file']}` | {w['bytes'] / 1024:.0f} KB | {w['how']} |")
     lines += [
         "",
-        "The traces hold local output paths of the machine that recorded them; the viewer only shows",
-        "their file names. They carry no `final_mesh` (the viewer adds one only when a `model.stl` lies",
-        "next to the trace).",
+        "The Track A trace carries the fields of its run's `summary.json` in its `run.end` event (exact",
+        "IoU, status, residual kinds, bodies, time budget), so the result card shows them without the",
+        "run folder. The traces hold output paths relative to the folder they were recorded in; the",
+        "viewer only shows file names. They carry no `final_mesh` (the viewer adds one only when a",
+        "`model.stl` lies next to the trace).",
         "",
     ]
     return "\n".join(lines)
@@ -388,7 +395,7 @@ def main(argv=None) -> int:
         colors //= 2
         size = write_gif(frames, out, colors)
     if size > MAX_GIF_BYTES:
-        raise SystemExit(f"GIF is {size} bytes, over the 8 MB limit")
+        raise SystemExit(f"GIF is {size} bytes, over the {MAX_GIF_BYTES / 1e6:.0f} MB limit")
     png = out.with_name("hero.png")
     frames[-1][0].save(png, optimize=True)
 

@@ -1,5 +1,3 @@
-import math
-
 import numpy as np
 
 from cadflash.track_b import geom

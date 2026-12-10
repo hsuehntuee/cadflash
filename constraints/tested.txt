@@ -1,0 +1,74 @@
+# Exact versions the suite was run and measured with (decision 0036): the development
+# environment, restricted to what `pip install -e ".[dev,mesh,sketch,cad]"` pulls in.
+# The required CI jobs install with `-c constraints/tested.txt`; the `latest` job does not.
+#
+# Left out on purpose:
+# - starlette: the development environment has starlette 0.37.2 under fastapi 0.115.4, a pair
+#   fastapi's own metadata rejects (it asks for starlette>=0.40,<0.42), so pinning both would make
+#   pip fail. fastapi is pinned; pip picks the starlette that fastapi 0.115.4 declares.
+# - ruff: not installed locally; the lint job pins ruff==0.17.6 itself.
+# - exceptiongroup, tomli, async-timeout: needed only on Python 3.10, not installed locally.
+# cadquery 2.8.0 and more-itertools 11.2.1 need Python >= 3.11; on Python 3.10 nothing asks
+# for them (the cad job runs Python 3.12 only), so their lines are never used there.
+aiohttp==3.9.5
+aiosignal==1.3.1
+annotated-types==0.7.0
+anyio==4.3.0
+attrs==23.2.0
+cadquery==2.8.0
+cadquery-ocp==7.9.3.1.1
+cadquery-ocp-proxy==7.9.3.1.1
+casadi==3.8.2
+certifi==2026.11.20
+click==8.1.7
+colorama==0.4.6
+contourpy==1.3.1
+cycler==0.12.1
+ezdxf==1.3.5
+fastapi==0.115.4
+fonttools==4.56.0
+frozenlist==1.4.1
+h11==0.14.0
+httpcore==1.0.5
+httpx==0.27.0
+idna==3.10
+iniconfig==2.3.1
+kiwisolver==1.4.8
+llvmlite==0.44.0
+manifold3d==3.5.5
+matplotlib==3.10.1
+more-itertools==11.2.1
+msgpack==1.2.4
+multidict==6.0.5
+multimethod==1.12
+nlopt==2.11.0
+numba==0.61.0
+numpy==2.1.3
+opencv-python-headless==4.12.0.88
+packaging==24.2
+pillow==12.3.0
+pluggy==1.7.0
+pydantic==2.9.2
+pydantic_core==2.23.4
+Pygments==2.17.2
+pyparsing==3.2.1
+pytest==9.2.0
+python-dateutil==2.9.0.post0
+PyYAML==6.0.2
+runtype==0.5.3
+scipy==1.15.2
+six==1.17.0
+sniffio==1.3.1
+trame==4.0.0
+trame-client==4.1.5
+trame-common==1.3.1
+trame-components==2.5.0
+trame-server==4.1.3
+trame-vtk==2.11.17
+trame-vuetify==3.3.0
+trimesh==4.10.1
+typing_extensions==4.16.0
+uvicorn==0.32.0
+vtk==9.6.2
+wslink==2.7.0
+yarl==1.9.4

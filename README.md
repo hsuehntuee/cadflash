@@ -14,22 +14,21 @@ a laptop CPU, with no LLM and no cloud.
   smooth exact STL (and STEP when CadQuery is installed).
 - **Track B**: photo or sketch of a flat part to a clean DXF (lines, arcs, circles).
 
-> **Status: M2 (0.2.0.dev0), not released.** Measured on 2026-12-10, on 40 mechanical STLs
-> from Thingi10K that we chose ourselves: 20 come back with exact volume IoU of at least 0.97
-> (median 0.970, median 8.5 operations), and 12 of those 20 are also free of countable defects.
-> The accuracy the tool prints is now the exact one: it matched the benchmark's own score on
-> all 40 files. **What is not good yet:** the other 20 files, 9 of which miss 0.97 by less than
-> 0.02; time on real files (median 5.1 s, p90 11.7 s, one file 89 s, where the M1 code took
-> 0.3 s for worse answers); a file with two separate bodies gets only its largest body
-> converted and is still called `converged`; shapes outside the operation set (revolve,
-> chamfer, countersink) are approximated. On the same 23 development files the closest open
-> tool we know, mesh2cad 0.40.0, reaches IoU 0.97 on 22 (cadflash: 11) in a median of 33 s and
-> writes a parametric script for 5 (cadflash: a feature list for all 23).
-> On parts we generate ourselves, in any pose, noisy, coarse, dense or with missing faces, every
-> benchmark part is rebuilt (48/48 per variant) in about half a second inside a running process.
-> The decisions come from a **non-learned search policy**; a small learned candidate ranker
-> exists as an experiment, is off by default, and did not make the tool faster.
-> Review and numbers: `docs/decisions/0035-m2-review.md`, `docs/results/m2-report.md`.
+> **Status: M3 (0.3.0.dev0), not released.** Measured on 2026-12-11, on 40 mechanical STLs
+> from Thingi10K that we chose ourselves: 24 come back with exact volume IoU of at least 0.97
+> (median 0.974, median 7.5 operations), and 21 of those 24 are also free of countable defects.
+> M2 had 20 and 12. **Read this with care:** the gain is on the 23 files we developed on
+> (11 to 15); on the 17 files held out it is 9 before and 9 after, with three gained and three
+> lost by less than 0.02. Two runs of the same code can differ by one file, because choices
+> inside a run still read the clock. Time on real files: median 2.9 s, p90 6.0 s, slowest 9.2 s
+> (M2: 5.1 s, 11.7 s, 89 s), under 0.5 GB of memory. A file with several bodies is now converted
+> whole. What is left over is reported by kind: half of it is walls and faces at or under the
+> voxel size, a quarter is cones and curved faces that the operation set does not have.
+> The accuracy the tool prints is the exact one and matched the benchmark on every part.
+> On the same 40 files the closest open tool we know, mesh2cad 0.40.0, reaches IoU 0.97 on 38
+> in a median of 52 s and writes a parametric script for 5; cadflash gives a feature list for
+> all 40. CI has not been green yet. The decisions come from a **non-learned search policy**.
+> Review and numbers: `docs/decisions/0043-m3-review.md`, `docs/results/m3-report.md`.
 > Next: `docs/plan-next.md`.
 
 ## Install
@@ -94,7 +93,37 @@ status=converged steps=7 iou=1.0000 | observe 25.6 ms, decide 31.8 ms, exec 3.4 
 The dimensions are the mesh's own (6 mm plate, r = 3 and r = 8 holes): planes and cylinders are
 read from the mesh, and the voxel comparison only judges which candidate to keep.
 
-## Measured numbers (M2)
+## Measured numbers (M3)
+
+Measured 2026-12-11 on the machine described below, one benchmark at a time, with 10 to 25% of
+the CPU held by other programs. Discussion: `docs/results/m3-report.md`; every table:
+`docs/results/m3-numbers.md`. Definitions as in the M2 section below.
+
+| Benchmark | Code | Success | Clean success | Median operations | Median IoU | Median time |
+|---|---|---|---|---|---|---|
+| 40 real meshes (`real_v0`) | M2 / M3 | 20/40 / 24/40 | 12/40 / 21/40 | 8.5 / 7.5 | 0.970 / 0.974 | 5.1 / 2.9 s |
+| of these, 23 used during development | M2 / M3 | 11/23 / 15/23 | 7/23 / 15/23 | 9 / 7 | 0.969 / 0.980 | 5.5 / 3.0 s |
+| of these, 17 held out | M2 / M3 | 9/17 / 9/17 | 5/17 / 6/17 | 8 / 8 | 0.971 / 0.970 | 3.9 / 2.9 s |
+| generated, clean and rotated (`a_mesh_v2`, 96) | M3 | 96/96 | 96/96 | 4 | 1.000 | 0.55 s |
+| generated, noisy, against the noise-free part (48) | M3 | 48/48 | 47/48 | 4 | 0.995 | 5.8 s |
+| generated, two bodies in one file (48) | M2 / M3 | 0/48 / 48/48 | 0/48 / 47/48 | - / 6 | 0.500 / 1.000 | 0.7 / 0.8 s |
+| hand-built parts, held out, inside the operation set (30) | M3 | 30/30 | 28/30 | 3 | 0.998 (mean) | 0.9 to 1.3 s |
+| the same, outside the operation set (14) | M3 | 7/14 | 6/14 | 6 | 0.95 (mean) | 3.2 to 3.3 s |
+
+What this table does not say:
+
+- 40 files are too few for a percentage, and the 17 held-out files have now been run twice.
+- A second run of the 23 development files gave 16/23 with 14 clean; eight files moved by up
+  to 0.003 in IoU.
+- One cold command takes a median of 1.6 s on 12 generated parts (1.1 to 2.5 s; M2: 1.2 s).
+- Noisy and dense generated parts take 5 to 6 s in the median, and one noisy part ran 0.9 s
+  past the 20 s time budget.
+- STEP and OpenSCAD output of all 40 real results were checked against the exact kernel:
+  volume within 0.03% and 0.14%.
+- mesh2cad copies the surfaces and is much more accurate (38/40, median IoU 0.9987, 52 s per
+  file); cadflash gives a short feature list and is faster.
+
+## Measured numbers (M2, kept for reference)
 
 Machine: laptop, Intel Core i9-13900H, Windows 11, Python 3.12, numpy 2.1; single-threaded CPU
 search, GPU not used. Measured 2026-12-10, one benchmark at a time. Commands and discussion:

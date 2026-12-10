@@ -20,7 +20,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import geom
-from .geom import arc_point, endpoints, norm_deg
+from .geom import endpoints, norm_deg
 
 AXIS_DEG = 2.0
 TAN_DEG = 5.0

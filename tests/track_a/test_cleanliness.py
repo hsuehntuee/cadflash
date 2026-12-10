@@ -1,7 +1,12 @@
 """Cleanliness report (decision 0025, contract K1): every defect on a hand-written program, the
 clean case, and the region algebra checked against brute-force rebuilds with the kernel."""
+import json
+import os
 import statistics
+import subprocess
+import sys
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -124,8 +129,12 @@ def test_detached_second_body(with_target):
         # the input has the same two bodies: not a defect
         r2 = cleanliness_report(prog, target)
         assert r2["bodies"] == 2 and r2["bodies_extra"] == 0
-        # input_bodies overrides the count taken from the target
-        assert cleanliness_report(prog, target, input_bodies=1)["bodies_extra"] == 1
+        # decision 0038: the target's own body count wins over input_bodies (convert passes 1)
+        r3 = cleanliness_report(prog, target, input_bodies=1)
+        assert r3["bodies_extra"] == 0 and r3["target_bodies"] == 2
+    else:
+        # without a target, input_bodies is the reference
+        assert cleanliness_report(prog, None, input_bodies=2)["bodies_extra"] == 0
 
 
 @pytest.mark.parametrize("with_target", [False, True])
@@ -308,3 +317,116 @@ def test_speed_on_a_12_operation_program():
     assert r["clean"]
     assert statistics.median(ts) < 300.0
     assert np.isfinite(r["ms"])
+
+
+# ---------------------------------------------------------------- M3: frozen counts, bounded cost
+
+SNAPSHOT = Path(__file__).resolve().parents[1] / "data" / "cleanliness_snapshot.json"
+BENCH = Path(__file__).resolve().parents[2] / "bench"
+
+
+def _cases_module():
+    if str(BENCH) not in sys.path:
+        sys.path.insert(0, str(BENCH))
+    import cleanliness_cases
+
+    return cleanliness_cases
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_counts_equal_the_snapshot_on_generated_clean_seeds(family):
+    """The counts frozen before the report was made bounded (bench/bench_cleanliness.py
+    --snapshot-write), on the generator programs of a_mesh_v2 clean seeds 0 to 7."""
+    C = _cases_module()
+    snap = json.loads(SNAPSHOT.read_text(encoding="utf-8"))
+    rows = [e for e in snap["generated"] if e["family"] == family]
+    assert sorted(e["seed"] for e in rows) == list(range(8))
+    for e in rows:
+        smp_prog = [a.to_dict() for a in generate(e["seed"], family).program]
+        rep = cleanliness_report(smp_prog, program_to_trimesh(smp_prog))
+        assert C.counts_equal(e["counts"], C.snapshot_counts(rep)) == [], (family, e["seed"])
+
+
+def test_counts_equal_the_snapshot_on_out_of_family_dev_programs():
+    C = _cases_module()
+    snap = json.loads(SNAPSHOT.read_text(encoding="utf-8"))
+    assert len(snap["ood"]) >= 40
+    dirty = 0
+    for e in snap["ood"]:
+        tgt = C.ood_target(e["part"], e["variant"], np.asarray(e["rotation"]))
+        rep = cleanliness_report(e["program"], tgt)
+        assert C.counts_equal(e["counts"], C.snapshot_counts(rep)) == [], (e["part"], e["variant"])
+        dirty += not rep["clean"]
+    assert dirty >= 3  # the frozen set exercises the defect rules, not only clean programs
+
+
+def test_report_imports_neither_trimesh_nor_scipy():
+    """Inside convert these imports cost seconds on a cold machine (the 14.6 s report of M2)."""
+    code = (
+        "import sys, numpy as np\n"
+        "from cadflash.core.dsl import Action\n"
+        "from cadflash.track_a.cleanliness import cleanliness_report\n"
+        "from cadflash.track_a.mesh_kernel import program_to_manifold\n"
+        "from cadflash.track_a.stl_io import Mesh\n"
+        "P = lambda pts, z0, z1, mode='add': Action('extrude', {'plane': 'XY', 'profile': {'type': 'polygon',"
+        " 'points': pts}, 'z0': z0, 'z1': z1, 'mode': mode})\n"
+        "prog = [P([[0,0],[40,0],[40,30],[20,30],[20,10],[0,10]], 0, 5),"
+        " Action('hole', {'plane': 'XY', 'cx': 30, 'cy': 20, 'r': 3}),"
+        " P([[50,0],[60,0],[60,5],[50,5]], 0, 5)]\n"
+        "m = program_to_manifold(prog).to_mesh64()\n"
+        "mesh = Mesh(np.asarray(m.vert_properties)[:, :3], np.asarray(m.tri_verts))\n"
+        "for kw in ({}, {'result_mesh': mesh}):\n"
+        "    r = cleanliness_report(prog, mesh, **kw)\n"
+        "    assert r['bodies'] == 2 and r['bodies_extra'] == 0, r\n"
+        "r = cleanliness_report(prog)\n"
+        "assert r['bodies_extra'] == 1, r\n"
+        "print(sorted(m for m in ('trimesh', 'scipy') if m in sys.modules))\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")}
+    p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=300)
+    assert p.returncode == 0, p.stderr[-2000:]
+    assert p.stdout.strip().splitlines()[-1] == "[]"
+
+
+def test_deadline_truncates_and_never_claims_clean():
+    prog = plate4() + [hole(-30, -15, 3), ext(rect(0, 0, 10, 10), 6, 6.1)]
+    target = program_to_trimesh(prog)
+    full = cleanliness_report(prog, target)
+    assert full["truncated"] is False and full["steps_judged"] == 7
+    assert cleanliness_report(prog, target, deadline=time.perf_counter() + 600.0)["dirt"] == full["dirt"]
+    past = cleanliness_report(prog, target, deadline=time.perf_counter() - 1.0)
+    assert past["truncated"] is True and past["clean"] is False and past["steps_judged"] == 0
+    assert past["redundant_ops"] == [] and past["sliver_ops"] == full["sliver_ops"]
+    clean_prog = plate4()
+    past = cleanliness_report(clean_prog, program_to_trimesh(clean_prog), deadline=time.perf_counter() - 1.0)
+    assert past["dirt"] == 0 and past["clean"] is False  # nothing found, but not checked either
+
+
+def test_edge_components_of_a_triangle_soup():
+    from cadflash.track_a.cleanliness import _edge_components
+
+    a = program_to_trimesh([ext(rect(0, 0, 10, 10), 0, 5)])
+    b = program_to_trimesh([ext(rect(30, 0, 10, 10), 0, 5)])
+    v = np.concatenate([a.vertices, b.vertices])
+    f = np.concatenate([a.faces, b.faces + len(a.vertices)])
+    soup = v[f].reshape(-1, 3)  # every triangle with its own vertices, as in an STL file
+
+    class M:
+        vertices = soup
+        faces = np.arange(len(soup)).reshape(-1, 3)
+
+    assert _edge_components(M) == 2
+    M.faces = M.faces[:-1]  # an open surface is still two pieces
+    assert _edge_components(M) == 2
+
+
+def test_hull_and_width_without_scipy():
+    from cadflash.track_a.cleanliness import _hull
+
+    sq = [[0, 0], [2, 0], [4, 0], [4, 3], [0, 3], [1, 1]]
+    h = _hull(sq)
+    assert sorted(map(tuple, h.tolist())) == [(0.0, 0.0), (0.0, 3.0), (4.0, 0.0), (4.0, 3.0)]
+    assert polygon_min_width([[0, 0], [4, 0], [4, 3], [0, 3]]) == pytest.approx(3.0)
+    assert polygon_min_width([[0, 0], [1, 1], [2, 2]]) == 0.0  # collinear
+    # an L: arms 2 thick
+    assert polygon_min_width([[0, 0], [10, 0], [10, 2], [2, 2], [2, 10], [0, 10]]) == pytest.approx(2.0)

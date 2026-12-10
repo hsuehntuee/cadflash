@@ -7,7 +7,9 @@ export function paramTable(end) {
   const t = end && end.params;
   if (!t || typeof t !== "object" || !Array.isArray(t.params) || !t.params.length) return null;
   if (!t.params.every((p) => p && typeof p.name === "string" && isNum(p.value))) return null;
-  return { version: t.version ?? 1, params: t.params, refs: Array.isArray(t.refs) ? t.refs : [], groups: Array.isArray(t.groups) ? t.groups : [] };
+  const out = { version: t.version ?? 1, params: t.params, refs: Array.isArray(t.refs) ? t.refs : [], groups: Array.isArray(t.groups) ? t.groups : [] };
+  if (t.features && typeof t.features === "object" && !Array.isArray(t.features)) out.features = t.features;  // names unlink uses
+  return out;
 }
 
 // name -> sorted list of the operation indices its references set

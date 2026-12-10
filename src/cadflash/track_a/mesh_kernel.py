@@ -26,7 +26,14 @@ no-op, as in the voxel executor.
 cell states of program prefixes.
 
 manifold3d is imported lazily: this module imports without it and ``HAVE_MANIFOLD`` says
-whether the kernel can be used.
+whether it is installed. The kernel supports ``manifold3d>=3,<4`` (decision 0036): on first use
+it checks that the installed module has what the kernel needs and, when it does not, raises one
+:class:`ManifoldUnsupported` error naming the supported range (``kernel_error()`` gives the
+message without raising) instead of failing inside every boolean.
+
+Checked booleans (contract K19): :func:`solid_ok` and :func:`checked_volume`. Every boolean entry
+point of this module validates its operands first (finite coordinates, face indices in range,
+no error status), so malformed input is refused in Python before it reaches native code.
 """
 from __future__ import annotations
 
@@ -41,6 +48,11 @@ from .ops import PLANE_AXES
 
 __all__ = [
     "HAVE_MANIFOLD",
+    "SUPPORTED_MANIFOLD",
+    "ManifoldUnsupported",
+    "kernel_error",
+    "solid_ok",
+    "checked_volume",
     "DEFAULT_SEGMENTS",
     "profile_contour",
     "action_to_manifold",
@@ -65,11 +77,160 @@ except ImportError:  # pragma: no cover
     _m3d = None
     HAVE_MANIFOLD = False
 
+_INSTALLED = _m3d  # the module imported above (its version comes from the package metadata)
+SUPPORTED_MANIFOLD = "manifold3d>=3,<4"
+SUPPORTED_MAJOR = 3
+
+
+class ManifoldUnsupported(ImportError):
+    """The installed manifold3d is not a version the kernel supports (``SUPPORTED_MANIFOLD``)."""
+
+
+# What the kernel calls on the module, on Manifold and on CrossSection.
+_NEEDED_MODULE = ("Manifold", "CrossSection", "Mesh64", "Error", "JoinType")
+_NEEDED_MANIFOLD = ("cube", "split_by_plane", "to_mesh64", "status", "is_empty", "volume", "bounding_box",
+                    "num_tri", "num_vert", "transform", "translate")
+_NEEDED_SECTION = ("extrude", "offset", "is_empty")
+
+
+def _even_odd_rule(m):
+    """The compatibility helper: manifold3d's even-odd fill rule, looked up defensively (``FillRule``
+    on the module as in 3.x, or on ``CrossSection``); ``None`` when the module has neither."""
+    for owner in (m, getattr(m, "CrossSection", None)):
+        rule = getattr(getattr(owner, "FillRule", None), "EvenOdd", None)
+        if rule is not None:
+            return rule
+    return None
+
+
+def _module_version(m) -> str | None:
+    v = getattr(m, "__version__", None)
+    if v is None and m is _INSTALLED and m is not None:
+        try:
+            from importlib.metadata import version
+
+            v = version("manifold3d")
+        except Exception:  # noqa: BLE001 - no metadata: the attribute check decides alone
+            v = None
+    return None if v is None else str(v)
+
+
+def _compat(m) -> tuple[str | None, object]:
+    """``(error message or None, even-odd fill rule)`` of a manifold3d module."""
+    ver = _module_version(m)
+    missing = [n for n in _NEEDED_MODULE if not hasattr(m, n)]
+    if not missing:
+        missing += [f"Manifold.{n}" for n in _NEEDED_MANIFOLD if not hasattr(m.Manifold, n)]
+        missing += [f"CrossSection.{n}" for n in _NEEDED_SECTION if not hasattr(m.CrossSection, n)]
+        if not hasattr(m.Error, "NoError"):
+            missing.append("Error.NoError")
+        if not hasattr(m.JoinType, "Round"):
+            missing.append("JoinType.Round")
+    rule = _even_odd_rule(m)
+    if rule is None:
+        missing.append("the even-odd fill rule")
+    major = None
+    if ver:
+        try:
+            major = int(ver.split(".")[0])
+        except ValueError:
+            major = None
+    if not missing and (major is None or major == SUPPORTED_MAJOR):
+        return None, rule
+    what = f"manifold3d {ver}" if ver else "the installed manifold3d"
+    why = f"it lacks {', '.join(missing)}" if missing else f"major version {major} has not been tested"
+    return (f"{what} is not supported by the cadflash exact kernel ({why}); "
+            f"install a supported version: pip install \"{SUPPORTED_MANIFOLD}\""), None
+
+
+_COMPAT: dict = {}
+
+
+def _kernel_state():
+    m = _m3d
+    if m is None:
+        return None, "manifold3d is not installed (pip install manifold3d, or cadflash[mesh])", None
+    hit = _COMPAT.get(id(m))
+    if hit is None or hit[0] is not m:
+        err, rule = _compat(m)
+        hit = _COMPAT[id(m)] = (m, err, rule)
+    return hit
+
+
+def kernel_error() -> str | None:
+    """Why the exact kernel cannot run (manifold3d missing or unsupported), or ``None``."""
+    return _kernel_state()[1]
+
 
 def _require():
-    if _m3d is None:
-        raise ImportError("manifold3d is not installed (pip install manifold3d, or cadflash[mesh])")
-    return _m3d
+    """The manifold3d module; raises ``ImportError`` when it is missing and one
+    :class:`ManifoldUnsupported` (naming ``SUPPORTED_MANIFOLD``) when it is not supported."""
+    m, err, _ = _kernel_state()
+    if m is None:
+        raise ImportError(err)
+    if err:
+        raise ManifoldUnsupported(err)
+    return m
+
+
+def _even_odd():
+    _require()  # raises the one clear error first
+    return _kernel_state()[2]
+
+
+# ---------------------------------------------------------------- checked booleans (contract K19)
+
+def _bbox_finite(solid) -> bool:
+    b = np.asarray(solid.bounding_box(), dtype=np.float64).reshape(-1)
+    return b.shape == (6,) and bool(np.all(np.isfinite(b))) and bool(np.all(b[3:] >= b[:3]))
+
+
+def _operand_ok(solid, allow_empty: bool) -> bool:
+    """A Manifold with no error status and finite bounds (empty allowed when ``allow_empty``)."""
+    if solid is None:
+        return False
+    try:
+        m = _require()
+        if not isinstance(solid, m.Manifold) or solid.status() != m.Error.NoError:
+            return False
+        if solid.is_empty():
+            return allow_empty
+        return _bbox_finite(solid)
+    except Exception:  # noqa: BLE001 - anything unexpected is "not ok"
+        return False
+
+
+def solid_ok(solid) -> bool:
+    """Contract K19: ``solid`` is a manifold3d solid that is safe to hand to a boolean: not None,
+    status ``NoError``, not empty, finite bounds. Never raises."""
+    return _operand_ok(solid, allow_empty=False)
+
+
+def checked_volume(fn, *, operands=()) -> float | None:
+    """Contract K19: run ``fn()`` (a thunk returning a solid or a volume) and return the volume as
+    a finite float, or ``None`` instead of raising. ``operands`` (optional) are the solids the thunk
+    uses: when one of them is None or invalid (empty solids are allowed) the thunk is not run. A
+    solid result must have no error status (an empty result has volume 0).
+
+    What this cannot do: a fault inside native code (an access violation, e.g. when memory runs
+    out) ends the process before Python sees it. It prevents what can be known beforehand."""
+    try:
+        for s in operands:
+            if not _operand_ok(s, allow_empty=True):
+                return None
+        r = fn()
+        if r is None:
+            return None
+        if hasattr(r, "volume"):
+            m = _require()
+            if not isinstance(r, m.Manifold) or r.status() != m.Error.NoError:
+                return None
+            v = 0.0 if r.is_empty() else float(r.volume())
+        else:
+            v = float(r)
+    except Exception:  # noqa: BLE001 - the contract: None instead of raising
+        return None
+    return v if math.isfinite(v) else None
 
 
 # ---------------------------------------------------------------- 2D profiles (pure numpy)
@@ -188,20 +349,30 @@ def profile_contour(profile: dict, segments: int = DEFAULT_SEGMENTS) -> np.ndarr
     raise ValueError(f"unknown profile type {t!r}")
 
 
+def _finite_contour(pts) -> np.ndarray:
+    pts = np.ascontiguousarray(pts, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 2 or len(pts) < 3 or not np.all(np.isfinite(pts)):
+        raise ValueError("a profile needs at least 3 finite 2D points")
+    return pts
+
+
 def _cross_section(profile: dict, segments: int):
     m = _require()
+    rule = _even_odd()
     t = profile["type"]
     if t == "polygon":
-        pts = np.asarray(profile["points"], dtype=np.float64)
+        pts = _finite_contour(profile["points"])
         if _signed_area(pts) < 0:
             pts = pts[::-1].copy()
-        cs = m.CrossSection([np.ascontiguousarray(pts)], m.FillRule.EvenOdd)
+        cs = m.CrossSection([pts], rule)
         r = float(profile.get("corner_r", 0.0) or 0.0)
+        if not math.isfinite(r):
+            raise ValueError("corner_r must be finite")
         if r > 0 and rounding_keeps_polygon(pts, r):  # the opening: erode, then dilate
             seg = max(int(segments), 8)
             cs = cs.offset(-r, m.JoinType.Round, 2.0, seg).offset(r, m.JoinType.Round, 2.0, seg)
         return cs
-    return m.CrossSection([np.ascontiguousarray(profile_contour(profile, segments))], m.FillRule.EvenOdd)
+    return m.CrossSection([_finite_contour(profile_contour(profile, segments))], rule)
 
 
 # ---------------------------------------------------------------- 3D
@@ -222,13 +393,21 @@ def _plane_transform(plane: str) -> tuple[np.ndarray, float]:
 
 
 def _prism(profile: dict, plane: str, z0: float, z1: float, segments: int):
+    """The prism of one profile, or ``None`` when it has no volume. Every operand of a later
+    boolean is built here and checked: a non-finite input raises ``ValueError`` before any native
+    call, and a prism manifold3d reports as invalid raises too."""
+    z0, z1 = float(z0), float(z1)
+    if not (math.isfinite(z0) and math.isfinite(z1)):
+        raise ValueError("extrusion limits must be finite")
     cs = _cross_section(profile, segments)
     if cs.is_empty() or not z1 > z0:
         return None
     T, s = _plane_transform(plane)
     w0 = z0 if s > 0 else -z1
-    solid = cs.extrude(float(z1 - z0)).translate((0.0, 0.0, float(w0)))
-    return solid.transform(T)
+    solid = cs.extrude(z1 - z0).translate((0.0, 0.0, w0)).transform(T)
+    if not _operand_ok(solid, allow_empty=True):
+        raise ValueError("manifold3d built an invalid prism for this profile")
+    return solid
 
 
 def _bbox_range(solid, axis: int) -> tuple[float, float] | None:
@@ -332,12 +511,17 @@ def mesh_to_manifold(mesh):
     m = _require()
     if mesh is None:
         return None
-    if not hasattr(mesh, "faces"):  # already a Manifold
-        return mesh
+    if not hasattr(mesh, "faces"):  # already a Manifold: passed through unless it is invalid
+        return mesh if _operand_ok(mesh, allow_empty=True) else None
     if len(mesh.faces) == 0:
         return None
     verts = np.ascontiguousarray(mesh.vertices, dtype=np.float64)
-    faces = np.ascontiguousarray(mesh.faces, dtype=np.uint32)
+    faces = np.asarray(mesh.faces)
+    # checked before the native call: finite coordinates, a (n, 3) index array in range
+    if (verts.ndim != 2 or verts.shape[1] != 3 or not np.all(np.isfinite(verts)) or faces.ndim != 2
+            or faces.shape[1] != 3 or faces.min() < 0 or faces.max() >= len(verts)):
+        return None
+    faces = np.ascontiguousarray(faces, dtype=np.uint32)
     # merge exactly coincident vertices without touching the caller's mesh
     uniq, inv = np.unique(verts, axis=0, return_inverse=True)
     faces = np.ascontiguousarray(inv.reshape(-1)[faces], dtype=np.uint32)
@@ -366,7 +550,7 @@ def volume_iou(a, b) -> float:
     ``a`` and ``b`` may be Manifolds, trimesh meshes or programs. Raises ``ValueError`` when a
     mesh is not a valid manifold; two empty solids have IoU 1."""
     sa, sb = _to_solid(a), _to_solid(b)
-    if sa is None or sb is None:
+    if not (_operand_ok(sa, allow_empty=True) and _operand_ok(sb, allow_empty=True)):
         raise ValueError("volume_iou needs two valid manifold solids")
     va, vb = float(sa.volume()), float(sb.volume())
     if va <= 0 and vb <= 0:
@@ -422,147 +606,214 @@ def _components(solid, floor: float, keep: int):
     return out
 
 
+DEFAULT_CACHE_VERTICES = 100_000  # about 45 MB of manifold3d solids at ~445 bytes per vertex [E]
+
+
+def _disjoint(a, b) -> bool:
+    """Two boxes ``[lo(3), hi(3)]`` with a gap between them along some axis."""
+    return bool(np.any(a[:3] > b[3:]) or np.any(b[:3] > a[3:]))
+
+
+def _bbox(solid) -> np.ndarray:
+    return np.asarray(solid.bounding_box(), dtype=np.float64)
+
+
+class _Ledger:
+    """Vertices of the distinct solids held by the judge's cache. Prefix states that an operation
+    left unchanged share their solid, so each solid is counted once (reference-counted)."""
+
+    def __init__(self):
+        self._refs: dict = {}
+        self.vertices = 0
+        self.peak = 0
+
+    def hold(self, s):
+        hit = self._refs.get(id(s))
+        if hit is None:
+            n = int(s.num_vert())
+            self._refs[id(s)] = [s, n, 1]
+            self.vertices += n
+            self.peak = max(self.peak, self.vertices)
+        else:
+            hit[2] += 1
+
+    def release(self, s):
+        hit = self._refs.get(id(s))
+        if hit is not None:
+            hit[2] -= 1
+            if hit[2] <= 0:
+                del self._refs[id(s)]
+                self.vertices -= hit[1]
+
+
 class ExactJudge:
     """Exact volume comparison of programs against one target mesh (manifold3d booleans).
 
     ``ExactJudge(target_mesh)`` converts the target once and splits it into ``cells ** 3`` pieces
-    along planes through its bounding box (the outer cells reach to infinity, so together they
-    cover all of space). A program's solid is kept as its pieces in the same cells: an operation
-    changes only the cells its prism's box touches, and each changed cell costs one or two small
-    booleans plus one intersection with the target's piece in that cell. The cell states of
-    program prefixes are cached (keyed by the serialised effective prefix, so a fillet that
-    changes an earlier extrude is a new prefix from that extrude on): judging a program that
-    differs from an earlier one only in its last operations costs only those operations.
+    along planes through its bounding box. The state of a program prefix is its solid ``C`` with
+    its volume ``V`` and its volume inside the target ``I``. One operation updates them by its
+    change alone: an add of prism ``A`` adds ``D = A - C`` (``V += vol(D)``, ``I += vol(D & T)``),
+    a cut removes ``R = A & C``; then ``C`` becomes ``C + A`` or ``C - A``. ``D & T`` is taken
+    with the target's pieces whose boxes meet ``D`` (one intersection with the whole target when
+    the change spans most of it), so a small change pays for the part of the target it touches,
+    and a cut that removes nothing costs one boolean and keeps the solid. Two or three booleans per
+    operation, against two or three per touched cell in M2, with the same answers.
 
-    ``.ok`` is False when manifold3d is missing or the target is not a valid manifold; every
-    method then raises :class:`JudgeUnavailable` (``.reason`` says why).
+    States of program prefixes are cached (keyed by the serialised effective prefix, so a fillet
+    that changes an earlier extrude is a new prefix from that extrude on): judging a program that
+    differs from an earlier one only in its last operations costs only those operations. The cache
+    is bounded by vertices as well as entries: ``cache_vertices`` caps the vertices of the distinct
+    solids it holds (``None``: no cap), ``cache_size`` its entries; least recently used states go
+    first, never the one just stored. ``solid()`` is the cached prefix solid (no second cache).
+
+    ``stats``: ``calls`` (``volumes``/``iou`` calls), ``volume_hits`` (answered from the volume
+    cache), ``prefix_hits``, ``ops_applied``, ``cell_booleans`` (native booleans run to apply
+    operations: ``solid_booleans`` on the program's solid plus ``target_booleans`` with target
+    pieces), ``cache_vertices``, ``peak_cache_vertices``, ``evictions``.
+
+    ``.ok`` is False when manifold3d is missing or unsupported or the target is not a valid
+    manifold; every method then raises :class:`JudgeUnavailable` (``.reason`` says why).
     ``iou(program)`` equals ``volume_iou(program_to_manifold(program), mesh_to_manifold(target))``
-    up to floating point (the cells partition space, so the volumes are sums over cells).
+    up to floating point.
     """
 
-    def __init__(self, target_mesh, *, segments: int = DEFAULT_SEGMENTS, cells: int = 3, cache_size: int = 512):
+    def __init__(self, target_mesh, *, segments: int = DEFAULT_SEGMENTS, cells: int = 3, cache_size: int = 512,
+                 cache_vertices: int | None = DEFAULT_CACHE_VERTICES):
         self.segments = int(segments)
-        self.cache_size = int(cache_size)
+        self.cache_size = max(1, int(cache_size))
+        self.cache_vertices = None if cache_vertices is None else int(cache_vertices)
         self._states: OrderedDict = OrderedDict()
-        self._solids: OrderedDict = OrderedDict()
         self._volumes: OrderedDict = OrderedDict()
-        self.stats = {"calls": 0, "prefix_hits": 0, "ops_applied": 0, "cell_booleans": 0}
+        self._ledger = _Ledger()
+        self.stats = {"calls": 0, "volume_hits": 0, "prefix_hits": 0, "ops_applied": 0, "cell_booleans": 0,
+                      "solid_booleans": 0, "target_booleans": 0, "cache_vertices": 0, "peak_cache_vertices": 0,
+                      "evictions": 0}
         self.ok = False
         self.reason = ""
         self.target_volume = None
         self._target = None
-        if _m3d is None:
-            self.reason = "manifold3d is not installed"
+        err = kernel_error()
+        if err:
+            self.reason = err
             return
         try:
             solid = mesh_to_manifold(target_mesh)
         except Exception as e:  # pragma: no cover - defensive
             solid, self.reason = None, f"{type(e).__name__}: {e}"
-        if solid is None or solid.is_empty():
+        if not solid_ok(solid):
             self.reason = self.reason or "the target is empty or not a valid oriented 2-manifold"
             return
         self._target = solid
         self.target_volume = float(solid.volume())
+        self._target_tris = int(solid.num_tri())
         self._split_target(max(1, int(cells)))
         self.ok = True
 
-    # ------------------------------------------------------------ cells
+    # ------------------------------------------------------------ target cells
     def _split_target(self, nc: int):
-        b = np.asarray(self._target.bounding_box(), dtype=np.float64)
+        b = _bbox(self._target)
         lo, hi = b[:3], b[3:]
-        big = 1e5 + 100.0 * float(np.max(np.abs(b)))
-        self._planes = [np.linspace(lo[a], hi[a], nc + 1)[1:-1] for a in range(3)]
-        self._edges = [np.concatenate(([-big], self._planes[a], [big])) for a in range(3)]
-        pieces = {(): self._target}
+        planes = [np.linspace(lo[a], hi[a], nc + 1)[1:-1] for a in range(3)]
+        pieces = [self._target]
         for axis in range(3):
-            out = {}
-            for key, piece in pieces.items():
+            out = []
+            for piece in pieces:
                 rest = piece
-                for i, pl in enumerate(self._planes[axis]):
+                for pl in planes[axis]:
                     normal = [0.0, 0.0, 0.0]
                     normal[axis] = -1.0
                     below, rest = rest.split_by_plane(normal, -float(pl))
-                    out[key + (i,)] = below
-                out[key + (len(self._planes[axis]),)] = rest
+                    out.append(below)
+                out.append(rest)
             pieces = out
-        self._tcells = {}
-        for key, piece in pieces.items():
-            if not piece.is_empty() and piece.volume() > 0:
-                self._tcells[key] = piece
-        self._boxes = {}
+        # (piece, its box, its triangles) of every non-empty cell
+        self._tcells = [(p, _bbox(p), int(p.num_tri())) for p in pieces if not p.is_empty() and p.volume() > 0]
 
-    def _box(self, k):
-        box = self._boxes.get(k)
-        if box is None:
-            lo = [float(self._edges[a][k[a]]) for a in range(3)]
-            hi = [float(self._edges[a][k[a] + 1]) for a in range(3)]
-            box = _m3d.Manifold.cube((hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]), False).translate(tuple(lo))
-            self._boxes[k] = box
-        return box
+    def _inside(self, D, vol: float) -> float:
+        """Volume of ``D`` (of volume ``vol``) inside the target."""
+        if vol <= 0:
+            return 0.0
+        db = _bbox(D)
+        hit = [t for t in self._tcells if not _disjoint(db, t[1])]
+        if not hit:
+            return 0.0
+        st = self.stats
+        if len(hit) > 4 or sum(t[2] for t in hit) > 0.6 * self._target_tris:
+            st["target_booleans"] += 1
+            st["cell_booleans"] += 1
+            return float((D ^ self._target).volume())
+        st["target_booleans"] += len(hit)
+        st["cell_booleans"] += len(hit)
+        return float(sum((D ^ t[0]).volume() for t in hit))
 
-    def _touched(self, bb):
-        rng = []
-        for a in range(3):
-            e = self._edges[a]
-            i0 = max(0, int(np.searchsorted(e, bb[a], "right")) - 1)
-            i1 = min(len(e) - 1, int(np.searchsorted(e, bb[a + 3], "left")))
-            rng.append(range(i0, i1))
-        return [(i, j, k) for i in rng[0] for j in rng[1] for k in rng[2]]
-
-    # ------------------------------------------------------------ helpers
+    # ------------------------------------------------------------ cache
     def _check(self):
         if not self.ok:
             raise JudgeUnavailable(self.reason or "exact judge unavailable")
 
-    def _remember(self, cache: OrderedDict, key, value):
-        cache[key] = value
-        cache.move_to_end(key)
-        while len(cache) > self.cache_size:
-            cache.popitem(last=False)
+    def _remember_state(self, key, state):
+        old = self._states.pop(key, None)
+        if old is not None:
+            self._ledger.release(old[0])
+        self._states[key] = state
+        self._ledger.hold(state[0])
+        cap = self.cache_vertices
+        while len(self._states) > 1 and (len(self._states) > self.cache_size
+                                         or (cap is not None and self._ledger.vertices > cap)):
+            _, gone = self._states.popitem(last=False)
+            self._ledger.release(gone[0])
+            self.stats["evictions"] += 1
+        self.stats["cache_vertices"] = self._ledger.vertices
+        self.stats["peak_cache_vertices"] = self._ledger.peak
 
+    def clear_cache(self) -> None:
+        """Drop every cached state and volume (the target and its cells stay)."""
+        self._states.clear()
+        self._volumes.clear()
+        self._ledger = _Ledger()
+        self.stats["cache_vertices"] = 0
+
+    # ------------------------------------------------------------ one operation
     def _step(self, state, a):
-        """Apply one effective action to a cell state ``(cells, V, I, extent)``; ``cells`` maps a
-        cell to ``(piece, volume, volume inside the target)``."""
-        cells, V, I, extent = state
-        add = a.op == "extrude" and a.params["mode"] == "add"
+        """Apply one effective action to a state ``(solid, V, I, extent)``."""
+        C, V, I, extent = state
         if a.op not in ("extrude", "hole"):
             raise ValueError(f"unknown op {a.op!r}")
+        add = a.op == "extrude" and a.params["mode"] == "add"
         if not add and extent is None:  # nothing to cut yet
             return state
         part = action_to_manifold(a, None, self.segments, extent=extent)
         if part is None:  # no volume: nothing changes (as in program_to_manifold)
             return state
-        bb = np.asarray(part.bounding_box(), dtype=np.float64)
-        cells = dict(cells)
-        for k in self._touched(bb):
-            old = cells.get(k)
-            if add:
-                piece = part ^ self._box(k)
-                if piece.is_empty():
-                    continue
-                new = piece if old is None else old[0] + piece
+        st = self.stats
+        if add:
+            if C.is_empty():
+                D = C2 = part
             else:
-                if old is None:
-                    continue
-                ob = np.asarray(old[0].bounding_box(), dtype=np.float64)
-                if np.any(ob[:3] > bb[3:]) or np.any(bb[:3] > ob[3:]):
-                    continue
-                new = old[0] - part
-            self.stats["cell_booleans"] += 1
-            vr = float(new.volume()) if not new.is_empty() else 0.0
-            tk = self._tcells.get(k)
-            vrt = float((new ^ tk).volume()) if (tk is not None and vr > 0) else 0.0
-            ovr, ovrt = (0.0, 0.0) if old is None else (old[1], old[2])
-            V += vr - ovr
-            I += vrt - ovrt
-            if vr > 0:
-                cells[k] = (new, vr, vrt)
-            else:
-                cells.pop(k, None)
-        return cells, V, I, (_grow_extent(extent, a) if add else extent)
+                st["solid_booleans"] += 2
+                st["cell_booleans"] += 2
+                D, C2 = part - C, C + part
+            dv = float(D.volume()) if not D.is_empty() else 0.0
+            di = self._inside(D, dv)
+            C2.num_tri()  # evaluate now: a cached state must not be a lazy boolean tree
+            return C2, V + dv, I + di, _grow_extent(extent, a)
+        if C.is_empty() or _disjoint(_bbox(C), _bbox(part)):
+            return state
+        st["solid_booleans"] += 1
+        st["cell_booleans"] += 1
+        R = part ^ C
+        rv = float(R.volume()) if not R.is_empty() else 0.0
+        if rv <= 0:  # the cut removes nothing: the solid stays
+            return state
+        ri = self._inside(R, rv)
+        st["solid_booleans"] += 1
+        st["cell_booleans"] += 1
+        C2 = C - part
+        C2.num_tri()
+        return C2, V - rv, I - ri, extent
 
     def _state(self, eff, keys):
-        state, start = ({}, 0.0, 0.0, None), 0
+        state, start = (_m3d.Manifold(), 0.0, 0.0, None), 0
         for j in range(len(keys) - 1, -1, -1):
             hit = self._states.get(keys[j])
             if hit is not None:
@@ -573,25 +824,13 @@ class ExactJudge:
         for j in range(start, len(eff)):
             state = self._step(state, eff[j])
             self.stats["ops_applied"] += 1
-            self._remember(self._states, keys[j], state)
+            self._remember_state(keys[j], state)
         return state
 
     def solid(self, program):
         """The program's solid (a ``manifold3d.Manifold``), built on the longest cached prefix."""
         self._check()
-        eff, keys = _effective_keys(program)
-        state, start = (_m3d.Manifold(), None), 0
-        for j in range(len(keys) - 1, -1, -1):
-            hit = self._solids.get(keys[j])
-            if hit is not None:
-                self._solids.move_to_end(keys[j])
-                state, start = hit, j + 1
-                break
-        for j in range(start, len(eff)):
-            state = _apply_action(state, eff[j], self.segments)
-            state[0].num_tri()  # evaluate now: a cached prefix must not be a lazy boolean tree
-            self._remember(self._solids, keys[j], state)
-        return state[0]
+        return self._state(*_effective_keys(program))[0]
 
     # ------------------------------------------------------------ K2
     def volumes(self, program) -> dict:
@@ -603,12 +842,15 @@ class ExactJudge:
         hit = self._volumes.get(full)
         if hit is not None:
             self._volumes.move_to_end(full)
+            self.stats["volume_hits"] += 1
             return dict(hit)
         _, vr, vi, _ = self._state(eff, keys)
         vr, vi = max(0.0, vr), max(0.0, vi)
         vt = self.target_volume
         out = {"inter": vi, "union": vr + vt - vi, "result": vr, "target": vt}
-        self._remember(self._volumes, full, out)
+        self._volumes[full] = out
+        while len(self._volumes) > 8 * self.cache_size:
+            self._volumes.popitem(last=False)
         return dict(out)
 
     def iou(self, program) -> float:

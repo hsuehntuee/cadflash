@@ -16,6 +16,12 @@ tree that writes STEP whenever CadQuery is importable is timed without STEP.
 
 The input mesh is never copied into the output folder: when the run's trace embeds the target
 mesh (``run.start.data.target_mesh``), that field is replaced by a note.
+
+Memory (M3): while a file runs, a thread samples the resident set size of this process every
+``RSS_PERIOD_S`` (psutil); the row gets ``peak_mb`` (largest sample, the end of the run
+included), ``rss_before_mb`` (before the call) and, where the platform keeps it, the process's
+lifetime peak so far (``process_peak_mb``: ``peak_wset`` on Windows, ``ru_maxrss`` elsewhere).
+Without psutil the columns are absent.
 """
 from __future__ import annotations
 
@@ -25,6 +31,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -73,14 +80,78 @@ def _warmup(run, options: dict) -> float:
 
 
 MEMORY_RETRIES = 2
+RSS_PERIOD_S = 0.02
+MB = 1024.0 * 1024.0
+
+
+class RssSampler:
+    """Largest resident set size of this process while the ``with`` block runs (a thread samples
+    it every ``period`` seconds); ``peak_mb`` is None without psutil."""
+
+    def __init__(self, period: float = RSS_PERIOD_S):
+        self.period = float(period)
+        self.peak = 0
+        self.before = None
+        self._stop = threading.Event()
+        self._thread = None
+        try:
+            import psutil
+
+            self._proc = psutil.Process()
+        except Exception:  # psutil missing: no memory columns
+            self._proc = None
+
+    def _rss(self) -> int:
+        try:
+            return int(self._proc.memory_info().rss)
+        except Exception:
+            return 0
+
+    def _loop(self):
+        while not self._stop.wait(self.period):
+            self.peak = max(self.peak, self._rss())
+
+    def __enter__(self):
+        if self._proc is not None:
+            self.before = self._rss()
+            self.peak = self.before
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self._thread is not None:
+            self._stop.set()
+            self._thread.join()
+            self.peak = max(self.peak, self._rss())
+        return False
+
+    def columns(self) -> dict:
+        if self._proc is None:
+            return {}
+        out = {"peak_mb": round(self.peak / MB, 1), "rss_before_mb": round((self.before or 0) / MB, 1)}
+        try:
+            mi = self._proc.memory_info()
+            if hasattr(mi, "peak_wset"):
+                out["process_peak_mb"] = round(mi.peak_wset / MB, 1)
+            else:
+                import resource
+
+                kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+                out["process_peak_mb"] = round(kb / (MB if sys.platform == "darwin" else 1024.0), 1)
+        except Exception:
+            pass
+        return out
 
 
 def run_one(run_mesh2cad, job: dict, out: Path, options: dict) -> dict:
     """One timed ``run_mesh2cad`` call; an exception becomes a ``crashed`` row."""
     row = {"type": "file", "name": job["name"]}
+    sampler = RssSampler()
     t = time.perf_counter()
     try:
-        res = run_mesh2cad(job["path"], str(out), **options)
+        with sampler:
+            res = run_mesh2cad(job["path"], str(out), **options)
         row["wall_ms"] = round((time.perf_counter() - t) * 1000.0, 2)
         row["status"] = res.get("status")
         row["steps"] = res.get("steps")
@@ -94,6 +165,7 @@ def run_one(run_mesh2cad, job: dict, out: Path, options: dict) -> dict:
         row["status"] = "crashed"
         row["error"] = f"{type(e).__name__}: {e}"[:500]
         row["traceback"] = traceback.format_exc(limit=6)
+    row.update(sampler.columns())
     return row
 
 

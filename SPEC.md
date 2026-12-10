@@ -1,8 +1,8 @@
 # cadflash: specification
 
-Status: v0.3 (2026-12-09), updated after M1 and after the first run on real meshes (decisions
-0023 to 0034; measured results: `docs/results/m1-report.md` and `docs/plan-m2.md` section 2; current
-plan: `docs/plan-m2.md`). The decision records in `docs/decisions/` take precedence over this
+Status: v0.4 (2026-12-10), updated after M2 and the first CI run (decisions 0035 to 0042;
+measured results: `docs/results/m2-report.md` and `docs/results/m2-numbers.md`; current plan:
+`docs/plan-m3.md`). The decision records in `docs/decisions/` take precedence over this
 document where they differ. Name: `cadflash` (decision 0001, availability checked).
 License of the project: Apache-2.0 (decision 0002).
 
@@ -495,6 +495,20 @@ starts with those parameters), `model.scad`, `model.stl` (exact kernel), `frame.
 4. Closed loop with the selected policy.
 5. Snap parameters, generate CadQuery, export.
 
+**Several bodies (decision 0038).** By default the whole file is one target and one program
+(`--body whole`, up to 8 bodies), and the exact IoU in `summary.json` is against the whole file.
+`--body largest` and files with more than 8 bodies give the status `partial`; `--body each`
+writes one folder per body.
+
+**Time budget (decision 0039).** A run has a wall-clock budget (`--time-budget`, 20 s by
+default, 0 for none) covering everything in-process except STEP. Past it the loop stops at its
+next decision, the outputs are written and the summary says so. Targets for M3: median 2.0 s
+and at most 20 s on the 40 real files [E until measured].
+
+**Residual kinds (decision 0037).** Each `unexplained` region carries a kind: `prismatic` (the
+operation set could have made it), `cone`, `curved`, `small_features`, `thin_wall`,
+`extra_body` or `unknown`.
+
 **MVP scope.** Prismatic parts built from at most about 12 operations on the three principal
 planes: plates with holes and slots, L and U brackets, stepped blocks, flanges, bosses, pockets,
 rounded outlines.
@@ -513,7 +527,9 @@ real STLs, (c) from M3, the DeepCAD and Fusion 360 test splits (evaluation only)
 | CADFit | From its paper only (non-commercial, patent pending); we do not run or copy its code. |
 
 **Honest limitations.**
-- Axis-aligned sketch planes only. Angled features are approximated or missed.
+- Axis-aligned sketch planes only. Angled features are approximated or missed. On the 23 real
+  dev files this is not the main limit: 8 of the 12 that fail have under 1% of their surface
+  outside the operation set [M] (decision 0037); the search is.
 - 64^3 resolution limits detail to about 1/64 of the part size; small fillets and thin walls are lost.
   The final CAD is clean, but dimensions are accurate to about half a voxel before snapping.
 - The recovered program is *a* valid construction, not the designer's original feature tree.
@@ -696,7 +712,9 @@ a missing track is skipped silently.
   `[cad]` (cadquery; a few hundred MB; the STEP it writes is verified in the tests, decision 0031),
   `[model]` (torch; never pinned to a CUDA build so an existing install is left alone),
   `[all]`, `[dev]` (pytest, ruff).
-- Python 3.10 to 3.13. CI on Windows and Linux (M1).
+- Python 3.10 to 3.12; CI runs 3.10 and 3.12 on Windows and Linux. Dependencies carry upper
+  bounds on majors known to break (manifold3d 4, OpenCV 5, trimesh 5); CI installs the tested
+  set from `constraints/tested.txt`, and one job without constraints reports drift (decision 0036).
 - CadQuery, not build123d: their OCP pins conflict (7.9 vs 8.0 [V]) and CadQuery is the common
   output format of the prior work.
 
@@ -705,7 +723,7 @@ Commands:
 | Command | Does |
 |---|---|
 | `cadflash demo [a\|b] [--seed N] [--out DIR] [--policy search\|neural-stub]` | Generates a target, runs the loop, writes outputs and `trace.jsonl`, prints a summary table. |
-| `cadflash convert PATH -o out/ [--res auto] [--no-step] [--no-cleanup] [--min-feature MM] [--profile FILE]` | Track A on a mesh file, or on every mesh of a folder in one process. `cadflash mesh2cad` remains as an alias (decision 0032). |
+| `cadflash convert PATH -o out/ [--res auto] [--no-step] [--no-cleanup] [--min-feature MM] [--profile FILE] [--body whole\|largest\|each] [--time-budget S]` | Track A on a mesh file, or on every mesh of a folder in one process. `--body` and `--time-budget` are M3 (decisions 0038, 0039). `cadflash mesh2cad` remains as an alias (decision 0032). |
 | `cadflash edit out/ --list` / `--set name=value ... -o out2/` | (M2) Lists or changes the named parameters of a finished run and writes every output again (decision 0027). |
 | `cadflash learn DIR -o profile.json [--ranker]` | (M2) Builds a personal profile, and optionally a small candidate ranker, from a folder of the user's parts (decision 0028). |
 | `cadflash sketch2dxf photo.png -o out/ [--mm-per-px F] [--polyline]` | Track B on a real image. |
@@ -742,9 +760,9 @@ a second, so the viewer runs first and replays. Additional outputs in M1: `model
 | **M0** Working loop, no training | Core, both tracks with search policies, generators, trace, basic replay viewer, model stub, tests. | `cadflash demo a` and `cadflash demo b` run end to end and write traces; the viewer replays them. |
 | **M1** Meshes it did not generate, exact output, the look (re-scoped, decision 0006; plan in `docs/plan-m1.md`) | Mesh hints and concave profiles in the search, lookahead beam, speed; pose alignment and robust voxelisation; exact manifold3d kernel, smooth STL, OpenSCAD export, mesh benchmark `a_mesh_v1`; own WebGL2 viewer, single-file replays, run from the browser, hero GIF recorded from the real UI; Track B speed, level 2/3 robustness, perspective, Hough baseline. | An exact, rotated or noisy mesh becomes an editable program with the mesh's own dimensions in well under a second; `replay.html` opens offline; the hero GIF. |
 | **M2** Out of the generator (decisions 0023 to 0034; plan in `docs/plan-m2.md`) | Exact acceptance and a resolution that follows the part; a search that works beyond 64^3 and on thin walls; cleanliness as a headline, a clean-up pass and loop guards; named and shared parameters, editing with live exact preview and export; `cadflash learn` (profile, candidate ranker, oracle study); real-mesh benchmark `real_v0` with a held-out part and the mesh2cad baseline; benchmark v2; verified STEP and OpenSCAD; cold start, batch input; CI and a checked wheel. No new operation kinds, no Track B work, no large model. | A downloaded STL comes back as a short clean feature list with an honest accuracy; a named parameter is changed in the viewer and the edited part is exported as STEP. |
-| **M3** Vocabulary and proposer (conditional parts marked) | Operation kinds chosen from the `unexplained` regions measured on real meshes (candidates: counterbore, countersink, chamfer, revolve, angled planes); Track B arc accuracy and SVG; exact-mesh steps and a gallery in the viewer; editing in the single-file replay. Conditional (decisions 0005, 0019, 0024): a learned proposer, with a training plan and the remote GPU request, if held-out real success stays below 50% after M2. | A wider range of real parts; a side-by-side of search and proposer if the proposer is built. |
-| **M4** Coverage and research | More ops (3D fillets and chamfers, patterns as operations, angled planes, shells); DAgger and search distillation; JEPA ablation; evaluation on public test splits; noisy-scan robustness; image-to-CAD front-end experiment. | Benchmark page against prior work. Ablation report. A photo of a 3D object to CAD, if the experiment works. |
-| **M5** Launch (may follow M2 directly once the launch gate of decision 0034 is met; it does not depend on a model; each public step needs the owner, `docs/plan-m2.md` section 9) | PyPI release, docs site, hosted demo (Hugging Face Space or in-browser replay gallery), MCP server and FreeCAD/Blender import helpers, contribution guide, launch posts. | Public demo link; `pip install cadflash && cadflash demo` on a clean machine in under 2 minutes. |
+| **M3** The same forty files, right and finished (decisions 0035 to 0042; plan in `docs/plan-m3.md`) | Whole-file conversion of multi-body input and the status `partial`; a time budget for every run; a loop and finish stages several times faster; clean results (no extra bodies, no near-coincident faces); the prismatic near misses of the real dev files; residual regions with a kind; STEP and OpenSCAD verified on real results; mesh2cad on all 40 files; CI green on Windows and Linux with a tested dependency set; viewer: residual kinds, body list, budget notice; new hero GIF. No new operation kinds (decision 0037), no model, no Track B features. | A downloaded STL, with one body or several, comes back within a stated time as a short clean feature list; the same commit is green in CI. |
+| **M4** Coverage and research | Operation kinds chosen from M3's residual-kind table (first candidates: revolve, cone features: countersink and chamfer), the larger real benchmark if the owner approves it, ports to manifold3d 4 and OpenCV 5, Track B arc accuracy and SVG, a learned proposer only if the residual table argues for it (decisions 0024, 0035). More ops (3D fillets and chamfers, patterns as operations, angled planes, shells); DAgger and search distillation; JEPA ablation; evaluation on public test splits; noisy-scan robustness; image-to-CAD front-end experiment. | Benchmark page against prior work. Ablation report. A photo of a 3D object to CAD, if the experiment works. |
+| **M5** Launch (may follow M2 directly once the launch gate of decision 0034 is met; it does not depend on a model; each public step needs the owner, decision 0042) | PyPI release, docs site, hosted demo (Hugging Face Space or in-browser replay gallery), MCP server and FreeCAD/Blender import helpers, contribution guide, launch posts. | Public demo link; `pip install cadflash && cadflash demo` on a clean machine in under 2 minutes. |
 
 Each milestone ends with a short written report: what was measured, what failed, what changed in the plan.
 
@@ -777,4 +795,7 @@ the meaning of `corner_r` (0021), the owner's approvals (0023), the M2 re-scope 
 real-mesh run (0024), cleanliness (0025), the clean-up pass (0026), editing (0027), fine-tuning
 on the user's parts (0028), the real-mesh benchmark (0029), baselines (0030), verified STEP and
 OpenSCAD (0031), command names (0032), CI and packaging (0033), and the full list of questions
-with their answers (0034). What still needs the owner is in `docs/plan-m2.md` section 9.
+with their answers (0034), the M2 review (0035), the first CI run and the dependency policy
+(0036), no new operation kinds in M3 (0037), multi-body files (0038), the time budget (0039),
+the M3 scope (0040) and the questions answered again for M3 (0041). What still needs the owner
+is in decision 0042.

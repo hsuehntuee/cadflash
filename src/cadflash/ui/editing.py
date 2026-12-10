@@ -301,8 +301,44 @@ def features() -> dict:
         except (ImportError, ValueError):
             return False
 
-    return {"mesh": has("manifold3d"), "params": has("cadflash.track_a.params"),
+    params = has("cadflash.track_a.params")
+    return {"mesh": has("manifold3d"), "params": params, "unlink": params,
             "cleanliness": has("cadflash.track_a.cleanliness"), "step": has("cadquery")}
+
+
+_FEATURE = re.compile(r"^[A-Za-z0-9_]{1,40}$")
+
+
+def unlink_table(body) -> dict:
+    """``POST /api/unlink`` ``{params, name}`` -> ``{params, names}``: the table with the shared
+    parameter ``name`` split into one parameter per feature it drives (package E's
+    ``cadflash.track_a.params.unlink``), validated again, and the names that replaced it."""
+    if not isinstance(body, dict):
+        raise BadRequest("body must be an object {params, name}")
+    name = body.get("name")
+    if not isinstance(name, str) or not _NAME.match(name):
+        raise BadRequest(f"name must be a parameter name, got {name!r}")
+    raw = body.get("params")
+    table = check_table(raw)
+    if name not in {p["name"] for p in table["params"]}:
+        raise BadRequest(f"unknown parameter {name!r}")
+    feats = raw.get("features") if isinstance(raw, dict) else None
+    feats = {str(k): v for k, v in feats.items() if str(k).isdigit() and isinstance(v, str) and _FEATURE.match(v)} \
+        if isinstance(feats, dict) else {}
+    try:
+        from ..track_a.params import ParamError, unlink
+    except ImportError:
+        raise BadRequest("unlinking needs cadflash.track_a.params (package E), which is not installed") from None
+    try:
+        out = unlink(dict(table, features=feats), name)
+    except (ParamError, KeyError, ValueError) as e:
+        raise BadRequest(f"cannot unlink {name!r}: {e}") from None
+    checked = check_table(out)
+    if feats:
+        checked["features"] = feats
+    before = {p["name"] for p in table["params"]}
+    names = [p["name"] for p in checked["params"] if p["name"] not in before]
+    return {"params": checked, "names": names}
 
 
 def build_table(program: list):

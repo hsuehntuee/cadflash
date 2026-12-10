@@ -425,12 +425,13 @@ def test_noisy_plate_holes_come_back_as_holes():
 
 
 def test_short_eps_below_the_success_bar():
-    """With ``short_eps`` set, the stop threshold uses it while the exact IoU is below
-    ``success_iou``; by default (None) the threshold is ``eps`` throughout."""
+    """With ``short_eps`` set (the default from M3: 0.001), the stop threshold uses it while the
+    exact IoU is below ``success_iou`` (from M3 only within ``short_window`` of it, 0.025 by
+    default); with ``short_eps=None`` the threshold is ``eps`` throughout."""
     env = _bracket_env()
     obs = env.reset()
-    assert GreedyResidualPolicy().short_eps is None
-    p = GreedyResidualPolicy(short_eps=0.001)
+    assert GreedyResidualPolicy().short_eps == 0.001
+    p = GreedyResidualPolicy(short_eps=0.001, short_window=1.0)
     d = p.decide(obs)
     assert p.last_info["threshold"] == pytest.approx(max(p.eps, p.last_info["min_feature"] ** 3 / _vol(env)), rel=1e-6)
     env.step(d.chosen.action)
@@ -438,7 +439,10 @@ def test_short_eps_below_the_success_bar():
     p.decide(obs)  # one plate of the bracket: far below 0.97
     assert p.last_info["threshold"] == pytest.approx(max(p.short_eps, p.last_info["min_feature"] ** 3 / _vol(env)),
                                                      rel=1e-6)
-    q = GreedyResidualPolicy()
+    w = GreedyResidualPolicy()  # far below the bar: outside the default window
+    w.decide(obs)
+    assert w.last_info["threshold"] == pytest.approx(max(w.eps, w.last_info["min_feature"] ** 3 / _vol(env)), rel=1e-6)
+    q = GreedyResidualPolicy(short_eps=None)
     q.decide(obs)
     assert q.last_info["threshold"] == pytest.approx(max(q.eps, q.last_info["min_feature"] ** 3 / _vol(env)), rel=1e-6)
 

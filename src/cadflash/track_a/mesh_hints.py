@@ -62,7 +62,7 @@ import numpy as np
 from .labels import graph_components
 from .ops import NORMAL_TO_PLANE, PLANE_AXES
 
-__all__ = ["extract_hints", "empty_hints", "thinnest_wall", "hint_source", "estimate_noise"]
+__all__ = ["extract_hints", "empty_hints", "thinnest_wall", "hint_source", "estimate_noise", "section_loops"]
 
 RASTER = 32  # cells per side of the overlap raster used for walls
 
@@ -90,6 +90,83 @@ def hint_source(hints):
     if hit is None or hit[0] is not hints:
         return None
     return hit[1]
+
+
+# ---------------------------------------------------------------- sections (M3)
+
+def section_loops(mesh, axis: int, offset: float) -> list:
+    """Closed loops where the plane ``x[axis] = offset`` cuts the mesh, in the plane coordinates
+    ``(u, v)`` of ``track_a.ops.PLANE_AXES`` for the plane normal to ``axis``. Each loop is an
+    ``(n, 2)`` array oriented by the mesh's outward normals: counter-clockwise (positive area)
+    around material, clockwise around a hole. Loops that do not close (an open or non-manifold
+    mesh) are dropped. A vertex lying on the plane is treated as lying just above it, so every
+    crossing triangle gives exactly one segment."""
+    ua, va, _ = PLANE_AXES[NORMAL_TO_PLANE[int(axis)]]
+    V = np.asarray(mesh.vertices, dtype=np.float64)
+    F = np.asarray(mesh.faces, dtype=np.int64)
+    if len(F) == 0:
+        return []
+    above = V[:, int(axis)] >= float(offset)
+    A = above[F]
+    cross = A.any(1) & ~A.all(1)
+    if not cross.any():
+        return []
+    Fc = F[cross]
+    Ac = A[cross]
+    T = V[Fc]
+    nrm = np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0])
+    # the two edges of each crossing triangle whose ends lie on different sides, as vertex pairs
+    e0 = np.stack([Fc[:, 0], Fc[:, 1]], 1), np.stack([Fc[:, 1], Fc[:, 2]], 1), np.stack([Fc[:, 2], Fc[:, 0]], 1)
+    s0 = Ac[:, 0] != Ac[:, 1], Ac[:, 1] != Ac[:, 2], Ac[:, 2] != Ac[:, 0]
+    ends = []
+    for k in range(3):
+        ends.append(np.where(s0[k][:, None], e0[k], -1))
+    # first and second crossing edge per triangle
+    first = np.where((ends[0][:, :1] >= 0), ends[0], ends[1])
+    second = np.where((ends[2][:, :1] >= 0), ends[2], ends[1])
+    def point(e):
+        a, b = V[e[:, 0]], V[e[:, 1]]
+        ta = a[:, axis] - offset
+        tb = b[:, axis] - offset
+        t = ta / (ta - tb)
+        q = a + (b - a) * t[:, None]
+        return np.stack([q[:, ua], q[:, va]], 1)
+    P0, P1 = point(first), point(second)
+    # orient each segment: material on its left (direction = in-plane normal turned by +90 degrees)
+    d = P1 - P0
+    flip = (d[:, 0] * -nrm[:, va] + d[:, 1] * nrm[:, ua]) < 0
+    k0 = np.minimum(first[:, 0], first[:, 1]) * len(V) + np.maximum(first[:, 0], first[:, 1])
+    k1 = np.minimum(second[:, 0], second[:, 1]) * len(V) + np.maximum(second[:, 0], second[:, 1])
+    start = np.where(flip, k1, k0)
+    stop = np.where(flip, k0, k1)
+    pstart = np.where(flip[:, None], P1, P0)
+    nxt = {}
+    for i, (a, b) in enumerate(zip(start.tolist(), stop.tolist())):
+        if a in nxt:  # an edge crossed by more than two triangles: not a manifold here
+            return []
+        nxt[a] = (b, i)
+    loops = []
+    used = set()
+    for a0 in list(nxt):
+        if a0 in used:
+            continue
+        pts = []
+        a = a0
+        ok = False
+        while a not in used:
+            used.add(a)
+            hit = nxt.get(a)
+            if hit is None:
+                break
+            b, i = hit
+            pts.append(pstart[i])
+            a = b
+            if a == a0:
+                ok = True
+                break
+        if ok and len(pts) >= 3:
+            loops.append(np.asarray(pts))
+    return loops
 
 
 # ---------------------------------------------------------------- helpers

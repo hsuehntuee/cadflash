@@ -16,7 +16,7 @@ import math
 
 import numpy as np
 
-__all__ = ["FIXTURES", "FIXTURES_M2", "build", "write_fixture", "to_trimesh"]
+__all__ = ["FIXTURES", "FIXTURES_M2", "FIXTURES_M3", "build", "write_fixture", "to_trimesh"]
 
 SEG_SMALL = 48
 SEG_LARGE = 64
@@ -197,8 +197,41 @@ FIXTURES_M2 = {
 }
 
 
+def saddle_block():
+    """M3: a 90 x 60 x 6 plate under a block whose side profile (on YZ, extruded along X from 10
+    to 80) has a curved top: an arc of radius 42.2 through (5, 14) and (55, 14), sampled at 25
+    points. The profile lies on a second plane; its curve is no polygon a voxel contour finds."""
+    import manifold3d as m
+
+    plate = m.Manifold.cube([90, 60, 6])
+    r = math.hypot(25.0, 34.0)
+    t0 = math.atan2(34.0, 25.0)
+    pts = [[5.0, 5.0], [55.0, 5.0]]  # overlaps the plate by 1 mm: one body
+    for k in range(25):
+        t = t0 + (math.pi - 2 * t0) * k / 24
+        pts.append([30.0 + r * math.cos(t), -20.0 + r * math.sin(t)])
+    body = _poly_extrude(pts, 10.0, 80.0, plane="YZ")
+    return plate + body
+
+
+def two_posts():
+    """M3: two separate bodies (a 40 x 30 x 8 block and a disc r = 10, 12 high, 30 mm apart): a
+    file with several bodies is one target (decision 0038)."""
+    import manifold3d as m
+
+    a = m.Manifold.cube([40, 30, 8])
+    b = _cyl_z(80, 15, 10, 0, 12, SEG_LARGE)
+    return a + b
+
+
+FIXTURES_M3 = {
+    "saddle_block": (saddle_block, 2, "plate + a YZ profile with a curved top, extruded along X"),
+    "two_posts": (two_posts, 2, "two separate bodies: block and disc"),
+}
+
+
 def build(name: str):
-    return to_trimesh((FIXTURES.get(name) or FIXTURES_M2[name])[0]())
+    return to_trimesh((FIXTURES.get(name) or FIXTURES_M2.get(name) or FIXTURES_M3[name])[0]())
 
 
 def write_fixture(name: str, path) -> str:

@@ -2,8 +2,9 @@
 
 ``run.end.data.final_mesh`` is not written by the loop: the viewer server and ``cadflash share``
 add it when a ``model.stl`` lies next to the trace. In the same way (contract K10) they copy
-``params`` (from ``params.json``), ``cleanliness``, ``cleanup``, ``unexplained``, ``exact_iou`` and
-``status`` (as ``summary_status``) from ``summary.json`` next to the trace. The file on disk is
+``params`` (from ``params.json``), ``cleanliness``, ``cleanup``, ``unexplained``, ``exact_iou``,
+``exact_iou_converted``, ``bodies``, ``budget`` and ``status`` (as ``summary_status``) from
+``summary.json`` next to the trace. The file on disk is
 never modified; missing or unreadable files change nothing.
 """
 from __future__ import annotations
@@ -19,7 +20,8 @@ __all__ = ["MAX_FINAL_TRIANGLES", "mesh_payload", "load_final_mesh", "inject_fin
 
 MAX_FINAL_TRIANGLES = 200_000
 MAX_SIDE_FILE = 8 * 1024 * 1024
-SUMMARY_KEYS = ("cleanliness", "cleanup", "unexplained", "exact_iou")
+# contract K10, and K9 as of M3: bodies, the time budget and the IoU against the converted bodies
+SUMMARY_KEYS = ("cleanliness", "cleanup", "unexplained", "exact_iou", "exact_iou_converted", "bodies", "budget")
 
 
 def mesh_payload(vertices, faces) -> dict:

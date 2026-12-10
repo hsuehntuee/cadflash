@@ -28,6 +28,26 @@ happens here, with the current tree's metrics:
   and ``time_ms`` = ``wall_ms`` without STEP (decision 0031);
 - ``category`` and ``license`` from the manifest.
 
+M3 columns (plan section 5, contracts K9, K15, K18):
+
+- ``peak_mb`` (and ``rss_before_mb``, ``process_peak_mb``): resident memory of the worker process
+  while the file ran (``bench/_worker.py`` samples it every 20 ms with psutil);
+- ``residual_kinds``: the residual regions of the program against the input in the output frame
+  (``cadflash.track_a.residual_kinds.classify_residual``, the 8 largest), ``residual_kind_volumes``
+  (every region, summed per kind), ``residual_iou`` (the kernel's IoU from the same volumes) and
+  ``iou_without_kind`` (the IoU if the regions of one kind were not there); the summary sums the
+  volumes per kind (``residual_kind_volume_mm3``, ``residual_kind_frac_sum``) and counts, per
+  kind, the files where it is the largest residual and the failing files it would lift to 0.97;
+- ``bodies``, ``exact_iou_converted``, ``budget`` and ``budget_exhausted`` copied from
+  ``summary.json`` when the run writes them, and ``stage_ms`` (the run's own timings); the
+  summary counts ``budget_exhausted`` runs (the benchmark runs with the tree's default budget);
+- ``--check-exports``: a second process (``bench/check_exports.py``, outside every timed path)
+  checks the STEP and OpenSCAD of each result against the kernel: ``step_rel_err``,
+  ``step_solids``, ``step_valid``, ``scad_rel_err``, ``scad_watertight``, ``scad_open_edges``,
+  ``scad_shared_edges`` (``step_ok``/``scad_ok``: within 0.1% and valid / within 0.5% and closed);
+- ``--reference-json FILE``: exact IoU per file against an earlier result JSON of this script
+  (e.g. ``cadflash_out/bench/real_v0_all.json``), within 0.002.
+
 Headline (decision 0025): success, clean success, median operations, median time.
 ``--baseline mesh2cad`` adds the columns of ``bench/baselines/run_mesh2cad.py`` (a missing
 baseline prints a note). ``--reference docs/plan-m2.md`` (default for an M1 run) compares the
@@ -45,6 +65,7 @@ import shutil
 import statistics as st
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -209,8 +230,13 @@ def program_ops(program) -> int:
     return sum(1 for a in program if (a.get("op") if isinstance(a, dict) else a.op) != "stop")
 
 
-def score_run(input_mesh, run_dir: Path, surface_distance: bool = True, cleanliness: bool = True) -> dict:
-    """Score one run folder against its input mesh (in the input's own frame)."""
+def score_run(input_mesh, run_dir: Path, surface_distance: bool = True, cleanliness: bool = True,
+              residual: bool = True, rebuild_missing: bool = False) -> dict:
+    """Score one run folder against its input mesh (in the input's own frame).
+
+    ``rebuild_missing`` (``--no-run``, rescoring folders that were pruned to save disk): a folder
+    without ``model.stl`` is scored on the program's kernel mesh (``result_source: kernel``);
+    otherwise a missing ``model.stl`` is an error of the run."""
     from cadflash.track_a.metrics import mesh_surface_distance, mesh_volume_iou
 
     row: dict = {}
@@ -239,11 +265,17 @@ def score_run(input_mesh, run_dir: Path, surface_distance: bool = True, cleanlin
                                         + float(unexpl.get("extra_frac", 0.0) or 0.0), 6)
     row["step_written"] = (run_dir / "model.step").exists()
     row["script_written"] = (run_dir / "model.py").exists()
+    row.update(summary_columns(summary))
     stl = run_dir / "model.stl"
-    if not stl.exists():
-        row["error"] = "no model.stl"
-        return row
-    got = load_mesh(stl)
+    if stl.exists():
+        got = load_mesh(stl)
+        row["result_source"] = "model.stl"
+    else:
+        got = kernel_mesh(program) if (program and rebuild_missing) else None
+        if got is None:
+            row["error"] = "no model.stl"
+            return row
+        row["result_source"] = "kernel"  # the folder did not keep model.stl: rebuilt from program.json
     t = time.perf_counter()
     iou, method = mesh_volume_iou(got, target)
     row["exact_iou"] = round(float(iou), 6)
@@ -264,8 +296,83 @@ def score_run(input_mesh, run_dir: Path, surface_distance: bool = True, cleanlin
         except Exception as e:  # scoring never stops the benchmark
             row["cleanliness_error"] = f"{type(e).__name__}: {e}"
             row["clean"] = False
+    if residual and program:
+        row.update(residual_columns(program, target))
     row["score_ms"] = round((time.perf_counter() - t) * 1000.0, 1)
     return row
+
+
+def kernel_mesh(program):
+    """The program's ``model.stl`` as ``convert`` writes it (exact kernel solid, touching pieces
+    moved apart, binary STL) read back like a written one, or None."""
+    try:
+        from cadflash.track_a.export import _exact_solid_mesh, write_stl
+    except ImportError:
+        return None
+    try:
+        vf = _exact_solid_mesh(program)
+    except Exception:  # no kernel or a program it cannot build
+        return None
+    if vf is None:
+        return None
+    fd, tmp = tempfile.mkstemp(suffix=".stl")
+    os.close(fd)
+    try:
+        write_stl(tmp, *vf)
+        return load_mesh(Path(tmp))
+    finally:
+        os.unlink(tmp)
+
+
+def summary_columns(summary: dict) -> dict:
+    """Bodies (K9), the time budget (K18) and the stage timings of ``summary.json``, when the
+    run writes them."""
+    out = {}
+    if isinstance(summary.get("bodies"), dict):
+        out["bodies"] = summary["bodies"]
+    if isinstance(summary.get("exact_iou_converted"), (int, float)):
+        out["exact_iou_converted"] = round(float(summary["exact_iou_converted"]), 6)
+    budget = summary.get("budget")
+    if isinstance(budget, dict):
+        out["budget"] = budget
+        out["budget_exhausted"] = bool(budget.get("exhausted"))
+    tm = summary.get("timings")
+    if isinstance(tm, dict):
+        out["stage_ms"] = {k: round(float(v), 1) for k, v in tm.items() if isinstance(v, (int, float))}
+    return out
+
+
+RESIDUAL_LISTED = 8
+
+
+def residual_columns(program, target) -> dict:
+    """Residual kinds (contract K15) of ``program`` against ``target`` (output frame)."""
+    try:
+        from cadflash.track_a.residual_kinds import KINDS, classify_residual
+    except ImportError:
+        return {}
+    regions = classify_residual(program, target, max_regions=100_000)
+    vols = {k: 0.0 for k in KINDS}
+    miss = {k: 0.0 for k in KINDS}
+    extra = {k: 0.0 for k in KINDS}
+    vt = None
+    for r in regions:
+        v = float(r["volume_mm3"])
+        vols[r["kind"]] += v
+        (miss if r["sign"] == "missing" else extra)[r["kind"]] += v
+        if vt is None and r.get("frac"):
+            vt = v / float(r["frac"])
+    out = {"residual_kinds": regions[:RESIDUAL_LISTED], "residual_regions": len(regions),
+           "residual_kind_volumes": {k: round(v, 6) for k, v in vols.items()}}
+    if vt:
+        inter = vt - sum(miss.values())
+        union = vt + sum(extra.values())
+        out["residual_target_volume_mm3"] = round(vt, 6)
+        out["residual_iou"] = round(inter / union, 6) if union > 0 else None
+        out["iou_without_kind"] = {k: round((inter + miss[k]) / (union - extra[k]), 6)
+                                   for k in KINDS if vols[k] > 0 and union - extra[k] > 0}
+        out["largest_residual_kind"] = max(vols, key=lambda k: vols[k])
+    return out
 
 
 def time_without_step(r: dict):
@@ -322,7 +429,51 @@ def summarize(rows: list[dict]) -> dict:
                                        and (r.get("exact_iou") or 0.0) < SUCCESS_IOU),
         "non_exact_method": sum(1 for r in rows if r.get("exact_method") is False),
         "crashed": sum(1 for r in rows if r.get("status") in ("crashed", "failed")),
+        "budget_exhausted": sum(1 for r in rows if r.get("budget_exhausted")),
+        "budget_reported": sum(1 for r in rows if "budget_exhausted" in r),
+        "median_peak_mb": _med([r.get("peak_mb") for r in rows]),
+        "max_peak_mb": max([r["peak_mb"] for r in rows if r.get("peak_mb") is not None], default=None),
+        "multi_body_files": sum(1 for r in rows if ((r.get("bodies") or {}).get("n") or 1) > 1),
+        **residual_summary(rows),
+        **export_summary(rows),
     }
+
+
+def residual_summary(rows: list[dict]) -> dict:
+    """Residual volume per kind summed over the files, and per kind the files where it is the
+    largest residual and the failing files it alone would lift to ``SUCCESS_IOU``."""
+    try:
+        from cadflash.track_a.residual_kinds import KINDS
+    except ImportError:
+        return {}
+    have = [r for r in rows if isinstance(r.get("residual_kind_volumes"), dict)]
+    if not have:
+        return {}
+    vol = {k: round(sum(float(r["residual_kind_volumes"].get(k, 0.0)) for r in have), 6) for k in KINDS}
+    frac = {k: round(sum(float(r["residual_kind_volumes"].get(k, 0.0)) / r["residual_target_volume_mm3"]
+                         for r in have if r.get("residual_target_volume_mm3")), 6) for k in KINDS}
+    total = sum(vol.values())
+    largest = {k: sum(1 for r in have if r.get("largest_residual_kind") == k
+                      and (r.get("residual_kind_volumes") or {}).get(k, 0) > 0) for k in KINDS}
+    failing = [r for r in have if r.get("exact_iou") is not None and r["exact_iou"] < SUCCESS_IOU]
+    lifts = {k: sum(1 for r in failing if (r.get("iou_without_kind") or {}).get(k, 0.0) >= SUCCESS_IOU)
+             for k in KINDS}
+    return {"residual_files": len(have), "residual_kind_volume_mm3": vol,
+            "residual_kind_share": {k: (round(v / total, 4) if total > 0 else 0.0) for k, v in vol.items()},
+            "residual_kind_frac_sum": frac, "residual_kind_largest_files": largest,
+            "residual_kind_lifts_failing": lifts, "residual_failing_files": len(failing)}
+
+
+def export_summary(rows: list[dict]) -> dict:
+    se = [r["step_rel_err"] for r in rows if r.get("step_rel_err") is not None]
+    sc = [r["scad_rel_err"] for r in rows if r.get("scad_rel_err") is not None]
+    if not se and not sc:
+        return {}
+    return {"step_checked": len(se), "step_ok": sum(1 for r in rows if r.get("step_ok")),
+            "step_max_rel_err": max(se) if se else None, "scad_checked": len(sc),
+            "scad_ok": sum(1 for r in rows if r.get("scad_ok")), "scad_max_rel_err": max(sc) if sc else None,
+            "scad_watertight": sum(1 for r in rows if r.get("scad_watertight")),
+            "scad_with_shared_edges": sum(1 for r in rows if (r.get("scad_shared_edges") or 0) > 0)}
 
 
 def headline(name: str, s: dict) -> str:
@@ -377,7 +528,63 @@ def reference_check(rows: list[dict], ref: dict, tol: float = 0.002) -> dict:
             "rows": checked}
 
 
+def reference_json_check(rows: list[dict], path: Path, tol: float = SELF_REPORT_TOL) -> dict:
+    """Exact IoU per file against the rows of an earlier result JSON of this script."""
+    prev = {r["name"]: r for r in (read_json(Path(path)).get("rows") or [])}
+    checked, bad = [], []
+    for r in rows:
+        x = (prev.get(r["name"]) or {}).get("exact_iou")
+        if x is None or r.get("exact_iou") is None:
+            continue
+        d = abs(r["exact_iou"] - x)
+        checked.append({"name": r["name"], "ours": r["exact_iou"], "reference": x, "diff": round(d, 6)})
+        if d > tol:
+            bad.append(r["name"])
+    return {"file": os.path.relpath(path, ROOT).replace("\\", "/"), "tolerance": tol, "n": len(checked),
+            "within": len(checked) - len(bad), "outside": bad,
+            "max_diff": max((c["diff"] for c in checked), default=None), "rows": checked}
+
+
+def check_exports(rows: list[dict], jobs: list[dict], work: Path) -> dict | None:
+    """``bench/check_exports.py`` in a second process (outside the timed runs); merges its
+    columns into ``rows``."""
+    dirs = [j["out"] for j in jobs if Path(j["out"], "program.json").is_file()]
+    if not dirs:
+        return None
+    out = work / "export_check.json"
+    work.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "PYTHONIOENCODING": "utf-8"}
+    p = subprocess.run([sys.executable, str(BENCH / "check_exports.py"), *dirs, "--json", str(out),
+                        "--work", str(work / "export_scratch")], env=env, cwd=str(ROOT), capture_output=True,
+                       text=True)
+    doc = read_json(out)
+    if not doc:
+        print(f"note: export check failed ({(p.stderr or '').strip()[-300:]})")
+        return None
+    by = {r["name"]: r for r in doc.get("rows", [])}
+    keys = ("step_rel_err", "step_solids", "step_valid", "step_ok", "step_source", "step_note", "scad_rel_err",
+            "scad_watertight", "scad_open_edges", "scad_shared_edges", "scad_closed", "scad_ok", "scad_source",
+            "scad_note", "kernel_volume_mm3")
+    for r in rows:
+        e = by.get(r["name"]) or {}
+        for k in keys:
+            if k in e:
+                r[k] = e[k]
+    return doc.get("summary")
+
+
 # ---------------------------------------------------------------- main
+
+def machine_load() -> dict | None:
+    """CPU (over one second) and memory use of the machine at the end of the run (psutil)."""
+    try:
+        import psutil
+
+        return {"cpu_percent_1s": psutil.cpu_percent(interval=1.0),
+                "memory_used_percent": psutil.virtual_memory().percent}
+    except Exception:
+        return None
+
 
 def _tag_for(src: Path | None) -> str:
     if src is None:
@@ -404,6 +611,12 @@ def main(argv=None) -> int:
     ap.add_argument("--baseline", choices=["mesh2cad"], default=None)
     ap.add_argument("--baseline-timeout", type=float, default=600.0, help="seconds per file")
     ap.add_argument("--baseline-rerun", action="store_true", help="ignore cached baseline results")
+    ap.add_argument("--check-exports", action="store_true",
+                    help="check the STEP and OpenSCAD of every result against the kernel (second process, "
+                         "outside the timed runs; bench/check_exports.py)")
+    ap.add_argument("--no-residual-kinds", action="store_true", help="skip the residual classification")
+    ap.add_argument("--reference-json", default=None,
+                    help="compare exact IoU per file with an earlier result JSON of this script (tolerance 0.002)")
     ap.add_argument("--reference", default="auto",
                     help="compare exact IoU with the lead's M1 table in this file; 'auto' (default): "
                          "docs/plan-m2.md when --src names another tree (the M1 export), else none")
@@ -415,7 +628,7 @@ def main(argv=None) -> int:
         return 2
     folder = real_dir()
     if not folder.is_dir():
-        print(f"error: real meshes not found (set CADFLASH_REAL_STL or put them in ../cadflash-data/real_stl)",
+        print("error: real meshes not found (set CADFLASH_REAL_STL or put them in ../cadflash-data/real_stl)",
               file=sys.stderr)
         return 2
     splits = load_split()
@@ -447,7 +660,8 @@ def main(argv=None) -> int:
         prev = read_json(Path(args.json)) if args.json else {}
         old = {r["name"]: r for r in prev.get("rows", [])}
         for w in wrows:
-            for k in ("wall_ms", "status", "steps", "load_ms", "export_ms", "loop_ms", "total_ms"):
+            for k in ("wall_ms", "status", "steps", "load_ms", "export_ms", "loop_ms", "total_ms", "peak_mb",
+                      "rss_before_mb", "process_peak_mb"):
                 if k in old.get(w["name"], {}):
                     w[k] = old[w["name"]][k]
     else:
@@ -468,7 +682,8 @@ def main(argv=None) -> int:
         try:
             mesh = load_mesh(job["path"])
             row["input_triangles"] = int(len(mesh.faces))
-            row.update(score_run(mesh, Path(job["out"]), surface_distance=not args.no_surface_distance))
+            row.update(score_run(mesh, Path(job["out"]), surface_distance=not args.no_surface_distance,
+                                 residual=not args.no_residual_kinds, rebuild_missing=args.no_run))
         except Exception as e:
             row["score_error"] = f"{type(e).__name__}: {e}"
             row["score_traceback"] = traceback.format_exc(limit=5)
@@ -482,8 +697,11 @@ def main(argv=None) -> int:
         row["time_ms"] = time_without_step(row)
         rows.append(row)
         print(f"  {n:<15} exact {_fmt(iou, '.4f')} ({row.get('iou_method', '-')}) self {_fmt(row.get('self_iou'), '.4f')}"
-              f" ops {row.get('n_ops')} clean {row.get('clean')} {row.get('status')} {_fmt(row.get('time_ms'), '.0f')} ms",
-              flush=True)
+              f" ops {row.get('n_ops')} clean {row.get('clean')} {row.get('status')} {_fmt(row.get('time_ms'), '.0f')} ms"
+              f" peak {_fmt(row.get('peak_mb'), '.0f')} MB residual {row.get('largest_residual_kind', '-')}"
+              f"{' BUDGET' if row.get('budget_exhausted') else ''}", flush=True)
+
+    export_summ = check_exports(rows, jobs, out_root / "_work") if args.check_exports else None
 
     baseline = None
     if args.baseline == "mesh2cad":
@@ -509,6 +727,8 @@ def main(argv=None) -> int:
     print()
     print_table(rows, baseline)
     summ = summarize(rows)
+    if export_summ:
+        summ["export_check"] = export_summ
     by_split = {s: summarize([r for r in rows if r["split"] == s]) for s in ("dev", "test")
                 if any(r["split"] == s for r in rows)}
     print()
@@ -518,7 +738,23 @@ def main(argv=None) -> int:
           f"(> 0.02 on {summ['self_report_over_002']}); 'converged' below {SUCCESS_IOU}: "
           f"{summ['converged_below_success']}; non-exact scoring: {summ['non_exact_method']}")
     print(f"time: median / p90 / max {_fmt(summ['median_time_ms'], '.0f')} / {_fmt(summ['p90_time_ms'], '.0f')} / "
-          f"{_fmt(summ['max_time_ms'], '.0f')} ms; operations >= 20: {summ['ops_ge_20']}")
+          f"{_fmt(summ['max_time_ms'], '.0f')} ms; operations >= 20: {summ['ops_ge_20']}; budget exhausted: "
+          f"{summ['budget_exhausted']}/{summ['n']} (reported by {summ['budget_reported']})")
+    print(f"memory: worker peak median / max {_fmt(summ['median_peak_mb'], '.0f')} / {_fmt(summ['max_peak_mb'], '.0f')} MB")
+    if summ.get("residual_kind_volume_mm3"):
+        kv = summ["residual_kind_volume_mm3"]
+        print("residual volume by kind (mm^3, share): " + ", ".join(
+            f"{k} {v:.1f} ({summ['residual_kind_share'][k]:.2f})" for k, v in kv.items() if v > 0))
+        print("files where the kind is the largest residual: " + ", ".join(
+            f"{k} {c}" for k, c in summ["residual_kind_largest_files"].items() if c))
+        print(f"failing files ({summ['residual_failing_files']}) lifted to {SUCCESS_IOU} without the kind: " + ", ".join(
+            f"{k} {c}" for k, c in summ["residual_kind_lifts_failing"].items() if c))
+    if export_summ:
+        print(f"exports: STEP within 0.1% and valid {export_summ['step_ok']}/{export_summ['step_checked']} "
+              f"(max rel err {_fmt(export_summ['step_max_rel_err'], '.2e')}), OpenSCAD within 0.5% and closed "
+              f"{export_summ['scad_ok']}/{export_summ['scad_checked']} (max {_fmt(export_summ['scad_max_rel_err'], '.2e')}; "
+              f"trimesh-watertight {summ.get('scad_watertight')}, pieces touching along an edge "
+              f"{summ.get('scad_with_shared_edges')})")
     if baseline:
         bs = [b for b in baseline.values()]
         bi = [b.get("volume_iou") for b in bs if b.get("volume_iou") is not None]
@@ -540,6 +776,12 @@ def main(argv=None) -> int:
         print(f"reference ({os.path.relpath(ref_path, ROOT)}): {ref['within']}/{ref['n']} files within {ref['tolerance']} of the lead's exact "
               f"IoU (max diff {_fmt(ref['max_diff'], '.4f')}); reference success {ref['reference_success']}/{ref['n']}"
               + (f"; outside: {ref['outside']}" if ref["outside"] else ""))
+    ref_json = None
+    if args.reference_json and Path(args.reference_json).is_file():
+        ref_json = reference_json_check(rows, Path(args.reference_json))
+        print(f"reference {ref_json['file']}: {ref_json['within']}/{ref_json['n']} files within {ref_json['tolerance']}"
+              f" (max diff {_fmt(ref_json['max_diff'], '.4f')})" + (f"; outside: {ref_json['outside']}"
+                                                                    if ref_json["outside"] else ""))
     print(f"(run {run_s:.1f} s)")
 
     if args.json:
@@ -561,11 +803,14 @@ def main(argv=None) -> int:
             "summary_by_split": by_split,
             "headline": headline(f"{BENCHMARK} {args.split}", summ),
             "reference": ref,
+            "reference_json": ref_json,
+            "check_exports": bool(args.check_exports),
             "baseline": "mesh2cad" if baseline else None,
             "run_s": round(run_s, 1),
             "time_note": "time_ms: in-process run_mesh2cad call, STEP excluded (step_ms, or the export stage when "
                          "a STEP file was written and step_ms is not reported); other packages may have been "
                          "running on the machine (provisional)",
+            "load": machine_load(),
         }
         p = Path(args.json)
         p.parent.mkdir(parents=True, exist_ok=True)

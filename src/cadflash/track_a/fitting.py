@@ -35,7 +35,7 @@ from .ops import POLYGON_MAX_POINTS, polygon_is_simple
 from .profiles import inside
 
 __all__ = ["raster_iou", "fit_component", "trace_boundary", "douglas_peucker_closed", "contour_polygon",
-           "simplify_hull", "FitCache", "to_mm"]
+           "simplify_hull", "FitCache", "to_mm", "simplify_loop", "fit_circle"]
 
 AXIS_SNAP_DEG = 3.0
 MERGE_DEG = 4.0
@@ -379,6 +379,71 @@ def fit_component(comp: np.ndarray, off: tuple[int, int], contour: bool = True, 
                 prof = {"type": "polygon", "points": (poly + np.array(off, dtype=np.float64)).tolist()}
                 out.append(("contour", prof, raster_iou(prof, comp, off)))
     return out
+
+
+def simplify_loop(P, tol: float, max_points: int = 48, grow: float = 1.5, tries: int = 8):
+    """A closed loop (``(n, 2)`` mm, either orientation) as a profile polygon: arc-length decimation
+    at half the tolerance, then Douglas-Peucker with
+    tolerance ``tol`` (mm), then vertices closer than ``tol / 4`` dropped; the tolerance grows by
+    ``grow`` until the polygon has at most ``max_points`` vertices and is simple. Returns the
+    counter-clockwise point list starting at its smallest ``(u, v)``, or None."""
+    P = np.asarray(P, dtype=np.float64)
+    if len(P) < 3:
+        return None
+    if _polygon_area(P) < 0:
+        P = P[::-1]
+    max_points = min(int(max_points), POLYGON_MAX_POINTS)
+    t = float(tol)
+    seg = np.hypot(*(np.roll(P, -1, axis=0) - P).T)
+    arc = np.concatenate([[0.0], np.cumsum(seg)[:-1]])
+    for _ in range(tries):
+        # arc-length decimation first (points within t / 2 along the loop of a kept one): a noisy
+        # mesh's section has thousands of tiny segments, and Douglas-Peucker on all of them is
+        # quadratic; the kept points lie on the loop, so the result is within 1.5 t of it
+        bins = np.floor(arc / (0.5 * t))
+        D = P[np.r_[True, bins[1:] != bins[:-1]]]
+        if len(D) < 3:
+            D = P
+        keep = douglas_peucker_closed(D, t)
+        Q = D[keep]
+        if len(Q) >= 3:
+            # drop vertices closer than tol / 4 to their predecessor and those on a straight line
+            out = [Q[0]]
+            for q in Q[1:]:
+                if math.hypot(q[0] - out[-1][0], q[1] - out[-1][1]) > 0.25 * t:
+                    out.append(q)
+            while len(out) > 3 and math.hypot(out[0][0] - out[-1][0], out[0][1] - out[-1][1]) <= 0.25 * t:
+                out.pop()
+            Q = np.asarray(out)
+            if 3 <= len(Q) <= max_points and _polygon_area(Q) > 0:
+                pts = [[float(round(x, 4)), float(round(y, 4))] for x, y in Q]
+                if polygon_is_simple(pts):
+                    k = min(range(len(pts)), key=lambda i: (pts[i][0], pts[i][1]))
+                    return pts[k:] + pts[:k]  # canonical start: the smallest (u, v)
+        t *= grow
+    return None
+
+
+def fit_circle(P) -> tuple[float, float, float, float] | None:
+    """Least-squares circle through points ``(n, 2)`` (algebraic fit, then the mean distance as
+    the radius): ``(cu, cv, r, rms)`` with ``rms`` the root mean square of the distances from the
+    circle, or None for fewer than 3 points or collinear ones."""
+    P = np.asarray(P, dtype=np.float64)
+    if len(P) < 3:
+        return None
+    c = P.mean(axis=0)
+    Q = P - c
+    A = np.c_[2.0 * Q, np.ones(len(Q))]
+    b = (Q ** 2).sum(axis=1)
+    sol, _, rank, _ = np.linalg.lstsq(A, b, rcond=None)
+    if rank < 3:
+        return None
+    cu, cv = float(sol[0] + c[0]), float(sol[1] + c[1])
+    d = np.hypot(P[:, 0] - cu, P[:, 1] - cv)
+    r = float(d.mean())
+    if not math.isfinite(r) or r <= 0:
+        return None
+    return cu, cv, r, float(np.sqrt(np.mean((d - r) ** 2)))
 
 
 class FitCache:

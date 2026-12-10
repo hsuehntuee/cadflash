@@ -108,19 +108,27 @@ def test_split_bodies_largest_first_and_cavities_stay():
     assert len(hollow) == 1 and hollow[0]["volume"] == pytest.approx(64000 - 8000)
 
 
-def test_body_largest_and_all(files, tmp_path, capsys):
+def test_body_whole_largest_and_all(files, tmp_path, capsys):
+    """M3 (decision 0038): the whole file is the default target; ``largest`` is partial; ``all`` is
+    the alias of ``each`` (one folder per body)."""
     from cadflash.cli import main
 
-    out = tmp_path / "largest"
+    out = tmp_path / "whole"
     assert main(["convert", str(files / "two_boxes.stl"), "-o", str(out), "--no-step"]) == 0
     s = json.loads((out / "summary.json").read_text())
-    assert s["bodies"]["n"] == 2 and s["bodies"]["selected"] == 0
-    assert s["exact_iou"] > 0.999  # against the selected body
+    assert s["bodies"]["n"] == 2 and s["bodies"]["converted"] == 2 and s["bodies"]["mode"] == "whole"
+    assert s["exact_iou"] > 0.999 and s["status"] == "converged"  # against the whole file
+    out = tmp_path / "largest"
+    assert main(["convert", str(files / "two_boxes.stl"), "-o", str(out), "--no-step", "--body", "largest"]) == 0
+    s = json.loads((out / "summary.json").read_text())
+    assert s["bodies"]["n"] == 2 and s["bodies"]["selected"] == 0 and s["status"] == "partial"
+    assert s["exact_iou_converted"] > 0.999  # against the selected body
     assert "2 separate bodies" in capsys.readouterr().out
     out = tmp_path / "all"
     assert main(["convert", str(files / "two_boxes.stl"), "-o", str(out), "--no-step", "--body", "all"]) == 0
     top = json.loads((out / "summary.json").read_text())
-    assert top["n_bodies"] == 2 and [b["dir"] for b in top["bodies"]] == ["body_1", "body_2"]
+    assert top["n_bodies"] == 2 and [b["dir"] for b in top["bodies_list"]] == ["body_1", "body_2"]
+    assert top["bodies"]["mode"] == "each" and top["exact_iou"] > 0.999
     for b in ("body_1", "body_2"):
         assert json.loads((out / b / "summary.json").read_text())["status"] == "converged"
 
@@ -208,13 +216,16 @@ def test_no_second_pass_beyond_the_time_budget(files, tmp_path, monkeypatch):
     monkeypatch.setattr(A, "_stl_readback_iou", lambda mesh, env: (None, None))  # judge by the fake
     monkeypatch.setattr(A, "_thinnest_wall", lambda prep: (None, "none"))
     out = tmp_path / "budget"
-    r = _run(files / "box.stl", out, time_budget_ms=1.0)
+    r = _run(files / "box.stl", out, pass_budget_ms=1.0)
     s = json.loads((out / "summary.json").read_text())
     assert len(s["passes"]) == 1 and s["res_auto"]["skipped"][0]["res"] == 96
     assert r["status"] == "approximate" and s["status"] == "approximate"
 
 
-def test_high_first_pass_falls_back_to_base_resolution(files, tmp_path, monkeypatch):
+def test_high_first_pass_has_no_fallback_pass(files, tmp_path, monkeypatch):
+    """M2 fell back to the base resolution (64) once after a pass at the top of the ladder; in M2's
+    dev run that pass never won (4 runs, 0 kept: docs/results/m2-C-frontend.md), so M3 drops it
+    (docs/results/m3-C-frontend.md, pass policy)."""
     from cadflash.track_a import env as E
 
     real = E.exact_iou
@@ -232,7 +243,8 @@ def test_high_first_pass_falls_back_to_base_resolution(files, tmp_path, monkeypa
     out = tmp_path / "down"
     _run(files / "box.stl", out)
     s = json.loads((out / "summary.json").read_text())
-    assert [p["res"] for p in s["passes"]] == [160, 64] and s["res_used"] == 64
+    assert [p["res"] for p in s["passes"]] == [160] and s["res_used"] == 160
+    assert s["passes"][0]["exact_iou"] == 0.6 and not list(out.glob(".pass-*"))
 
 
 def test_fixed_resolution_is_one_pass(files, tmp_path):

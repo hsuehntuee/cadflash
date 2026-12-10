@@ -5,6 +5,7 @@ import { OrbitCamera, Viewport, measureFps } from "./viewport3d.js";
 import { SketchView } from "./sketch2d.js";
 import { Theme } from "./theme.js";
 import { cleanlinessLine, drivenSteps, fmtNum, outsideLimits, paramTable, recoveredValues, sliderRange } from "./params.js";
+import { KIND_ORDER, REGION_KINDS, bodiesInfo, budgetNotice, kindTotals, residualRegions, statusClass } from "./runinfo.js";
 
 const $ = (id) => document.getElementById(id);
 const PHASES = ["scan", "candidates", "chosen", "applied", "verified"];
@@ -219,6 +220,10 @@ function renderA(f, phase) {
   const ux = atEnd ? unexplainedBoxes() : null;
   setStatic(R, "unexp-missing", ux ? ux.missing : null, ux && ux.missing && { type: "lines", pos: ux.missing, color: "missing", alpha: 0.95, mode: "xray", order: 2, width: 2 });
   setStatic(R, "unexp-extra", ux ? ux.extra : null, ux && ux.extra && { type: "lines", pos: ux.extra, color: "extra", alpha: 0.95, mode: "xray", order: 2, width: 2 });
+  for (const k of KIND_ORDER) {  // residual kinds (contract K15): one colour per kind
+    const pos = ux && ux.kinds ? ux.kinds[k] : null;
+    setStatic(R, `unexp-kind-${k}`, pos, pos && { type: "lines", pos, color: REGION_KINDS[k].role, alpha: 0.95, mode: "xray", order: 2, width: 2 });
+  }
   const hl = atEnd && app.highlight ? highlightOutline(app.highlight) : null;
   setStatic(R, "highlight", hl ? hl.key : null, hl && { type: "lines", pos: hl.pos, color: "accent", alpha: 1, mode: "xray", order: 3, width: 3 });
   R.setVisible("ghost", app.ghost);
@@ -226,20 +231,32 @@ function renderA(f, phase) {
 }
 
 // `unexplained` regions of the summary (contract K6) as line boxes, cached per trace
+// With `regions` (contract K15) the boxes are drawn in the colour of their kind; older traces
+// carry `boxes` only (missing / extra).
 function unexplainedBoxes() {
   const end = app.built.end ? app.built.end.data : null;
   const u = end && end.unexplained;
-  if (!u || !Array.isArray(u.boxes) || !u.boxes.length) return null;
+  if (!u) return null;
   if (app.a.unexp && app.a.unexp.src === u) return app.a.unexp;
-  const pack = (kind) => {
-    const bs = u.boxes.filter((b) => b && b.kind === kind && Array.isArray(b.min) && Array.isArray(b.max)).slice(0, MAX_REGION_BOXES);
+  const lines = (bs) => {
+    bs = bs.filter((b) => b && Array.isArray(b.min) && Array.isArray(b.max)).slice(0, MAX_REGION_BOXES);
     if (!bs.length) return null;
     const out = new Float32Array(bs.length * 72);
     bs.forEach((b, i) => out.set(boxLines([...b.min, ...b.max]), i * 72));
     return out;
   };
-  app.a.unexp = { src: u, missing: pack("missing"), extra: pack("extra") };
-  return app.a.unexp;
+  const regions = residualRegions(u, MAX_REGION_BOXES);
+  const boxes = Array.isArray(u.boxes) ? u.boxes : [];
+  let res = { src: u, missing: null, extra: null, kinds: null };
+  if (regions.length) {
+    res.kinds = {};
+    for (const k of KIND_ORDER) res.kinds[k] = lines(regions.filter((r) => r.kind === k));
+  } else if (boxes.length) {
+    res.missing = lines(boxes.filter((b) => b && b.kind === "missing"));
+    res.extra = lines(boxes.filter((b) => b && b.kind === "extra"));
+  } else res = null;
+  app.a.unexp = res;
+  return res;
 }
 
 // outline of the operations a parameter drives, in the program shown now (edited or recovered)
@@ -615,7 +632,7 @@ function setupHeader() {
   chip("run-policy", st.policy ? `policy ${st.policy}` : "");
   const end = app.built.end ? app.built.end.data : null;
   chip("run-status", end ? statusOf(end) : "incomplete");
-  $("run-status").className = "chip status " + (end ? statusOf(end) : "");
+  $("run-status").className = "chip status " + (end ? statusClass(statusOf(end)) : "");
   $("run-status").title = end && end.summary_status && end.summary_status !== end.status ? `loop status: ${end.status}` : "";
   let sub = "";
   if (app.track === "b") sub = st.target ? `sketch ${st.target.w}×${st.target.h} px` + (st.config && st.config.mm_per_px ? `, ${st.config.mm_per_px.toFixed(3)} mm/px` : "") : "";
@@ -661,9 +678,25 @@ function setupResult() {
     rows.push(`<div class="rrow"><span class="k">exact IoU</span><b id="exact-iou">${fmtMetric(end.exact_iou)}</b>` +
       (mname === "iou" ? `<span class="k">loop's voxel IoU</span><span>${fmtMetric(mval)}</span>` : "") + "</div>");
   }
+  const notice = budgetNotice(end.budget);
+  if (notice) rows.unshift(`<div class="notice" id="budget-notice">${esc(notice)}</div>`);
   if (end.summary_status) {
-    rows.push(`<div class="rrow"><span class="k">status</span><b class="st ${esc(end.summary_status)}">${esc(end.summary_status)}</b>` +
+    rows.push(`<div class="rrow"><span class="k">status</span><b class="st ${statusClass(end.summary_status)}">${esc(end.summary_status)}</b>` +
       (end.status && end.status !== end.summary_status ? `<span class="k">loop said ${esc(end.status)}</span>` : "") + "</div>");
+  }
+  if (typeof end.exact_iou_converted === "number") {
+    rows.push(`<div class="rrow"><span class="k">exact IoU, converted bodies only</span><span>${fmtMetric(end.exact_iou_converted)}</span></div>`);
+  }
+  const bi = bodiesInfo(end.bodies);
+  if (bi && (bi.n > 1 || bi.partial || bi.dropped)) {
+    let h = `<div class="rrow" id="bodies-line"><span class="k">bodies</span><b>${esc(bi.line)}</b>` +
+      (bi.notes.length ? `<span class="k">${esc(bi.notes.join(", "))}</span>` : "") + "</div>";
+    if (bi.list.length > 1) {
+      h += `<ul class="rlist" id="bodies-list">` + bi.list.map((b) => `<li class="${b.converted ? "" : "left"}">body ${b.i + 1}` +
+        (b.volume !== null ? `, ${fmtNum(b.volume, 1)} mm³` : "") + (b.triangles !== null ? `, ${thousands(b.triangles)} triangles` : "") +
+        (b.converted ? "" : ", left out") + "</li>").join("") + (bi.more ? `<li>+ ${bi.more} more</li>` : "") + "</ul>";
+    }
+    rows.push(h);
   }
   const cl = cleanlinessLine(end.cleanliness);
   if (cl) rows.push(`<div class="rrow clean-line ${end.cleanliness.clean ? "ok" : "bad"}" id="clean-line">${esc(cl)}</div>`);
@@ -683,7 +716,20 @@ function setupResult() {
     rows.push(h);
   }
   const u = end.unexplained;
-  if (u && Array.isArray(u.boxes)) {
+  const regions = residualRegions(u, MAX_REGION_BOXES);
+  if (regions.length) {
+    const fr = (x) => (typeof x === "number" ? `${(100 * x).toFixed(1)}%` : "-");
+    const totals = kindTotals(regions);
+    let h = `<div class="rrow"><span class="k">unexplained</span>${plural(regions.length, "region")}` +
+      (u && (typeof u.missing_frac === "number" || typeof u.extra_frac === "number") ? `<span class="k">missing ${fr(u.missing_frac)}, extra ${fr(u.extra_frac)}</span>` : "") + "</div>";
+    h += `<div class="kinds" id="unexplained-kinds">` + totals.map((t) => `<span data-kind="${t.kind}" title="${esc(REGION_KINDS[t.kind].hint)}">` +
+      `<i class="sw kind kind-${t.kind}"></i>${esc(t.label)} ${t.frac ? fr(t.frac) : plural(t.n, "region")}</span>`).join("") + "</div>";
+    h += `<ul class="rlist" id="unexplained-list">` + regions.map((r) => `<li data-kind="${r.kind}" title="${esc(r.hint)}">` +
+      `<i class="sw kind kind-${r.kind}"></i><b>${esc(r.label)}</b>` + (r.sign ? ` <span class="sign">${r.sign}</span>` : "") +
+      (r.min && r.max ? ` ${fmtBox(r)}` : "") + (r.volume !== null ? `, ${fmtNum(r.volume, 1)} mm³` : "") +
+      (r.frac !== null ? ` (${fr(r.frac)})` : "") + "</li>").join("") + "</ul>";
+    rows.push(h);
+  } else if (u && Array.isArray(u.boxes)) {
     const fr = (x) => (typeof x === "number" ? `${(100 * x).toFixed(1)}%` : "-");
     let h = `<div class="rrow"><span class="k">unexplained</span>${plural(u.boxes.length, "region")}` +
       `<span class="k">missing ${fr(u.missing_frac)}, extra ${fr(u.extra_frac)}</span></div>`;
@@ -719,6 +765,8 @@ function paramRows(editable) {
   return pt.table.params.map((p) => {
     const n = (pt.driven.get(p.name) || []).length;
     const badge = p.shared || n > 1 ? `<span class="tag drives" title="operations ${(pt.driven.get(p.name) || []).map((i) => i + 1).join(", ")}">drives ${plural(n, "feature")}</span>` : "";
+    const unlink = editable && app.features.unlink && p.shared && n > 1
+      ? `<button class="unlink" type="button" data-unlink="${esc(p.name)}" title="give each of the ${n} features its own parameter">unlink</button>` : "";
     const v = pt.values[p.name];
     let ctl;
     if (editable) {
@@ -728,7 +776,7 @@ function paramRows(editable) {
     } else ctl = `<span class="pv">${esc(fmtNum(v, 4))}</span>`;
     const lim = typeof p.min === "number" && typeof p.max === "number" ? `${fmtNum(p.min, 2)} to ${fmtNum(p.max, 2)} ${p.unit || ""}` : "";
     return `<div class="prow" data-name="${esc(p.name)}" title="${esc(p.name)}${lim ? `: ${esc(lim)}` : ""}">` +
-      `<div class="pl"><span class="plabel">${esc(p.label || p.name)}</span>${badge}</div>` +
+      `<div class="pl"><span class="plabel">${esc(p.label || p.name)}</span>${badge}${unlink}</div>` +
       `<div class="pc">${ctl}<span class="unit">${esc(p.unit || "")}</span></div></div>`;
   }).join("");
 }
@@ -808,11 +856,52 @@ function wireParams(el) {
     row.addEventListener("mouseenter", () => setHighlight(name));
     row.addEventListener("mouseleave", () => setHighlight(null));
   }
+  for (const b of el.querySelectorAll("button[data-unlink]")) b.addEventListener("click", () => unlinkParam(b.dataset.unlink, b));
   $("param-reset").addEventListener("click", resetParams);
   $("ghost-toggle").addEventListener("change", (e) => { app.ghost = !!e.target.checked; rerender(); });
 }
 
 function rerender() { app.shownKey = ""; show(app.idx, app.phase, true); }
+
+// Split a shared parameter into one per feature (cadflash.track_a.params.unlink, on the server).
+// The values stay as they are, edited or not, so the part does not change; each new parameter
+// can then be edited on its own.
+async function unlinkParam(name, btn) {
+  const pt = app.pt;
+  if (!pt) return;
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch("/api/unlink", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ params: pt.table, name }) });
+    const body = await r.json();
+    if (app.pt !== pt) return;
+    if (!r.ok) { setStatus(esc(body.error || `unlink failed: server error ${r.status}`), true); return; }
+    const t = paramTable({ params: body.params });
+    if (!t) { setStatus("unlink failed: the server sent no table", true); return; }
+    const values = {}, recovered = {};
+    for (const q of t.params) {
+      const from = q.name in pt.values ? q.name : name;
+      values[q.name] = pt.values[from];
+      recovered[q.name] = pt.recovered[from];
+    }
+    const keep = { preview: pt.preview, last: pt.last, count: pt.count, times: pt.times, parts: pt.parts, checks: pt.checks, errors: pt.errors };
+    initParams(t, pt.source);
+    Object.assign(app.pt, keep, { values, recovered, unlinked: (pt.unlinked || 0) + 1 });
+    if (app.highlight === name) app.highlight = null;
+    setupProgram();
+    for (const row of $("params-panel").querySelectorAll(".prow")) {
+      const v = app.pt.values[row.dataset.name];
+      row.classList.toggle("dirty", v !== app.pt.recovered[row.dataset.name]);
+    }
+    const made = (body.names || []).length;
+    if (app.pt.last) renderStatus();
+    toast(`${name} unlinked into ${plural(made || t.params.length - pt.table.params.length + 1, "parameter")}`);
+  } catch (e) {
+    if (app.pt === pt) setStatus(esc(String(e)), true);
+  } finally {
+    if (btn && btn.isConnected) btn.disabled = false;
+  }
+}
 
 function setHighlight(name) {
   if (app.highlight === name) return;
@@ -1199,7 +1288,7 @@ const hook = {
     const pt = app.pt;
     if (!pt) return null;
     return { source: pt.source, names: pt.table.params.map((p) => p.name), values: { ...pt.values }, recovered: { ...pt.recovered },
-      previews: pt.count, checks: pt.checks, errors: pt.errors, last: pt.last, roundTrips: pt.times.slice(), parts: pt.parts.slice(), editable: !!document.querySelector("#params-panel:not(.ro)") };
+      previews: pt.count, checks: pt.checks, errors: pt.errors, last: pt.last, unlinked: pt.unlinked || 0, roundTrips: pt.times.slice(), parts: pt.parts.slice(), editable: !!document.querySelector("#params-panel:not(.ro)") };
   },
   get lastExport() { return app.lastExport || null; },
   info() {

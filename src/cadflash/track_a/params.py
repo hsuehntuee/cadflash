@@ -168,6 +168,20 @@ def table_values(table: dict) -> dict:
     return {p["name"]: float(p["value"]) for p in table.get("params") or []}
 
 
+def _combine(*parts) -> list:
+    """Sum of ``(scale, terms)`` pairs as one list of terms (like terms added, zeros dropped)."""
+    acc: dict = {}
+    order = []
+    for scale, terms in parts:
+        for t in terms or []:
+            k = (t[0],) + tuple(t[2:])
+            if k not in acc:
+                acc[k] = 0.0
+                order.append(k)
+            acc[k] += float(scale) * float(t[1])
+    return [[k[0], acc[k]] + list(k[1:]) for k in order if abs(acc[k]) > 1e-15]
+
+
 # ====================================================================== the builder
 
 class _Builder:
@@ -180,6 +194,7 @@ class _Builder:
         self.faces: dict[int, list] = {0: [], 1: [], 2: []}  # axis -> [(value, terms)]
         self.used: set = set()
         self.shared_depth: dict = {}
+        self.axis_of: dict[str, int] = {}  # position parameter -> world axis (for sharing equal positions)
 
     # -------------------------------------------------------- params
     def param(self, base: str, value: float, kind: str, lo: float, hi: float, label: str, shared=False) -> str:
@@ -399,6 +414,7 @@ def build_param_table(program, annotations: dict | None = None) -> dict:
                 hi = min(float(pr["w"]), float(pr["h"])) / 2
             name = b.param(f"{feat}_corner_r", r, "radius", 0.0, hi, f"{feat}: corner radius")
             b.ref(i, ["r"], r, [[name, 1.0]])
+    _share_equal(b, plan)
     groups = []
     for g in plan["groups"]:
         if g["params"]:
@@ -410,6 +426,62 @@ def build_param_table(program, annotations: dict | None = None) -> dict:
                            "values": _plain(g.get("values") or {})})
     return {"version": TABLE_VERSION, "params": list(b.params.values()), "refs": b.refs, "groups": groups,
             "features": {str(k): v for k, v in sorted(names.items())}}
+
+
+SHARE_KINDS = ("length", "depth", "diameter", "radius", "position")
+
+
+def _share_equal(b: _Builder, plan: dict) -> None:
+    """Equal dimensions are one parameter: parameters of one kind with exactly the same value (and,
+    for positions, along the same world axis) are merged into the first of them, which becomes
+    shared; its limits are those all of them allow. Applying the table still reproduces every number
+    (the values are equal, so every reference keeps its constant)."""
+    groups: dict = {}
+    for name, p in b.params.items():
+        if p["kind"] not in SHARE_KINDS:
+            continue
+        if p["kind"] == "position":
+            if name not in b.axis_of:
+                continue
+            key = (p["kind"], b.axis_of[name], float(p["value"]))
+        else:
+            if float(p["value"]) <= 0:
+                continue
+            key = (p["kind"], None, float(p["value"]))
+        groups.setdefault(key, []).append(name)
+    rename: dict = {}
+    for names in groups.values():
+        if len(names) < 2:
+            continue
+        keep = b.params[names[0]]
+        lo, hi = float(keep["min"]), float(keep["max"])
+        merged = [names[0]]
+        for n in names[1:]:
+            q = b.params[n]
+            nlo, nhi = max(lo, float(q["min"])), min(hi, float(q["max"]))
+            if nlo <= float(keep["value"]) <= nhi:
+                lo, hi = nlo, nhi
+                merged.append(n)
+        if len(merged) < 2:
+            continue
+        keep["min"], keep["max"] = lo, hi
+        keep["shared"] = True
+        keep["label"] = f"{keep['label']} (shared by {len(merged)})"
+        for n in merged[1:]:
+            rename[n] = names[0]
+    if not rename:
+        return
+    for n in rename:
+        del b.params[n]
+    for r in b.refs:
+        r["terms"] = _combine((1.0, [[rename.get(t[0], t[0])] + list(t[1:]) for t in r["terms"]]))
+    for g in plan["groups"]:
+        seen: list = []
+        for n in g["params"]:
+            n = rename.get(n, n)
+            if n not in seen:
+                seen.append(n)
+        g["params"] = seen
 
 
 def _plain(x):
@@ -467,16 +539,10 @@ def _feature(b: _Builder, i: int, a: Action, feat: str, is_first: bool, plan: di
             name = b.param(f"{feat}_d", d, "diameter", lo, hi, f"{noun}: diameter")
         b.ref(i, path, r, [[name, 0.5]])
 
-    # ---------------------------------------------------- rect sizes, corner, angle
+    # ---------------------------------------------------- rect sizes and positions, corner, angle
+    done: set = set()  # coordinates whose position is already set
     if prof is not None and prof["type"] == "rect":
-        for key, ax in (("w", ua), ("h", va)):
-            v = float(prof[key])
-            upper = float(box[1][ax] - box[0][ax]) if (is_cut and box is not None) else None
-            lo, hi = _size_limits(v, upper)
-            if is_first and not float(prof.get("rot", 0.0) or 0.0):
-                lo = max(lo, _contain_lower(b, i, ax, None, cx if key == "w" else cy, None))
-            name = b.param(f"{feat}_size_{L[ax]}", v, "length", lo, hi, f"{feat}: size along {L[ax]}")
-            b.ref(i, ["profile", key], v, [[name, 1.0]])
+        done = _rect(b, i, a, prof, feat, is_first, is_cut, ua, va, plan)
         if float(prof.get("corner_r", 0.0) or 0.0) > 0:
             v = float(prof["corner_r"])
             name = b.param(f"{feat}_corner_r", v, "radius", 0.0, min(float(prof["w"]), float(prof["h"])) / 2,
@@ -527,6 +593,8 @@ def _feature(b: _Builder, i: int, a: Action, feat: str, is_first: bool, plan: di
         b.ref(i, cy_path, cy, tv)
         return
     for crd, (path, val, ax) in enumerate(((cx_path, cx, ua), (cy_path, cy, va))):
+        if crd in done:
+            continue
         mp = plan["pos"].get((crd, i))
         if mp is not None:
             _, gid, coef, c = mp
@@ -548,7 +616,66 @@ def _feature(b: _Builder, i: int, a: Action, feat: str, is_first: bool, plan: di
         else:
             lo, hi = _pos_limits(b, ax, val, _half_width(a, crd) if is_cut else 0.0)
             name = b.param(f"{feat}_{L[ax]}", val, "position", lo, hi, f"{noun}: position {L[ax]}")
+            b.axis_of[name] = ax
             b.ref(i, path, val, [[name, 1.0]])
+
+
+def _rect(b: _Builder, i: int, a: Action, prof: dict, feat: str, is_first: bool, is_cut: bool, ua: int, va: int,
+          plan: dict) -> set:
+    """Sizes (and, where it can, positions) of a rect profile; returns the coordinates (0 = u, 1 = v)
+    whose position it set. An edge that lies on a face of an earlier feature follows that face: a
+    rect between two such faces has no parameter of its own along that axis, one with one edge on a
+    face keeps its size and hangs from the face (decision 0027: faces that coincide follow)."""
+    box = b.box
+    L = _AXES
+    rot = float(prof.get("rot", 0.0) or 0.0)
+    done: set = set()
+    faces = []
+    axes = (("w", ua, ["profile", "cx"], "cx"), ("h", va, ["profile", "cy"], "cy"))
+    for crd, (key, ax, path, cname) in enumerate(axes):
+        v = float(prof[key])
+        c = float(prof.get(cname, 0.0))
+        upper = float(box[1][ax] - box[0][ax]) if (is_cut and box is not None) else None
+        lo, hi = _size_limits(v, upper)
+        if is_first and not rot:
+            lo = max(lo, _contain_lower(b, i, ax, None, c, None))
+
+        def size_param():
+            name = b.param(f"{feat}_size_{L[ax]}", v, "length", lo, hi, f"{feat}: size along {L[ax]}")
+            b.ref(i, ["profile", key], v, [[name, 1.0]])
+            return [[name, 1.0]]
+
+        patterned = plan["pos"].get(i) is not None or (crd, i) in plan["pos"] or (crd, i) in plan["pair"]
+        if rot or patterned:
+            size_param()
+            continue
+        if is_first:
+            st, pt = size_param(), []  # the first addition fixes the frame: its position stays literal
+        else:
+            f_lo, f_hi = b.face(ax, c - v / 2), b.face(ax, c + v / 2)
+            if f_lo is not None and f_hi is not None and f_hi[0] > f_lo[0]:
+                st = _combine((1.0, f_hi[1]), (-1.0, f_lo[1]))
+                pt = _combine((0.5, f_lo[1]), (0.5, f_hi[1]))
+                b.ref_if(i, ["profile", key], v, st)
+            elif f_lo is not None:
+                st = size_param()
+                pt = _combine((1.0, f_lo[1]), (0.5, st))
+            elif f_hi is not None:
+                st = size_param()
+                pt = _combine((1.0, f_hi[1]), (-0.5, st))
+            else:
+                st = size_param()
+                plo, phi = _pos_limits(b, ax, c, v / 2 if is_cut else 0.0)
+                name = b.param(f"{feat}_{L[ax]}", c, "position", plo, phi, f"{feat}: position {L[ax]}")
+                b.axis_of[name] = ax
+                pt = [[name, 1.0]]
+            b.ref_if(i, path, c, pt)
+        done.add(crd)
+        faces.append((ax, c - v / 2, _combine((1.0, pt), (-0.5, st))))
+        faces.append((ax, c + v / 2, _combine((1.0, pt), (0.5, st))))
+    for ax, val, terms in faces:  # the sides are faces (shorter ones on a rounded rect)
+        b.add_face(ax, val, terms)
+    return done
 
 
 def _contain_lower(b: _Builder, i: int, ax: int, ax2, c: float, c2, circle: bool = False) -> float:
@@ -646,6 +773,7 @@ def _normal(b: _Builder, i: int, a: Action, feat: str, is_first: bool, is_cut: b
             if not is_first and f0 is None:
                 lo, hi = _pos_limits(b, na, z0, 0.0)
                 pz = b.param(f"{feat}_{L[na]}", z0, "position", lo - t, hi, f"{feat}: start {L[na]}")
+                b.axis_of[pz] = na
                 terms0 = [[pz, 1.0]]
             b.ref_if(i, ["z0"], z0, terms0)
             if f1 is not None and not is_first and f0 is not None:
@@ -666,43 +794,54 @@ def _normal(b: _Builder, i: int, a: Action, feat: str, is_first: bool, is_cut: b
         b.add_face(na, z0, terms0)
         b.add_face(na, z1, terms1)
         return
-    # cuts: through the part, or blind from the face they enter
+    # cuts: through the part, or blind from the face they enter; their faces (a pocket's floor) are
+    # faces later features can follow
     faces = b.faces[na]
     if not faces:
         lo, hi = _pos_limits(b, na, z0, 0.0)
         pz = b.param(f"{feat}_{L[na]}", z0, "position", lo - t, hi, f"{feat}: start {L[na]}")
+        b.axis_of[pz] = na
         b.ref(i, ["z0"], z0, [[pz, 1.0]])
         dn = _depth_param(b, i, feat, t, plan, None)
         b.ref(i, ["z1"], z1, [[pz, 1.0], [dn, 1.0]])
-        return
-    fmin = min(faces, key=lambda f: f[0])
-    fmax = max(faces, key=lambda f: f[0])
-    if z0 <= fmin[0] + 1e-9 and z1 >= fmax[0] - 1e-9:  # through: follow the outer faces
-        b.ref_if(i, ["z0"], z0, fmin[1])
-        b.ref_if(i, ["z1"], z1, fmax[1])
-        return
-    top = [f for f in faces if z0 < f[0] <= z1 + 1e-9]
-    bottom = [f for f in faces if z0 - 1e-9 <= f[0] < z1]
-    if top:
-        F = max(top, key=lambda f: f[0])
-        depth = F[0] - z0
-        room = F[0] - (box[0][na] if box is not None else F[0] - 4 * depth)
-        dn = _depth_param(b, i, feat, depth, plan, room)
-        b.ref_if(i, ["z1"], z1, F[1])
-        b.ref(i, ["z0"], z0, F[1] + [[dn, -1.0]])
-    elif bottom:
-        G = min(bottom, key=lambda f: f[0])
-        depth = z1 - G[0]
-        room = (box[1][na] if box is not None else G[0] + 4 * depth) - G[0]
-        dn = _depth_param(b, i, feat, depth, plan, room)
-        b.ref_if(i, ["z0"], z0, G[1])
-        b.ref(i, ["z1"], z1, G[1] + [[dn, 1.0]])
+        terms0, terms1 = [[pz, 1.0]], [[pz, 1.0], [dn, 1.0]]
     else:
-        lo, hi = _pos_limits(b, na, z0, 0.0)
-        pz = b.param(f"{feat}_{L[na]}", z0, "position", lo - t, hi, f"{feat}: start {L[na]}")
-        b.ref(i, ["z0"], z0, [[pz, 1.0]])
-        dn = _depth_param(b, i, feat, t, plan, None)
-        b.ref(i, ["z1"], z1, [[pz, 1.0], [dn, 1.0]])
+        fmin = min(faces, key=lambda f: f[0])
+        fmax = max(faces, key=lambda f: f[0])
+        top = [f for f in faces if z0 < f[0] <= z1 + 1e-9]
+        bottom = [f for f in faces if z0 - 1e-9 <= f[0] < z1]
+        if z0 <= fmin[0] + 1e-9 and z1 >= fmax[0] - 1e-9:  # through: follow the outer faces
+            b.ref_if(i, ["z0"], z0, fmin[1])
+            b.ref_if(i, ["z1"], z1, fmax[1])
+            return
+        if top:
+            F = max(top, key=lambda f: f[0])
+            depth = F[0] - z0
+            room = F[0] - (box[0][na] if box is not None else F[0] - 4 * depth)
+            dn = _depth_param(b, i, feat, depth, plan, room)
+            terms1 = F[1]
+            terms0 = _combine((1.0, F[1]), (-1.0, [[dn, 1.0]]))
+            b.ref_if(i, ["z1"], z1, terms1)
+            b.ref(i, ["z0"], z0, terms0)
+        elif bottom:
+            G = min(bottom, key=lambda f: f[0])
+            depth = z1 - G[0]
+            room = (box[1][na] if box is not None else G[0] + 4 * depth) - G[0]
+            dn = _depth_param(b, i, feat, depth, plan, room)
+            terms0 = G[1]
+            terms1 = _combine((1.0, G[1]), (1.0, [[dn, 1.0]]))
+            b.ref_if(i, ["z0"], z0, terms0)
+            b.ref(i, ["z1"], z1, terms1)
+        else:
+            lo, hi = _pos_limits(b, na, z0, 0.0)
+            pz = b.param(f"{feat}_{L[na]}", z0, "position", lo - t, hi, f"{feat}: start {L[na]}")
+            b.axis_of[pz] = na
+            b.ref(i, ["z0"], z0, [[pz, 1.0]])
+            dn = _depth_param(b, i, feat, t, plan, None)
+            terms0, terms1 = [[pz, 1.0]], [[pz, 1.0], [dn, 1.0]]
+            b.ref(i, ["z1"], z1, terms1)
+    b.add_face(na, z0, terms0)
+    b.add_face(na, z1, terms1)
 
 
 def _depth_param(b: _Builder, i: int, feat: str, depth: float, plan: dict, room) -> str:
@@ -720,23 +859,52 @@ def _depth_param(b: _Builder, i: int, feat: str, depth: float, plan: dict, room)
 
 
 def _polygon(b: _Builder, i: int, prof: dict, feat: str, ua: int, va: int, is_first: bool) -> None:
+    """Polygon coordinates by level: all points on one level share it. A level on a face of an
+    earlier feature follows that face (no parameter); the lowest level is a literal unless it does;
+    every other level that carries an edge parallel to the axis (a face of the polygon) is one
+    parameter, its offset from the lowest (when there are at most ``MAX_POLY_LEVELS`` of them, else
+    they stay literal); the ends of slanted edges stay literal. The faces of the polygon become faces
+    later features can follow."""
     pts = prof["points"]
+    n = len(pts)
     for c, ax in ((0, ua), (1, va)):
         levels = sorted({float(q[c]) for q in pts})
-        if len(levels) < 2 or len(levels) > MAX_POLY_LEVELS:
+        if len(levels) < 2:
             continue
+        on_face = {lev: b.face(ax, lev) for lev in levels}
+        # a level is a face of this polygon when an edge lies on it (parallel to the axis); the
+        # other coordinates are ends of slanted edges: they stay literal, a person draws a slanted
+        # outline by its corners on the faces, not by every vertex
+        flat = {lev for lev in levels
+                if any(float(pts[j][c]) == lev and float(pts[(j + 1) % n][c]) == lev for j in range(n))}
         base = levels[0]
+        base_terms = on_face[base][1] if on_face[base] is not None else []
+        free = [lev for lev in levels[1:] if on_face[lev] is None and lev in flat]
+        param_ok = len(free) <= MAX_POLY_LEVELS
+        terms_of: dict = {base: base_terms}
         for k, lev in enumerate(levels[1:], start=1):
+            if on_face[lev] is not None:
+                terms_of[lev] = on_face[lev][1]
+                continue
+            if not param_ok or lev not in flat:
+                terms_of[lev] = None
+                continue
             off = lev - base
             prev = levels[k - 1] - base
             nxt = levels[k + 1] - base if k + 1 < len(levels) else 4 * off
             lo = prev + 0.1 * (off - prev)
             hi = nxt - 0.1 * (nxt - off) if k + 1 < len(levels) else nxt
-            name = b.param(f"{feat}_{_AXES[ax]}{k}", off, "length", lo, hi,
+            name = b.param(f"{feat}_{_AXES[ax]}{free.index(lev) + 1}", off, "length", lo, hi,
                            f"{feat}: profile {_AXES[ax]} level {k} (from the lowest)")
-            for j, q in enumerate(pts):
-                if abs(float(q[c]) - lev) <= 1e-12:
-                    b.ref(i, ["profile", "points", j, c], float(q[c]), [[name, 1.0]])
+            terms_of[lev] = _combine((1.0, base_terms), (1.0, [[name, 1.0]]))
+        for j, q in enumerate(pts):
+            t = terms_of.get(float(q[c]))
+            if t:
+                b.ref(i, ["profile", "points", j, c], float(q[c]), t)
+        for lev in sorted(flat):  # faces: levels with an edge parallel to the axis
+            t = terms_of.get(lev)
+            if t is not None:
+                b.add_face(ax, lev, t)
 
 
 # ====================================================================== apply
