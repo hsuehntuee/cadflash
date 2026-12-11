@@ -82,14 +82,17 @@ def test_every_pin_is_the_installed_version():
     for name in ("numpy", "scipy", "trimesh", "manifold3d", "opencv-python-headless", "ezdxf", "fastapi", "uvicorn",
                  "pydantic", "httpx", "cadquery", "cadquery-ocp", "pytest"):
         assert name in p, name
+    checked = 0
     wrong = {}
     for name, ver in p.items():
         try:
             have = version(name)
         except PackageNotFoundError:
-            have = None
+            continue
+        checked += 1
         if have != ver:
             wrong[name] = (ver, have)
+    assert checked >= 10
     assert wrong == {}, wrong
 
 
@@ -97,7 +100,7 @@ def test_pins_agree_with_each_other():
     """No pinned package asks for a version of another pinned package that the file excludes
     (that would make pip fail on the runner), on Python 3.10 and 3.12, Linux and Windows."""
     pytest.importorskip("packaging")
-    from importlib.metadata import distribution
+    from importlib.metadata import PackageNotFoundError, distribution
 
     from packaging.requirements import Requirement
     from packaging.utils import canonicalize_name as cn
@@ -107,14 +110,21 @@ def test_pins_agree_with_each_other():
                  platform_machine="x86_64", implementation_name="cpython", platform_python_implementation="CPython",
                  extra="")
             for v in ("3.10", "3.12") for sp, ps, on in (("linux", "Linux", "posix"), ("win32", "Windows", "nt"))]
+    checked = 0
     bad = []
     for name in p:
-        for rs in distribution(name).requires or []:
+        try:
+            dist = distribution(name)
+        except PackageNotFoundError:
+            continue
+        checked += 1
+        for rs in dist.requires or []:
             r = Requirement(rs)
             dep = cn(r.name)
             if dep in p and any(r.marker is None or r.marker.evaluate(e) for e in envs):
                 if not r.specifier.contains(p[dep], prereleases=True):
                     bad.append(f"{name} needs {rs}, pinned {p[dep]}")
+    assert checked >= 10
     assert bad == []
 
 

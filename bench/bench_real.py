@@ -528,6 +528,13 @@ def reference_check(rows: list[dict], ref: dict, tol: float = 0.002) -> dict:
             "rows": checked}
 
 
+def _rel_posix(path: Path | str, start: Path = ROOT) -> str:
+    try:
+        return os.path.relpath(path, start).replace("\\", "/")
+    except ValueError:
+        return Path(path).resolve().as_posix()
+
+
 def reference_json_check(rows: list[dict], path: Path, tol: float = SELF_REPORT_TOL) -> dict:
     """Exact IoU per file against the rows of an earlier result JSON of this script."""
     prev = {r["name"]: r for r in (read_json(Path(path)).get("rows") or [])}
@@ -540,7 +547,7 @@ def reference_json_check(rows: list[dict], path: Path, tol: float = SELF_REPORT_
         checked.append({"name": r["name"], "ours": r["exact_iou"], "reference": x, "diff": round(d, 6)})
         if d > tol:
             bad.append(r["name"])
-    return {"file": os.path.relpath(path, ROOT).replace("\\", "/"), "tolerance": tol, "n": len(checked),
+    return {"file": _rel_posix(path, ROOT), "tolerance": tol, "n": len(checked),
             "within": len(checked) - len(bad), "outside": bad,
             "max_diff": max((c["diff"] for c in checked), default=None), "rows": checked}
 
@@ -773,7 +780,7 @@ def main(argv=None) -> int:
         ref_path = str(ROOT / "docs" / "plan-m2.md") if args.src else "none"
     if ref_path and ref_path.lower() != "none" and Path(ref_path).is_file():
         ref = reference_check(rows, parse_reference(Path(ref_path)))
-        print(f"reference ({os.path.relpath(ref_path, ROOT)}): {ref['within']}/{ref['n']} files within {ref['tolerance']} of the lead's exact "
+        print(f"reference ({_rel_posix(ref_path, ROOT)}): {ref['within']}/{ref['n']} files within {ref['tolerance']} of the lead's exact "
               f"IoU (max diff {_fmt(ref['max_diff'], '.4f')}); reference success {ref['reference_success']}/{ref['n']}"
               + (f"; outside: {ref['outside']}" if ref["outside"] else ""))
     ref_json = None
@@ -792,7 +799,7 @@ def main(argv=None) -> int:
             "machine": machine,
             "git_commit": git_commit(),
             "tag": tag,
-            "code": "repository src" if not args.src else os.path.relpath(src, ROOT).replace("\\", "/"),
+            "code": "repository src" if not args.src else _rel_posix(src, ROOT),
             "block_cadquery": bool(args.block_cadquery),
             "worker": {k: v for k, v in header.items() if k not in ("code_src", "pid")},
             "options": options,

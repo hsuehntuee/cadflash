@@ -136,7 +136,11 @@ def test_score_run_rotates_the_input_into_the_output_frame(br, tmp_path):
     assert row["iou_method"] == "exact"
     assert row["self_iou"] == pytest.approx(0.95) and row["self_iou_source"] == "metrics.iou"
     assert row["self_report_error"] == pytest.approx(0.05, abs=1e-6)
-    assert row["n_ops"] == 2 and row["surface_dist_mm"] == pytest.approx(0.0, abs=1e-6)
+    assert row["n_ops"] == 2
+    if importlib.util.find_spec("rtree") is not None:
+        assert row["surface_dist_mm"] == pytest.approx(0.0, abs=1e-6)
+    else:
+        assert row["surface_dist_mm"] is None
     assert row["clean"] is True and row["cleanliness"]["n_ops"] == 2 and row["cleanliness"]["dirt"] == 0
     assert row["step_ms"] == 1200.0 and row["summary_status"] == "converged"
     # without the frame the same files score lower: the rotation is really used

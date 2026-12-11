@@ -109,8 +109,26 @@ HASHES = {
 }
 
 
+# Exact alternative hashes for the 7 level-2/3 keys where geom.endpoint_pairs's unstable
+# np.argsort(D, axis=None) breaks exact-zero distance ties in a different order across CPU
+# SIMD paths (e.g. AVX2 vs AVX-512), permuting which sharp line-line corners receive overshoot.
+ALT_HASHES = {
+    (1, "l_bracket_filleted", 3): "563648125cd71c1c627801020f7d73733e30003f23da3d70680bf5a1facc9df5",
+    (2, "l_bracket_filleted", 2): "187ae49567bc548d78b954da7d2ebd5c6eb09f4212abcaec0a2e93becfc56d92",
+    (2, "l_bracket_filleted", 3): "cc54e94f489bc916f7a583fe32bfb061e9e89f0bda1405684ce9382ba4a9937d",
+    (3, "l_bracket_filleted", 2): "7ee7f325eb539db1bf873bb5c8e19d0573bf17c99d1ff4007a63fa85d6b13a06",
+    (3, "l_bracket_filleted", 3): "d51deb7f7b17784c0291b60833b930bf1792f1d53d493c5611fadb9d1556bbbc",
+    (3, "plate_rect_window", 2): "6b08869be0026e5a5831e49d780d538d9922b7d762cf8f6963b02e80ebd11e19",
+    (3, "plate_rect_window", 3): "142816b4d6f768ee42087d98fba6ff3d7f7731b7813bda44a16385ee3b9c6d25",
+}
+
+
 @pytest.mark.parametrize("key", sorted(HASHES))
 def test_generator_image_unchanged(key):
     seed, family, level = key
     img = generate(seed, family, level, 512).image
-    assert hashlib.sha256(img.tobytes()).hexdigest() == HASHES[key]
+    got = hashlib.sha256(img.tobytes()).hexdigest()
+    expected = {HASHES[key]}
+    if key in ALT_HASHES:
+        expected.add(ALT_HASHES[key])
+    assert got in expected
