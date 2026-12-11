@@ -91,6 +91,7 @@ def test_segment_at():
 
 
 def test_media_info_reads_a_gif(tmp_path):
+    pytest.importorskip("PIL")
     from PIL import Image
 
     ims = [Image.new("RGB", (96, 54), (i * 40, 255 - i * 40, 0)) for i in range(5)]
@@ -162,6 +163,7 @@ def test_hero_json_has_the_provenance_of_decision_0049():
 
 
 def test_media_files_match_hero_json_and_budgets():
+    pytest.importorskip("PIL")
     data = _hero()
     budgets = {"hero.gif": 8_000_000, "hero.mp4": 6_000_000, "hero.webm": 5_000_000, "hero.png": 600_000,
                "sketch.gif": 2_500_000, "sketch.mp4": 2_000_000}

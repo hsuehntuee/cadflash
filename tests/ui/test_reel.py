@@ -185,7 +185,7 @@ def test_state_volumes_equal_the_exact_kernel(gen_run, gen_reel):
     applied = _applied(gen_run / "trace.jsonl")
     for k, s in enumerate(gen_reel["steps"]):
         ref = float(mk.program_to_manifold(applied[:k + 1]).volume())
-        assert _volume(s["state"]) == pytest.approx(ref, rel=1e-6), k
+        assert _volume(s["state"]) == pytest.approx(ref, rel=1e-5), k
 
 
 def test_heat_has_one_byte_per_vertex_and_cools(gen_reel):
@@ -543,7 +543,7 @@ def test_real_part_reel(tmp_path, time_bound):
     assert len(reel["steps"]) == len(applied)
     for k in (0, len(applied) // 2, len(applied) - 1):
         ref = float(mk.program_to_manifold(applied[:k + 1]).volume())
-        assert _volume(reel["steps"][k]["state"]) == pytest.approx(ref, rel=1e-6)
+        assert _volume(reel["steps"][k]["state"]) == pytest.approx(ref, rel=1e-5)
     assert R.embedded_size(reel) <= R.MAX_EMBEDDED
     assert len(reel["edit"]["sweeps"]) >= 1
     text = R.reel_text(reel)

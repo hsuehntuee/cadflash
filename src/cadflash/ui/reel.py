@@ -913,7 +913,6 @@ def _build_mesh(run: Path, events: list[dict], opts: dict) -> dict:
 
     # steps
     by = _group_steps(events)
-    scans = [e for e in events if e["type"] == "observe.scan"]
     # The loop clock starts at run.start. Events are written when a step has decided, so the
     # time of a step's verify event is the loop time at which that step was done, and a step
     # starts where the one before it ended (step 0 at 0: its observation and decision are in it).
