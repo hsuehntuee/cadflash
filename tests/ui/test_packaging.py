@@ -78,9 +78,9 @@ def test_wheel_ships_the_viewer():
 
 
 @pytest.mark.parametrize("rel", ["src/cadflash/ui", "examples", ".github", "tests/ui", "tools/record_demo.py",
-                                 "tools/measure_viewer.py", "docs/results/m2-F-viewer.md", "tools/lint_local.py",
+                                 "tools/measure_viewer.py", "tools/lint_local.py",
                                  "constraints", "tests/conftest.py", "tests/slow_tests.txt", "pyproject.toml",
-                                 "docs/results/m3-F-release.md"])
+                                 "README.md"])
 def test_no_home_directory_paths_in_package_f_files(rel):
     p = ROOT / rel
     files = [p] if p.is_file() else [f for f in p.rglob("*") if f.is_file() and "__pycache__" not in f.parts]

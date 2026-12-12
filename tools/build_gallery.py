@@ -8,8 +8,7 @@ committed), builds one reel per run, and writes:
 - ``docs/gallery/index.html``: the showcase page with every reel embedded and a part picker;
   opens from ``file://``, references nothing outside itself;
 - ``docs/gallery/gallery.json``: inputs, commands, numbers and sizes per reel, so the page can be
-  rebuilt and checked;
-- ``docs/gallery/README.md``: how it was built and the credits.
+  rebuilt and checked.
 
 Real files are read in place from the benchmark folder (``CADFLASH_REAL_STL`` or
 ``../cadflash-data/real_stl``, with its ``MANIFEST.csv``). Only CC0, public-domain and CC BY files
@@ -191,24 +190,22 @@ def build(reuse: bool) -> dict:
 
     date = _dt.date.today().isoformat()
     machine = f"{cpu_name()}, {platform.system()} {platform.release()}"
-    n_approx = sum(1 for r in rows if r.get("status") == "approximate")
     about = {
-        "heading": "cadflash gallery: recorded runs",
+        "heading": "cadflash demos",
         "lines": [
-            f"Recorded runs of cadflash {__version__} on {date}, on a laptop CPU ({machine}). Each part is one run "
-            "of the command listed in gallery.json next to this file, unedited.",
-            "Every frame is computed from that run's trace. Playback is slowed; the clock on screen is the run's "
-            "own, and the bottom line says how much slower it is shown.",
-            "Edits are recorded stops: each stop was rebuilt by the exact kernel when the gallery was built, and "
-            "the time shown is the time it took then. With the local server (cadflash ui RUN/trace.jsonl, then "
-            "/showcase) the edit is live.",
-            "Benchmark (M4, 2026-12-12): 28 of 40 real Thingi10K files reach exact IoU 0.97; the others come back "
-            f"approximate. {n_approx} part here ends approximate and is shown as such.",
-            "Credits: every real part shows its author and licence on screen; the list is in gallery.json and in "
-            "the repository's NOTICE file, section 4.",
+            "Drag to orbit. Scrub the timeline to inspect a step.",
+            "Run cadflash ui locally to edit your own parts."
         ],
-        "links": [{"text": "Run details and credits", "href": "gallery.json"},
-                  {"text": "M4 report (benchmark)", "href": "../../README.md#measured-numbers-m4"}],
+        "links": [
+            {
+                "text": "Run details and credits",
+                "href": "gallery.json"
+            },
+            {
+                "text": "Install cadflash",
+                "href": "../../README.md#install"
+            }
+        ]
     }
     OUT.mkdir(parents=True, exist_ok=True)
     size = write_showcase_html(reels, OUT / "index.html", title="cadflash gallery", about=about)
@@ -221,51 +218,7 @@ def build(reuse: bool) -> dict:
             "page_bytes": size, "reels": rows}
     (OUT / "gallery.json").write_text(json.dumps(meta, indent=1, ensure_ascii=False) + "\n", encoding="utf-8",
                                       newline="\n")
-    (OUT / "README.md").write_text(readme(meta), encoding="utf-8", newline="\n")
     return meta
-
-
-def _fmt_ms(x) -> str:
-    return f"{x:,.0f} ms" if isinstance(x, (int, float)) else "-"
-
-
-def readme(meta: dict) -> str:
-    lines = [
-        "# cadflash replay gallery",
-        "",
-        "`index.html` is one self-contained page: open it in a browser after cloning (it works from `file://`,",
-        "no server, nothing loaded from the network). Pick a part at the bottom, play, scrub the timeline,",
-        "drag on the view to orbit. Every frame is computed from the run's trace; the clock on screen is the",
-        "run's own and the bottom line says how much slower it is shown. Edits are recorded stops (each rebuilt",
-        "by the exact kernel when the page was built); `cadflash ui RUN/trace.jsonl`, then `/showcase`, makes",
-        "the edit live.",
-        "",
-        f"Built with `python tools/build_gallery.py` from cadflash {meta['cadflash']}"
-        + (f" (commit {meta['commit']})" if meta.get("commit") else "")
-        + f" on {meta['date']}, {meta['machine']}. One run per part, unedited. Numbers per reel are in",
-        "`gallery.json`. Benchmark context: 28 of 40 real Thingi10K files reach exact IoU 0.97 in the M4 run",
-        "(`README.md#measured-numbers-m4`); two runs of the same file give the same feature list.",
-        "",
-        "| # | Part | Command | Status | Exact IoU | Ops | Loop |",
-        "|---|---|---|---|---|---|---|",
-    ]
-    for i, r in enumerate(meta["reels"], 1):
-        iou = f"{r['exact_iou']:.4f}" if isinstance(r.get("exact_iou"), (int, float)) else (
-            f"coverage {r['coverage']:.3f}" if isinstance(r.get("coverage"), (int, float)) else "-")
-        ops = str(r.get("ops", "-")) if r["kind"] != "sketch" else f"{r.get('steps', '-')} steps"
-        lines.append(f"| {i} | {r['title']} | `{r['command'].split(' (mesh from')[0]}` | {r['status']} | {iou} | "
-                     f"{ops} | {_fmt_ms(r.get('loop_ms'))} |")
-    lines += ["", "## Credits", "",
-              "The real parts are files of Thingi10K (Q. Zhou and A. Jacobson, 2016) from Thingiverse, embedded in",
-              "the page as re-encoded, re-oriented display meshes. Each keeps its licence; no CC BY-SA file is",
-              "embedded. The same list is in `NOTICE`, section 4.", ""]
-    for r in meta["reels"]:
-        if r["kind"] == "real":
-            lines.append(f"- {r['title']}: \"{r['source_name']}\" by {r['author']}, {r['license']}, {r['url']} "
-                         f"(Thingi10K file `{r['file']}`)")
-    lines += ["", "The generated parts and sketches are made by cadflash's own generators; they carry no third-party",
-              "rights.", ""]
-    return "\n".join(lines)
 
 
 def main(argv=None) -> int:
@@ -273,7 +226,7 @@ def main(argv=None) -> int:
     ap.add_argument("--reuse", action="store_true", help="reuse run folders under cadflash_out/gallery/")
     args = ap.parse_args(argv)
     meta = build(args.reuse)
-    log(f"wrote docs/gallery/index.html ({meta['page_bytes']:,} bytes), gallery.json, README.md; "
+    log(f"wrote docs/gallery/index.html ({meta['page_bytes']:,} bytes), gallery.json; "
         "now run python bench/make_notice.py")
     return 0
 

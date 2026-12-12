@@ -38,8 +38,7 @@ def test_gallery_page_references_nothing_outside_itself():
     assert [u for u in URL.findall(page) if not u.startswith("http://www.w3.org/2000/svg")] == []
     assert not DRIVE_PATH.search(page)
     assert not re.search(r'(src|href)="/', page)  # no root-absolute path
-    for f in ("gallery.json", "README.md"):
-        assert not DRIVE_PATH.search((GALLERY / f).read_text(encoding="utf-8")), f
+    assert not DRIVE_PATH.search(META.read_text(encoding="utf-8"))
 
 
 def test_gallery_contents_follow_decision_0051():
@@ -61,9 +60,7 @@ def test_notice_section_4_lists_every_embedded_file():
     sec = notice.split("4. Replay gallery", 1)[1]
     for r in (x for x in meta["reels"] if x["kind"] == "real"):
         assert r["file"] in sec and r["url"] in sec and r["author"] in sec, r["file"]
-    readme = (GALLERY / "README.md").read_text(encoding="utf-8")
-    for r in (x for x in meta["reels"] if x["kind"] == "real"):
-        assert r["author"] in readme and r["url"] in readme
+    assert '"href":"gallery.json"' in INDEX.read_text(encoding="utf-8")
 
 
 def test_make_notice_writes_section_4_from_gallery_json():

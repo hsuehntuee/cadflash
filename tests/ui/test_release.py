@@ -74,6 +74,7 @@ def test_requirements_track_b_has_the_same_bounds():
 
 # ---------------------------------------------------------------- constraints/tested.txt
 
+@pytest.mark.pinned
 def test_every_pin_is_the_installed_version():
     from importlib.metadata import PackageNotFoundError, version
 
@@ -96,6 +97,7 @@ def test_every_pin_is_the_installed_version():
     assert wrong == {}, wrong
 
 
+@pytest.mark.pinned
 def test_pins_agree_with_each_other():
     """No pinned package asks for a version of another pinned package that the file excludes
     (that would make pip fail on the runner), on Python 3.10 and 3.12, Linux and Windows."""
@@ -162,7 +164,8 @@ def test_workflow_installs_tested_versions_and_runs_everything():
         assert installs and all("-c constraints/tested.txt" in line for line in installs), (job, installs)
     assert '-m "slow or not slow"' in runs("test") and '-m "cad or scad"' in runs("cad")
     assert jobs["latest"]["continue-on-error"] is True and "constraints" not in runs("latest")
-    assert '-m "slow or not slow"' in runs("latest")
+    assert 'python -m pip check' in runs("latest")
+    assert '-m "not pinned"' in runs("latest")  # includes slow tests
     assert "ruff==0.17.6" in runs("lint") and "ruff check src" in runs("lint")
     assert "tools/lint_local.py --syntax-only src tests bench tools" in runs("lint")
     assert "git grep -nIE" in runs("lint")
@@ -208,7 +211,7 @@ BAD = textwrap.dedent('''\
 def test_lint_local_finds_what_ruff_would(lint):
     got = {(f.code, f.line) for f in lint.lint_source(BAD, "bad.py")}
     assert ("F401", 2) in got and ("F401", 3) in got  # os, sys
-    assert not any(c == "F401" and ln in (4, 5, 7) for c, ln in got)  # noqa, `as` re-export, __all__ / used
+    assert not any(c == "F401" and ln in (4, 5, 7) for c, ln in got)  # suppressed import, re-export, __all__ / used
     assert ("F401", 6) in got  # TYPE_CHECKING unused; List is used in a string annotation
     assert len([1 for c, ln in got if c == "F401" and ln == 6]) == 1
     f841 = sorted(ln for c, ln in got if c == "F841")

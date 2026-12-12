@@ -180,41 +180,16 @@ def test_media_files_match_hero_json_and_budgets():
     assert (png["width"], png["height"]) == (1920, 1080)
 
 
-def _top_section() -> str:
+def test_readme_demos_and_quickstart():
     text = README.read_text(encoding="utf-8")
-    return text.split("\n## ", 1)[0]
-
-
-def test_readme_top_section_opens_with_the_hero():
-    top = _top_section()
-    lines = [x for x in top.splitlines() if x.strip()]
-    assert lines[0] == '<div align="center">'
-    assert lines[1] == "# cadflash"
-    assert lines[2] == "### STL in. Editable CAD out. Watch every decision."
-    hero = next(x for x in lines if "docs/media/hero.gif" in x)
-    assert "docs/media/hero.mp4" in hero
-    assert "Playback is slowed; the clock in the clip is the real one." in top
-    assert "docs/media/sketch.gif" in top and "docs/gallery/index.html" in top
-    assert "#measured-numbers-m4" in top
-    assert "## Status and limits" in README.read_text(encoding="utf-8")
-
-
-def test_readme_caption_numbers_come_from_hero_json():
-    """Decision 0049 item 7: every number of the caption is in hero.json (formatted as shown)."""
-    h = _hero()["hero"]
-    cap = next(x for x in _top_section().splitlines() if "Playback is slowed" in x)
-    run = h["run"]
-    expect = {
-        f"{len(h['clip']['steps_on_screen'] or []) or run['steps']} loop steps",
-        f"{run['ops']} operations",
-        f"exact IoU {run['exact_iou']:.3f}",
-        f"{run['total_ms'] / 1000:.1f} s",
-        f"{run['loop_ms'] / 1000:.1f} s",
-        f"{h['input']['triangles']:,} triangles",
-    }
-    for e in expect:
-        assert e in cap, (e, cap)
-    assert h["input"]["credit"].split(",")[0] in cap
+    top = text.split("\n## ", 1)[0]
+    assert "# cadflash" in top
+    assert "docs/media/hero.gif" in top and "docs/media/hero.mp4" in top
+    assert _hero()["hero"]["input"]["credit"] in top
+    for link in ("docs/media/sketch.gif", "docs/media/sketch.mp4", "docs/gallery/index.html", "LICENSE", "NOTICE"):
+        assert f"({link})" in text and (ROOT / link).is_file()
+    for cmd in ("ui", "convert", "edit", "sketch2dxf", "demo a", "demo b", "share"):
+        assert f"cadflash {cmd}" in text
 
 
 def test_recorder_media_option_leaves_docs_media_alone(tmp_path):

@@ -124,8 +124,10 @@ jobs:
           python -m pip install -e ".[dev,mesh,sketch,cad]" httpx
       - name: Installed versions
         run: python -m pip freeze
-      - name: Tests, everything
-        run: python -m pytest -q -m "slow or not slow"
+      - name: Check resolved dependencies
+        run: python -m pip check
+      - name: Run all tests except installed-version pin checks
+        run: python -m pytest -q -m "not pinned"
 
   lint:
     runs-on: ubuntu-latest

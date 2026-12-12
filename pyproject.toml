@@ -54,6 +54,7 @@ pythonpath = ["src"]
 # tests/conftest.py); `pytest -q -m "slow or not slow"` runs everything (CI does)
 addopts = '-ra --import-mode=importlib -m "not slow"'
 markers = [
+  "pinned: compares installed packages with constraints/tested.txt",
   "cad: needs CadQuery (STEP export and model.py execution)",
   "scad: needs the OpenSCAD binary (CADFLASH_OPENSCAD, PATH or a standard install location)",
   "browser: drives the viewer in an installed Chrome or Edge through Playwright",
