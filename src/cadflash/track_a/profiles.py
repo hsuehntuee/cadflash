@@ -12,6 +12,10 @@ Rounded profiles:
   profile stays sharp. The test is exact (see :func:`opening_pieces`); the mesh kernel and both
   code generators compute the same set.
 
+Revolve (M4, contract K22): ``inside_revolve(r, h, points)`` is the same crossing-number test in
+the (radius, height) half-plane: a sample point is inside the revolved solid when its distance to
+the axis and its coordinate along the axis lie in the profile polygon.
+
 Point-in-polygon uses the crossing-number (even-odd) rule, which is exact for any simple
 polygon, convex or not. ``profile_bounds`` of a polygon is the bounding box of its points; corner
 rounding only removes area, so the box stays valid.
@@ -24,7 +28,7 @@ from functools import lru_cache
 import numpy as np
 
 __all__ = ["inside", "inside_rect", "inside_circle", "inside_polygon", "profile_bounds", "polygon_area",
-           "opening_pieces", "opened_polygon_inside", "rounding_applies"]
+           "opening_pieces", "opened_polygon_inside", "rounding_applies", "inside_revolve", "revolve_extent"]
 
 
 def inside_circle(u, v, p: dict) -> np.ndarray:
@@ -376,6 +380,21 @@ def inside(u, v, profile: dict) -> np.ndarray:
     if t == "polygon":
         return inside_polygon(u, v, profile)
     raise ValueError(f"unknown profile type {t!r}")
+
+
+def inside_revolve(r, h, points) -> np.ndarray:
+    """Inside test of a revolve profile (contract K22): ``r`` (distance to the axis, >= 0) and
+    ``h`` (coordinate along the axis) are broadcastable arrays; ``points`` the ``[r, h]`` polyline.
+    Even-odd crossing rule, as for polygon profiles (the orientation does not matter)."""
+    pts = np.asarray(points, dtype=np.float64)
+    return _crossing(np.asarray(r, dtype=np.float64), np.asarray(h, dtype=np.float64), pts)
+
+
+def revolve_extent(points) -> tuple[float, float, float]:
+    """``(r_max, h_min, h_max)`` of a revolve profile: the solid lies within ``r_max`` of the axis
+    and between ``h_min`` and ``h_max`` along it."""
+    pts = np.asarray(points, dtype=np.float64)
+    return float(pts[:, 0].max()), float(pts[:, 1].min()), float(pts[:, 1].max())
 
 
 def profile_bounds(profile: dict) -> tuple[float, float, float, float]:

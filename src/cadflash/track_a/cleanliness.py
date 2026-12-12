@@ -31,6 +31,10 @@ dimension of any step) and ``min_feature_used`` (the threshold).
 most one of ``redundant_ops`` and ``tiny_ops`` (redundant wins), so one duplicated hole is one
 defect, not two.
 
+Revolves (M4, contract K22) are judged like the other steps, with exact 3D booleans of their
+solid (they are not prisms); their sliver dimension is the profile's minimum width, and their
+annular caps are planar faces.
+
 Step indices are positions in the program as given (``stop`` steps keep their index and are
 never reported). Needs manifold3d; without it :func:`cleanliness_report` raises ImportError.
 
@@ -68,7 +72,7 @@ COINCIDENT_EPS = 1e-6  # mm: faces closer than this are the same face
 MIN_FEATURE_FLOOR = 0.4  # mm
 MIN_FEATURE_FRAC = 0.004  # of the bounding-box diagonal
 
-_GEOM_OPS = ("extrude", "hole", "fillet")
+_GEOM_OPS = ("extrude", "hole", "fillet", "revolve")
 
 
 # ---------------------------------------------------------------- small helpers
@@ -180,6 +184,8 @@ def op_dimensions(action: Action) -> list[tuple[str, float]]:
             out.append(("depth", float(p["z1"]) - float(p["z0"])))
     elif action.op == "fillet":
         out.append(("radius", float(p["r"])))
+    elif action.op == "revolve":
+        out.append(("width", polygon_min_width(p["profile"])))
     return out
 
 
@@ -289,6 +295,8 @@ def _step_faces(i: int, a: Action):
         r = float(p["r"])
         ulo, vlo, uhi, vhi = p["cx"] - r, p["cy"] - r, p["cx"] + r, p["cy"] + r
         edges = []
+    elif a.op == "revolve":
+        return _revolve_faces(i, a)
     else:
         return []
     ua, va, na = _plane_basis(plane)
@@ -318,6 +326,29 @@ def _step_faces(i: int, a: Action):
         w0 = np.zeros(3)
         w0[ua], w0[va] = e0
         faces.append((i, nrm, float(nrm @ w0), lo, hi))
+    return faces
+
+
+def _revolve_faces(i: int, a: Action):
+    """Planar faces of a revolve: the annular caps of its profile edges at a constant height."""
+    from .ops import REVOLVE_PLANE
+
+    p = a.params
+    ua, va, na = _plane_basis(REVOLVE_PLANE[p["axis"]])
+    pts = [(float(q[0]), float(q[1])) for q in p["profile"]]
+    faces = []
+    for k in range(len(pts)):
+        (r0, h0), (r1, h1) = pts[k], pts[(k + 1) % len(pts)]
+        if h0 != h1 or r0 == r1:
+            continue
+        rr = max(r0, r1)
+        nrm = np.zeros(3)
+        nrm[na] = 1.0
+        lo, hi = np.zeros(3), np.zeros(3)
+        lo[ua], hi[ua] = float(p["cx"]) - rr, float(p["cx"]) + rr
+        lo[va], hi[va] = float(p["cy"]) - rr, float(p["cy"]) + rr
+        lo[na] = hi[na] = h0
+        faces.append((i, nrm, h0, lo, hi))
     return faces
 
 
@@ -412,6 +443,17 @@ def _round_axes(eff: list[Action]):
     out = []
     for a in eff:
         p = a.params
+        if a.op == "revolve":  # a revolve's cylinders: profile edges at a constant radius
+            from .ops import REVOLVE_PLANE
+
+            ua, va, na = _plane_basis(REVOLVE_PLANE[p["axis"]])
+            pts = p["profile"]
+            for k in range(len(pts)):
+                if float(pts[k][0]) == float(pts[(k + 1) % len(pts)][0]) > 0:
+                    c = np.zeros(3)
+                    c[ua], c[va] = float(p["cx"]), float(p["cy"])
+                    out.append((na, c, float(pts[k][0])))
+            continue
         if a.op == "hole":
             ua, va, na = _plane_basis(p["plane"])
             c = np.zeros(3)
@@ -561,6 +603,37 @@ class _Prism:
     def solid(self):
         if self._solid is None:
             self._solid = _slab_solid(self.m, self.axis, self.cs, self.z0, self.z1)
+        return self._solid
+
+
+class _RevolvePrism:
+    """A revolve step in the interface of :class:`_Prism`: no cross-section (``cs`` is None) and
+    no boxes, so every region operation with it is an exact 3D boolean of its solid."""
+
+    cs = None
+    boxes = None
+
+    def __init__(self, m, k: int, axis: int, solid, mode: str):
+        self.m, self.k, self.axis, self.mode = m, k, axis, mode
+        b = solid.bounding_box()
+        self.box = np.array([[b[0], b[1], b[2]], [b[3], b[4], b[5]]])
+        self.z0, self.z1 = float(self.box[0][axis]), float(self.box[1][axis])
+        self._solid = solid
+
+    @classmethod
+    def make(cls, m, k: int, a: Action, mode: str, segments: int):
+        from .mesh_kernel import _revolve
+        from .ops import PLANE_AXES, REVOLVE_PLANE
+
+        solid = _revolve(a.params, segments)
+        if solid is None:
+            return None
+        return cls(m, k, PLANE_AXES[REVOLVE_PLANE[a.params["axis"]]][2], solid, mode)
+
+    def slabs_along(self, axis: int):
+        return None
+
+    def solid(self):
         return self._solid
 
 
@@ -723,7 +796,8 @@ class _Region:
             psl = prism.slabs_along(ax)
             if psl is None:
                 # the slab itself may be a union of boxes: express it along the prism's axis
-                rects = _rectilinear_boxes(cs.to_polygons())
+                # (not for a revolve, which has no cross-section: its solid is used in 3D)
+                rects = None if prism.cs is None else _rectilinear_boxes(cs.to_polygons())
                 if rects is not None:
                     ua, va, _M, _s = _frame(ax)
                     work = []
@@ -787,7 +861,18 @@ class _Program:
         for k, a in enumerate(self.eff):
             if a is None:
                 continue
-            mode = "add" if (a.op == "extrude" and a.params["mode"] == "add") else "cut"
+            mode = "add" if (a.op in ("extrude", "revolve") and a.params["mode"] == "add") else "cut"
+            if a.op == "revolve":
+                pr = _RevolvePrism.make(self.m, k, a, mode, self.seg)
+                if pr is None or (mode == "cut" and not np.isfinite(add_lo[0])):
+                    continue  # no volume, or a cut before any material
+                self.prisms[k] = pr
+                if mode == "add":
+                    add_lo, add_hi = np.minimum(add_lo, pr.box[0]), np.maximum(add_hi, pr.box[1])
+                    solid = solid + pr.solid()
+                else:
+                    solid = solid - pr.solid()
+                continue
             if a.op == "hole" and (a.params.get("z0") is None or a.params.get("z1") is None):
                 na = PLANE_AXES[a.params["plane"]][2]
                 if not np.isfinite(add_lo[na]):
@@ -844,6 +929,8 @@ class _Program:
         return self._make(s, Action("extrude", params), self.prisms[s].mode)
 
     def region_of(self, pr: _Prism) -> _Region:
+        if pr.cs is None:  # a revolve: its solid
+            return _Region(self.m, [], [pr.solid()])
         return _Region.of(self.m, pr.axis, pr.cs, pr.z0, pr.z1)
 
     def last_cover(self, pos: int) -> _Region:

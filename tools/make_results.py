@@ -79,7 +79,8 @@ SOURCES = [
      "python bench/bench_cleanliness.py --real-dev --cold --json cadflash_out/bench/m3_A_cleanliness_dev_cold_after.json"),
 ]
 
-KINDS = ("prismatic", "cone", "curved", "small_features", "thin_wall", "extra_body", "unknown")
+# offset_skin (M4, package W) is a column of its own; the M3 kinds keep their order
+KINDS = ("prismatic", "cone", "curved", "small_features", "thin_wall", "extra_body", "unknown", "offset_skin")
 
 
 # ---------------------------------------------------------------- helpers

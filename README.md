@@ -9,24 +9,31 @@
 ![python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![status](https://img.shields.io/badge/status-pre--release-orange)
 
-[**Replay gallery**](https://hsuehntuee.github.io/cadflash/) · [Install](#install) · [Try it](#try-it) · [Results](docs/results/m3-report.md) · [Video](docs/media/hero.mp4)
+[**Replay gallery**](https://hsuehntuee.github.io/cadflash/) · [Install](#install) · [Try it](#try-it) · [Results](#measured-numbers-m4) · [Video](docs/media/hero.mp4)
 
 [![cadflash rebuilding a real STL (an Arduino case) feature by feature, then editing its hole diameter and notch width live](docs/media/hero.gif)](docs/media/hero.mp4)
 
 <sub>
 
-`thingi_65004.stl` (1,466 triangles, "Arduino Cases" by variador, CC0), one run on a laptop CPU: 14 loop steps in 4.0 s, 12 operations after the clean-up, exact IoU 0.978, 5.1 s end to end without STEP. Playback is slowed; the clock in the clip is the real one.
+`thingi_65004.stl` (1,466 triangles, "Arduino Cases" by variador, CC0), one run on a laptop CPU: 14 loop steps in 7.0 s, 12 operations after the clean-up, exact IoU 0.982, 9.4 s end to end without STEP. Playback is slowed; the clock in the clip is the real one.
 
 </sub>
 
 | ✏️ Editable output | 💻 Runs locally | 📏 Honest numbers |
 |:---:|:---:|:---:|
-| CadQuery script with named parameters, STEP, OpenSCAD, exact STL, `params.json` | A laptop CPU: no LLM, no cloud, no model download | 24 of 40 real Thingi10K files at exact IoU ≥ 0.97, median 2.9 s ([M3 report](docs/results/m3-report.md)); the rest say `approximate` |
+| CadQuery script with named parameters, STEP, OpenSCAD, exact STL, `params.json` | A laptop CPU: no LLM, no cloud, no model download | 28 of 40 real Thingi10K files at exact IoU ≥ 0.97, 22 clean, median 4.9 s ([M4 report](#measured-numbers-m4)); the rest say `approximate` |
 
 </div>
 
 ```bash
-pip install -e ".[mesh]"                  # from a clone of this repository; not on PyPI
+python -m pip install "cadflash[mesh] @ https://github.com/hsuehntuee/cadflash/releases/download/v0.3.0a1/cadflash-0.3.0a1-py3-none-any.whl"
+cadflash demo a --seed 0
+cadflash ui cadflash_out/a-0/trace.jsonl   # replay the demo, then try your own STL
+```
+
+With your own file, run these commands in a new terminal.
+
+```bash
 cadflash convert part.stl -o out/         # program.json, params.json, model.py, model.scad, model.stl
 cadflash ui out/trace.jsonl               # watch the run, drag a parameter, export again
 ```
@@ -39,26 +46,30 @@ cadflash ui out/trace.jsonl               # watch the run, drag a parameter, exp
   <sub><b>Track B:</b> a photo or sketch of a flat part becomes a clean DXF (<code>cadflash sketch2dxf photo.png -o out/</code>); the clip is a generated sketch.</sub>
 </p>
 
-[Replay gallery](https://hsuehntuee.github.io/cadflash/) ([source](docs/gallery/index.html)) · [results](docs/results/m3-report.md) · [plan](docs/plan-next.md) · [video: MP4](docs/media/hero.mp4), [WebM](docs/media/hero.webm) · [provenance of the clips](docs/media/hero.json)
+[Replay gallery](https://hsuehntuee.github.io/cadflash/) ([source](docs/gallery/index.html)) · [results](#measured-numbers-m4) · [video: MP4](docs/media/hero.mp4), [WebM](docs/media/hero.webm) · [provenance of the clips](docs/media/hero.json)
 
 ## Status and limits
 
-> **Status: M3 (0.3.0.dev0), not released.** Measured on 2026-12-11, on 40 mechanical STLs
-> from Thingi10K that we chose ourselves: 24 come back with exact volume IoU of at least 0.97
-> (median 0.974, median 7.5 operations), and 21 of those 24 are also free of countable defects.
-> M2 had 20 and 12. **Read this with care:** the gain is on the 23 files we developed on
-> (11 to 15); on the 17 files held out it is 9 before and 9 after, with three gained and three
-> lost by less than 0.02. Two runs of the same code can differ by one file, because choices
-> inside a run still read the clock. Time on real files: median 2.9 s, p90 6.0 s, slowest 9.2 s
-> (M2: 5.1 s, 11.7 s, 89 s), under 0.5 GB of memory. A file with several bodies is now converted
-> whole. What is left over is reported by kind: half of it is walls and faces at or under the
-> voxel size, a quarter is cones and curved faces that the operation set does not have.
+[![ci](https://github.com/hsuehntuee/cadflash/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hsuehntuee/cadflash/actions/workflows/ci.yml)
+
+> **Status: M4 preview (0.3.0a1).** Measured on 2026-12-12, on 40 mechanical STLs
+> from Thingi10K that we chose ourselves: 28 come back with exact volume IoU of at least 0.97
+> (median 0.978, median 7.5 operations), and 22 of those 28 are also free of countable defects.
+> M3 had 24 and 21. **Read this with care.** On the 23 files we developed on the count did not
+> move (16 before and after; the median rose from 0.978 to 0.982). On the 17 files held out it
+> went from 9 to 12: three files moved from 0.966 to between 0.970 and 0.974. Those 17 files
+> have now been run four times, and five of the six results that are not clean are among them.
+> **What M4 changed for certain:** two runs of the same file give the same feature list
+> (23 of 23 development files, also with the machine under load); before, the count itself
+> moved between days. A cone, a countersink or a conical cap is one operation (`revolve`).
+> **What it did not:** it is not faster. A file takes a median of 4.9 s on the day of the
+> measurement. On that day the 23 development files took 108 s in all with the M3 code and
+> 115 s with the M4 code; noisy scans take 1.5 times as long as before, dense ones 0.6 times.
 > The accuracy the tool prints is the exact one and matched the benchmark on every part.
 > On the same 40 files the closest open tool we know, mesh2cad 0.40.0, reaches IoU 0.97 on 38
 > in a median of 52 s and writes a parametric script for 5; cadflash gives a feature list for
-> all 40. The decisions come from a **non-learned search policy**.
-> Review and numbers: `docs/decisions/0043-m3-review.md`, `docs/results/m3-report.md`.
-> Next: `docs/plan-next.md`.
+> all 40. The badge shows the CI run of `main`. The decisions come from a **non-learned
+> search policy**. See the [benchmark table](#measured-numbers-m4).
 
 cadflash runs a closed loop: **observe** the target and the current model, **decide** one geometry
 operation, **execute** it in a fast voxel kernel, **verify** against the target, repeat. Every step
@@ -72,20 +83,27 @@ a laptop CPU, with no LLM and no cloud.
 
 ## Install
 
+Use Python 3.10 to 3.12 in an activated virtual environment. The [GitHub preview](https://github.com/hsuehntuee/cadflash/releases/tag/v0.3.0a1) includes a wheel for Python 3.
+
 ```bash
-git clone https://github.com/hsuehntuee/cadflash.git && cd cadflash
-python -m venv .venv
-.venv/Scripts/python -m pip install -e .          # Windows; use .venv/bin/python on Linux/macOS
-# optional extras
-pip install -e ".[mesh]"     # manifold3d: exact smooth STL and exact metrics (recommended)
-pip install -e ".[sketch]"   # Track B: opencv-python-headless, ezdxf
-pip install -e ".[cad]"      # CadQuery, for STEP
-pip install -e ".[model]"    # torch, for the neural-stub policy
-pip install -e ".[dev]"      # pytest, ruff
+python -m pip install "cadflash[mesh] @ https://github.com/hsuehntuee/cadflash/releases/download/v0.3.0a1/cadflash-0.3.0a1-py3-none-any.whl"
+cadflash --version
+```
+
+For STEP export use `[mesh,cad]` in the command above. For sketch-to-DXF use `[mesh,sketch]`.
+Run `cadflash ui` to open the local viewer. Drop a mesh into the viewer or use the CLI below.
+Inspect the dimensions and the reported status before relying on a reconstruction.
+
+### From source
+
+```bash
+git clone https://github.com/hsuehntuee/cadflash.git
+cd cadflash
+python -m pip install -e ".[mesh]"
 ```
 
 Core dependencies: numpy, scipy, trimesh, fastapi, uvicorn. No dataset and no model download.
-The package is not on PyPI; install from the source tree.
+The package is not on PyPI; use the wheel or install from the source tree.
 
 ## Try it
 
@@ -132,7 +150,44 @@ status=converged steps=7 iou=1.0000 | observe 25.6 ms, decide 31.8 ms, exec 3.4 
 The dimensions are the mesh's own (6 mm plate, r = 3 and r = 8 holes): planes and cylinders are
 read from the mesh, and the voxel comparison only judges which candidate to keep.
 
-## Measured numbers (M3)
+## Measured numbers (M4)
+
+Measured 2026-12-12 on the machine described below, one benchmark at a time, with 3 to 7% of
+the CPU held by other programs. On this day the machine ran about half as fast as on the day
+of the M3 table, so the times of the two tables are not comparable; the M3 code, run on the
+same day, is given where a time matters. Definitions are in the M2 section below.
+
+| Benchmark | Code | Success | Clean success | Median operations | Median IoU | Median time |
+|---|---|---|---|---|---|---|
+| 40 real meshes (`real_v0`) | M3 / M4 | 24/40 / 28/40 | 21/40 / 22/40 | 7.5 / 7.5 | 0.974 / 0.978 | 4.9 s |
+| of these, 23 used during development | M3 / M4 | 15 or 16/23 / 16/23 | 14 or 15/23 / 15/23 | 7 / 7 | 0.980 / 0.982 | M3 code 5.0 s, M4 4.3 s |
+| of these, 17 held out (run four times by now) | M3 / M4 | 9/17 / 12/17 | 6/17 / 7/17 | 8 / 8 | 0.970 / 0.972 | 5.1 s |
+| generated, clean and rotated (`a_mesh_v2`, 96) | M4 | 96/96 | 96/96 | 4 | 1.000 | 0.9 to 1.5 s |
+| generated, noisy, against the noise-free part (48) | M4 | 48/48 | 48/48 | 4 | 0.996 | M3 code 6.2 s, M4 9.5 s |
+| generated, two bodies in one file (48) | M4 | 48/48 | 48/48 | 6 | 1.000 | 1.5 s |
+| generated, one revolved feature (48, new) | M4 | 48/48 | 48/48 | 4 | 1.000 | 1.2 s |
+| hand-built parts, held out, inside the operation set (30) | M4 | 30/30 | 30/30 | 3 | 0.999 (mean) | 1.1 to 1.6 s |
+| the same, outside the operation set (14) | M3 / M4 | 7/14 / 10/14 | 6/14 / 8/14 | 6 / 4 | 0.95 / 0.97 (mean) | 1.7 to 2.2 s |
+
+What this table does not say:
+
+- 40 files are too few for a percentage. The 17 held-out files have been run four times; the
+  three they gained sit at 0.9705, 0.9715 and 0.9736. A larger set has been asked for and is
+  not there yet.
+- Six of the 28 successes are not clean (sliver faces, untidy values, one extra body), five of
+  them on held-out files.
+- Two runs of the development files give the same 23 programs, also with four CPU-burning
+  processes beside them. On noisy and dense generated parts the 20 s clock still cuts a report
+  or finish stage in 11 of 384 runs; such a run says so, and may differ from the next.
+- One held-out file got worse (0.937 to 0.877): a limit on counted work ended its search.
+- One cold command takes a median of 2.2 s on 12 generated parts on this day, the same as the
+  M3 code on this day.
+- STEP and OpenSCAD output of all 40 real results and of 62 programs with a revolve were
+  checked against the exact kernel: volume within 0.01% and 0.06%.
+- mesh2cad (38/40, median IoU 0.9987, 52 s per file, M3 run) copies the surfaces and is much
+  more accurate; cadflash gives a short feature list.
+
+## Measured numbers (M3, kept for reference)
 
 Measured 2026-12-11 on the machine described below, one benchmark at a time, with 10 to 25% of
 the CPU held by other programs. Discussion: `docs/results/m3-report.md`; every table:
@@ -290,23 +345,22 @@ the best candidates with the voxel kernel; refine the winner's numbers and snap 
 mesh's own planes and radii; try fillets when nothing else helps; stop when no candidate gains
 more than 0.002.
 
-## Limitations (M2)
+## Limitations (M4)
 
-- Only prismatic parts with sketch planes on the three principal planes (after alignment). No
-  revolve, chamfer, countersink or counterbore, 3D fillets, shells, patterns or angled planes.
-  Such features are approximated; `summary.json` lists the unexplained regions with their
-  volume but does not yet name their kind.
-- Half of the 40 real meshes do not reach exact IoU 0.97, and 8 of the 20 that do carry extra
-  bodies or near-coincident faces.
-- A file with several bodies: only the largest is converted by default (`--body all` converts
-  each into its own folder), and the status does not reflect the missing bodies.
-- Slow on real and noisy meshes (seconds, see above) and no limit on the time of one run.
+- Prismatic parts with sketch planes on the three principal planes (after alignment), plus
+  one revolved kind: a straight-segment profile turned about a principal axis (cone,
+  countersink, conical cap). No 3D fillets on arbitrary edges, shells, patterns, angled planes
+  or free-form surfaces. Such features are approximated; `summary.json` lists the unexplained
+  regions with their volume and kind.
+- 12 of the 40 real meshes do not reach exact IoU 0.97, and 6 of the 28 that do carry sliver
+  faces, untidy values or an extra body.
+- Seconds per file, more on noisy and dense meshes; every run has a 20 s time budget and says
+  when it was cut. A run cut by the clock may differ from the next run of the same file.
 - The recovered program is a valid construction, not the designer's feature tree.
-- STEP and OpenSCAD outputs are verified on generated parts only.
 - The parameter names are generic (`hole_1_d`); sharing is detected for equal holes, depths,
   bolt circles, rows and mirror pairs only.
-- Continuous integration has been written but has never run; the wheel was built and tried
-  locally only. Not on PyPI.
+- The numbers rest on 40 files we chose, 17 of them held out and run four times.
+- Not on PyPI. Preview builds are available on GitHub Releases.
 - Track B is unchanged since M1 and measured on synthetic drawings only.
 - The learned ranker (`cadflash learn --ranker`) is an experiment: it did not reduce time and
   it lowered success on noisy parts. The neural policy stub is untrained.

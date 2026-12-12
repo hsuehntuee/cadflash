@@ -47,8 +47,8 @@ def test_version_is_one_number_everywhere():
     import cadflash
     from cadflash.cli import build_parser
 
-    assert cadflash.__version__ == "0.3.0.dev0"
-    assert re.search(r'^version = "0\.3\.0\.dev0"$', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)
+    assert cadflash.__version__ == "0.3.0a1"
+    assert re.search(r'^version = "0\.3\.0a1"$', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)
     with pytest.raises(SystemExit):
         build_parser().parse_args(["--version"])
 
@@ -77,7 +77,7 @@ def test_wheel_ships_the_viewer():
         assert (STATIC / name).is_file()
 
 
-@pytest.mark.parametrize("rel", ["src/cadflash/ui", "examples", ".github", "tests/ui", "tools/record_hero.py",
+@pytest.mark.parametrize("rel", ["src/cadflash/ui", "examples", ".github", "tests/ui", "tools/record_demo.py",
                                  "tools/measure_viewer.py", "docs/results/m2-F-viewer.md", "tools/lint_local.py",
                                  "constraints", "tests/conftest.py", "tests/slow_tests.txt", "pyproject.toml",
                                  "docs/results/m3-F-release.md"])

@@ -250,10 +250,44 @@ function profileLoop(pr, segments = 64) {
   return null;
 }
 
-// Outline of an extrude or hole action as 3D line segments: the sketch loop at z0 and z1 plus a
-// few verticals. `span` gives [lo, hi] along each world axis for through holes.
+// axis name of a revolve -> the plane normal to it (cadflash.track_a.ops.REVOLVE_PLANE)
+export const REVOLVE_PLANE = { X: "YZ", Y: "XZ", Z: "XY" };
+
+// The tool solid of a revolve as 3D line segments: its (r, h) profile drawn in `meridians` planes
+// through the axis and a ring at every profile point off the axis.
+export function revolveOutline(action, meridians = 8, segments = 64) {
+  const p = action && action.params;
+  const axes = p && PLANE_AXES[REVOLVE_PLANE[p.axis]];
+  if (!axes || !Array.isArray(p.profile) || p.profile.length < 3) return null;
+  const out = new FloatList();
+  const w = (r, t, h) => {
+    const q = [0, 0, 0];
+    q[axes[0]] = p.cx + r * Math.cos(t); q[axes[1]] = p.cy + r * Math.sin(t); q[axes[2]] = h;
+    out.push3(q[0], q[1], q[2]);
+  };
+  const pr = p.profile;
+  for (let m = 0; m < meridians; m++) {
+    const t = (2 * Math.PI * m) / meridians;
+    for (let i = 0; i < pr.length; i++) {
+      const a = pr[i], b = pr[(i + 1) % pr.length];
+      w(a[0], t, a[1]); w(b[0], t, b[1]);
+    }
+  }
+  for (const [r, h] of pr) {
+    if (!(r > 0)) continue;
+    for (let i = 0; i < segments; i++) {
+      w(r, (2 * Math.PI * i) / segments, h); w(r, (2 * Math.PI * (i + 1)) / segments, h);
+    }
+  }
+  return out.out();
+}
+
+// Outline of an extrude, hole or revolve action as 3D line segments: the sketch loop at z0 and z1
+// plus a few verticals (a revolve: see revolveOutline). `span` gives [lo, hi] along each world
+// axis for through holes.
 export function actionOutline(action, span) {
   if (!action || !action.params) return null;
+  if (action.op === "revolve") return revolveOutline(action);
   const p = action.params;
   const axes = PLANE_AXES[p.plane];
   if (!axes) return null;

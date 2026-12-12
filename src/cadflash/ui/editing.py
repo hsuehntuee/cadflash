@@ -381,6 +381,8 @@ def _op_name(a) -> str:
     if a.op == "extrude":
         prof = p.get("profile") or {}
         return f"{p.get('mode', 'add')} {prof.get('type', '')} extrude".replace("  ", " ")
+    if a.op == "revolve":
+        return f"{p.get('mode', 'add')} revolve about {p.get('axis', '?')}"
     return a.op
 
 
@@ -430,7 +432,7 @@ def ops_without_effect(actions: list, segments: int | None = None) -> list[int]:
         for i, a in enumerate(resolve_fillets(actions)):
             if a is None:
                 continue
-            add = a.op == "extrude" and a.params["mode"] == "add"
+            add = a.op in ("extrude", "revolve") and a.params["mode"] == "add"
             part = mk.action_to_manifold(a, solid, seg)
             before = float(solid.volume())
             if part is None or (solid.is_empty() and not add):
@@ -526,7 +528,7 @@ def export_zip(body, out_root: Path) -> tuple[bytes, list[str], list[str]]:
         program = apply_table(program, table, values, enforce_limits=True)
         table = table_with_values(table, values)
     actions = validate_actions(program)
-    if not any(a.op in ("extrude", "hole") for a in actions):
+    if not any(a.op in ("extrude", "hole", "revolve") for a in actions):
         raise BadRequest("program has no operation to export")
     folder = Path(out_root) / "ui-exports" / (time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3))
     folder.mkdir(parents=True, exist_ok=False)

@@ -21,6 +21,11 @@ Tessellation variants of ``a_mesh_v2`` (decision 0020); the three above are unch
   holes are written with explicit ends so that each copy only cuts its own body).
 
 Deterministic for a given (seed, family, variant): the random stream is seeded with all three.
+
+M4 adds the variant ``revolve`` (contract K22), accepted by :func:`make_mesh_sample` but not in
+``VARIANTS`` (so a run of the seven variants is unchanged): the part of
+``generator.generate_revolve`` (the family with exactly one revolve), as clean as ``clean``.
+``VARIANTS_M4`` lists the eight.
 """
 from __future__ import annotations
 
@@ -30,10 +35,13 @@ import numpy as np
 
 from .generator import FAMILIES, generate
 
-__all__ = ["VARIANTS", "VARIANTS_V1", "NOISE_FRAC", "translate_program", "explicit_holes", "MeshSample", "make_mesh_sample", "random_rotation"]
+__all__ = ["VARIANTS", "VARIANTS_V1", "VARIANTS_M4", "REVOLVE_VARIANT", "NOISE_FRAC", "translate_program",
+           "explicit_holes", "MeshSample", "make_mesh_sample", "random_rotation"]
 
 VARIANTS_V1 = ("clean", "rotated", "noisy")  # a_mesh_v1, frozen (decision 0020)
 VARIANTS = VARIANTS_V1 + ("coarse", "dense", "holes", "multi")  # a_mesh_v2
+REVOLVE_VARIANT = "revolve"  # M4: one revolve per part (generator.generate_revolve)
+VARIANTS_M4 = VARIANTS + (REVOLVE_VARIANT,)
 NOISE_FRAC = 0.001
 COARSE_SEGMENTS = 16
 DENSE_TARGET = 200_000
@@ -95,6 +103,15 @@ def translate_program(program, offset, step_offset: int = 0) -> list:
         if a.op == "fillet":
             out.append(Action("fillet", {**a.params, "step": int(a.params["step"]) + int(step_offset)}))
             continue
+        if a.op == "revolve":
+            from .ops import REVOLVE_PLANE
+
+            p = copy.deepcopy(a.params)
+            ua, va, na = PLANE_AXES[REVOLVE_PLANE[p["axis"]]]
+            p["cx"], p["cy"] = float(p["cx"]) + float(off[ua]), float(p["cy"]) + float(off[va])
+            p["profile"] = [[float(r), float(h) + float(off[na])] for r, h in p["profile"]]
+            out.append(Action("revolve", p))
+            continue
         if a.op not in ("extrude", "hole"):
             out.append(a)
             continue
@@ -122,8 +139,14 @@ def make_mesh_sample(seed: int, family: str | None = None, variant: str = "clean
 
     from .mesh_kernel import program_to_trimesh
 
-    if variant not in VARIANTS:
-        raise ValueError(f"unknown variant {variant!r}; choose from {VARIANTS}")
+    if variant not in VARIANTS_M4:
+        raise ValueError(f"unknown variant {variant!r}; choose from {VARIANTS_M4}")
+    if variant == REVOLVE_VARIANT:
+        from .generator import generate_revolve
+
+        smp = generate_revolve(seed, family)
+        return MeshSample(mesh=program_to_trimesh(smp.program), program=list(smp.program), family=smp.family,
+                          seed=int(seed), variant=variant)
     smp = generate(seed, family)
     family = smp.family
     program = list(smp.program)

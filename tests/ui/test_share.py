@@ -114,7 +114,7 @@ def test_pyproject_version_and_extras():
     data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     import cadflash
 
-    assert data["project"]["version"] == cadflash.__version__ == "0.3.0.dev0"
+    assert data["project"]["version"] == cadflash.__version__ == "0.3.0a1"
     markers = {m.split(":")[0] for m in data["tool"]["pytest"]["ini_options"]["markers"]}
     assert {"cad", "scad", "browser", "real", "slow"} <= markers
     extras = data["project"]["optional-dependencies"]

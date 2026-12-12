@@ -19,30 +19,60 @@ import time
 from pathlib import Path
 
 __all__ = ["register", "run_demo", "run_mesh2cad", "convert_folder", "make_policy", "format_timings",
-           "load_profile", "DEFAULT_IOU_DONE", "AUTO_MAX_PASSES", "AUTO_BUDGET_MS", "GAP_TRIGGER",
-           "DEFAULT_TIME_BUDGET", "BODY_MODES"]
+           "load_profile", "DEFAULT_IOU_DONE", "AUTO_MAX_PASSES", "AUTO_PASS_WORK", "GAP_TRIGGER",
+           "DEFAULT_TIME_BUDGET", "BODY_MODES", "MAX_JUDGEMENTS", "MAX_PASS_WORK", "pass_work_units"]
 
 # The env's own default is 0.985 (SPEC 2.3). The CLI asks for more: at 0.985 small holes are often
 # left out because the remaining gain is below the threshold, which reads as a wrong part. The loop
 # still stops earlier when no candidate gains more than eps.
 DEFAULT_IOU_DONE = 0.998
 AUTO_MAX_PASSES = 3  # --res auto: at most this many passes ...
-AUTO_BUDGET_MS = 6000.0  # ... and no new pass when it is expected to end after this (ms from the first)
+# ... and no new pass when the counted work of the passes so far plus the next pass's expected work
+# (this pass's work scaled by (res / r) ** 2) exceeds this many work units (M4, contract K21: a count,
+# so the same input gets the same passes on any machine). The unit (``pass_work_units``) weighs the
+# exact judgements and the gain evaluations times the grid's cells; one unit took about 1 ms on the
+# reference laptop on the day of the M4 phase-0 baselines [E], so the budget replaces M3's 6 s.
+AUTO_PASS_WORK = 6000.0
+WORK_PER_JUDGEMENT = 38.0  # units per exact judgement
+WORK_PER_GAIN_MCELL = 0.58  # units per gain evaluation and million cells of the pass's grid
+# exact judgements one pass may make before it stops (contract K16, in the policy's own unit: the
+# distinct judgements it asked for; passed to the policy when it takes ``max_judgements``, else
+# enforced between decisions on the sum of its ``exact_calls``): the most a dev file of real_v0 asked
+# for in M4 was 419 [measured on the M4 tree of 2026-12-12], and 500 keep a pass under half the
+# 20 s budget on the reference laptop [E]
+MAX_JUDGEMENTS = 500
+# work units (``pass_work_units``) one pass may spend before it stops: on the dev files of real_v0
+# only thingi_145331 needed more in M4 (about 11,000 units, 8 operations at 160^3, a failure at IoU
+# 0.82 either way); the rest needed at most about 8,000 [measured]. Under load that file otherwise
+# ran into the clock
+MAX_PASS_WORK = 9000.0
 GAP_TRIGGER = 0.01  # a pass whose voxel IoU exceeds its exact IoU by more than this is rerun higher
 TIE_IOU = 1e-4  # passes whose exact IoU differ by at most this are a tie (fewer operations wins)
 FILE_GAP = 1e-3  # model.stl and the program disagree by more than this: say so in the summary
 UNIT_NOTE_MIN, UNIT_NOTE_MAX = 5.0, 2000.0  # decision 0034: outside this box size, warn about units
 DEFAULT_TIME_BUDGET = 20.0  # seconds, load to summary.json, STEP excluded (decision 0039, contract K18)
-# the loop stops this long before the deadline so the finish stages fit: max(MIN, FRAC * budget),
-# at most half the budget
+# the loop stops this long before the deadline so the finish stages fit: max(MIN, FRAC * budget)
+# plus FINISH_BOOLEANS times this run's measured cost of one boolean against the target (the
+# conversion of the target to a solid, timed before the loop), at most 60 % of the budget (K18)
 LOOP_RESERVE_MIN_S, LOOP_RESERVE_FRAC = 0.5, 0.15
-LOOP_RESERVE_S_PER_100K = 1.5
+# (the reports after the export are not reserved: they are skipped first, POST_COST. On dense
+# generated targets the finish stages took 1 to 3.6 conversions in M4 [measured, quiet]; 12 left
+# a dense part of 303k triangles under load 0.7 s of loop and stopped it by the clock)
+FINISH_BOOLEANS = 4.0
+# the finish stages that judge the program again (snap, face landing, clean-up) run only while the
+# loop's exact judgements times the triangles of the judge's target stay within this (a count, K21).
+# On the dev files of real_v0 the most was 0.84 million in M4; on noisy generated flanges 2.8 and 4.1
+# million, and there the loop alone took 10 s of the 20 s budget on the quiet reference laptop, so
+# the stages were cut by the clock at a point that depended on the load [measured, M4]
+FINISH_JUDGE_TRIANGLES = 2.5e6
 # the stages after the acceptance, in units of one boolean against the target (the read-back's
-# time): each is started only when the budget still holds its cost
-POST_COST = {"cleanliness": 3.0, "unexplained": 2.5, "residual_kinds": 4.0}
+# time): each is started only when the budget still holds its cost (outer limit, K18; M4: the
+# largest ratios measured on the 23 dev files under load were 13.1, 3.6 and 12.5)
+POST_COST = {"cleanliness": 14.0, "unexplained": 4.0, "residual_kinds": 13.0}
 BODY_MODES = ("whole", "largest", "each")  # contract K17; "all" is an alias of "each"
 
-_SEARCH_DEFAULTS = {"beam": 1, "depth": 2, "hints": None, "min_feature": None, "ranker": None, "deadline": None}
+_SEARCH_DEFAULTS = {"beam": 1, "depth": 2, "hints": None, "min_feature": None, "ranker": None, "deadline": None,
+                    "max_judgements": None}
 
 
 def _accepts(cls, name: str) -> bool:
@@ -58,21 +88,24 @@ def _accepts(cls, name: str) -> bool:
 def make_policy(name: str = "search", **kw):
     """Policy factory (contracts C2, K7). ``"search"`` -> ``GreedyResidualPolicy(**kw)``; keyword
     arguments equal to the contract defaults (``beam=1``, ``depth=2``, ``hints=None``,
-    ``min_feature=None``, ``ranker=None``, ``deadline=None``) are not passed, and ``min_feature`` /
-    ``ranker`` / ``deadline`` are dropped when the installed policy does not take them, so the call
-    also works with an older policy (the deadline is then enforced between decisions by the caller).
+    ``min_feature=None``, ``ranker=None``, ``deadline=None``, ``max_judgements=None``) are not
+    passed, and ``min_feature`` / ``ranker`` / ``deadline`` / ``max_judgements`` (contract K16) are
+    dropped when the installed policy does not take them, so the call also works with an older
+    policy (the deadline and the work limit are then enforced between decisions by the caller,
+    :class:`_Recorder`).
     Any other name is looked up in ``cadflash.model.neural_policy`` (``make_policy(name, **kw)``
     there if it exists, else a class whose ``name`` attribute matches)."""
     if name == "search":
         from .search_policy import GreedyResidualPolicy
 
         kw = {k: v for k, v in kw.items() if not (k in _SEARCH_DEFAULTS and v == _SEARCH_DEFAULTS[k])}
-        for k in ("min_feature", "ranker", "deadline"):
+        for k in ("min_feature", "ranker", "deadline", "max_judgements"):
             if k in kw and not _accepts(GreedyResidualPolicy, k):
                 kw.pop(k)
         return GreedyResidualPolicy(**kw)
     kw = {k: v for k, v in kw.items() if not (k in ("min_feature", "ranker") and v is None)}
     kw.pop("deadline", None)  # other policies: enforced between decisions by the caller
+    kw.pop("max_judgements", None)
     try:
         from ..model import neural_policy as npol
     except ImportError as e:
@@ -88,36 +121,82 @@ def make_policy(name: str = "search", **kw):
 
 
 class _Recorder:
-    """Policy proxy that keeps the last decision (for the policy's ``unexplained``, contract K6) and
-    enforces ``deadline`` (absolute ``time.perf_counter()``) between decisions: past it, once the
-    program has at least one step, the next decision is ``stop``. A policy that honours the
-    deadline itself (contract K16) reports it as ``budget_exhausted`` in its step info; either way
-    ``budget_stop`` is set."""
+    """Policy proxy that keeps the last decision (for the policy's ``unexplained``, contract K6),
+    counts the work of the pass (decisions, exact judgements and gain evaluations as the policy
+    reports them in ``last_stats``, contract K16) and stops the pass on two limits, checked between
+    decisions, once the program has at least one step:
 
-    def __init__(self, policy, deadline: float | None = None):
+    - ``max_judgements`` (work, deterministic): once the policy has made that many exact
+      judgements in this pass, the next decision is ``stop`` (``stop_by == "work"``). A policy that
+      takes ``max_judgements`` itself (K16) stops at the same count and says so in its info;
+    - ``max_units`` (work): once the pass's work units (:func:`pass_work_units` of its counts on a
+      grid of ``cells``) reach it, the next decision is ``stop`` (``stop_by == "work"``);
+    - ``deadline`` (absolute ``time.perf_counter()``, the outer limit of contract K18): past it, or
+      (``predict=True``, for a policy that does not watch the deadline itself) when the last
+      decision's time would take the next one past it, the next decision is ``stop``
+      (``stop_by == "clock"``).
+
+    A policy that honours a limit itself reports ``budget_exhausted`` (and ``budget_by``) in its
+    step info; either way ``budget_stop`` is set."""
+
+    def __init__(self, policy, deadline: float | None = None, max_judgements: int | None = None,
+                 max_units: float | None = None, cells: int = 0, predict: bool = True):
         self._policy = policy
         self.last = None
         self.deadline = deadline
+        self.max_judgements = None if max_judgements is None else max(1, int(max_judgements))
+        self.max_units = None if max_units is None else float(max_units)
+        self.cells = int(cells)
+        self.predict = bool(predict)
         self.budget_stop = False
+        self.stop_by: str | None = None  # "work" or "clock" once a limit stopped the pass
+        self.work = {"decisions": 0, "exact_judgements": 0, "gain_evaluations": 0}
         self._last_s = 0.0  # how long the last decision took: the next one is not started if it would end late
 
-    def decide(self, obs):
-        if self.deadline is not None and time.perf_counter() + self._last_s >= self.deadline and getattr(
-                obs, "program", None):
-            from ..core.dsl import Action
-            from ..core.policy import Candidate, Decision
+    def _stop(self, by: str):
+        from ..core.dsl import Action
+        from ..core.policy import Candidate, Decision
 
-            self.budget_stop = True
-            c = Candidate(Action("stop", {}), 0.0, 1.0, {"reason": "time budget used up", "budget_exhausted": True})
-            return Decision(c, [c], [], [], {"observe": 0.0, "decide": 0.0}, label="stop: time budget")
+        self.budget_stop = True
+        self.stop_by = self.stop_by or by
+        why = "work limit reached" if by == "work" else "time budget used up"
+        c = Candidate(Action("stop", {}), 0.0, 1.0, {"reason": why, "budget_exhausted": True, "budget_by": by})
+        return Decision(c, [c], [], [], {"observe": 0.0, "decide": 0.0}, label=f"stop: {why}")
+
+    def _judged(self) -> int:
+        """Exact judgements of the pass in the unit of contract K16: the policy's own count when it
+        keeps one (``judgements``), else the sum of ``exact_calls`` of its decisions."""
+        return int(self.work.get("judgements_asked", self.work["exact_judgements"]))
+
+    def decide(self, obs):
+        if getattr(obs, "program", None):
+            if self.max_judgements is not None and self._judged() >= self.max_judgements:
+                return self._stop("work")
+            if self.max_units is not None and pass_work_units(dict(self.work, cells=self.cells)) >= self.max_units:
+                return self._stop("work")
+            # outer limit (K18): the only clock check of the loop in this module
+            if self.deadline is not None and time.perf_counter() + (
+                    self._last_s if self.predict else 0.0) >= self.deadline:
+                return self._stop("clock")
         t = time.perf_counter()
         d = self._policy.decide(obs)
         self._last_s = time.perf_counter() - t
-        info = getattr(d, "info", None)
+        stats = getattr(self._policy, "last_stats", None)
         meta = getattr(getattr(d, "chosen", None), "meta", None)
-        if (isinstance(info, dict) and info.get("budget_exhausted")) or (
-                isinstance(meta, dict) and meta.get("budget_exhausted")):
-            self.budget_stop = True
+        if not isinstance(stats, dict) or not stats:
+            stats = meta if isinstance(meta, dict) else {}
+        self.work["decisions"] += 1
+        self.work["exact_judgements"] += int(stats.get("exact_calls") or 0)
+        self.work["gain_evaluations"] += int(stats.get("executor_calls") or 0)
+        asked = getattr(self._policy, "judgements", None)  # the policy's own K16 count, when it keeps one
+        if isinstance(asked, int):
+            self.work["judgements_asked"] = asked
+        info = getattr(d, "info", None)
+        for src in (info, meta):
+            if isinstance(src, dict) and src.get("budget_exhausted"):
+                self.budget_stop = True
+                by = src.get("budget_by")
+                self.stop_by = self.stop_by or (by if by in ("work", "clock") else "clock")
         self.last = d
         return d
 
@@ -269,25 +348,31 @@ class _Budget:
         self.seconds = s if s > 0 and math.isfinite(s) else 0.0
         self.deadline = t0 + self.seconds if self.seconds else None
         self.cuts: list[str] = []
+        self.by: str | None = None  # "work" or "clock": what stopped the run first ("clock" wins)
 
     def left(self) -> float:
         return math.inf if self.deadline is None else self.deadline - time.perf_counter()
 
-    def loop_deadline(self, deadline: float | None = None, triangles: int = 0) -> float | None:
-        """The loop's deadline: ``max(LOOP_RESERVE_MIN_S, LOOP_RESERVE_FRAC * budget)`` (at most half
-        the budget) before ``deadline``, plus ``LOOP_RESERVE_S_PER_100K`` per 100k target triangles
-        (each boolean of the finish stages costs about that much more on a dense target), the
-        whole reserve at most 60 % of the budget."""
+    def loop_deadline(self, deadline: float | None = None, boolean_s: float = 0.0) -> float | None:
+        """The loop's deadline: the finish stages and the reports reserve their time before the loop
+        starts (contract K18, hard): ``max(LOOP_RESERVE_MIN_S, LOOP_RESERVE_FRAC * budget)`` (at most
+        half the budget) plus ``FINISH_BOOLEANS`` times ``boolean_s``, this run's measured cost of
+        one boolean against the target, the whole reserve at most 60 % of the budget."""
         d = self.deadline if deadline is None else deadline
         if d is None:
             return None
         reserve = min(max(LOOP_RESERVE_MIN_S, LOOP_RESERVE_FRAC * self.seconds), 0.5 * self.seconds)
-        reserve = min(reserve + LOOP_RESERVE_S_PER_100K * max(int(triangles), 0) / 1e5, 0.6 * self.seconds)
+        reserve = min(reserve + FINISH_BOOLEANS * max(float(boolean_s), 0.0), 0.6 * self.seconds)
         return d - reserve
 
-    def cut(self, stage: str) -> None:
+    def cut(self, stage: str, by: str = "clock") -> None:
+        """Record that ``stage`` was stopped or skipped, ``by`` the work limit (``"work"``) or the
+        clock (``"clock"``). ``by`` of the budget is the first cause; a clock stop anywhere in the
+        run makes it ``"clock"`` (contract K21: only such runs may differ between two runs)."""
         if stage not in self.cuts:
             self.cuts.append(stage)
+        if by == "clock" or self.by is None:
+            self.by = "clock" if by == "clock" else "work"
 
     @property
     def exhausted(self) -> bool:
@@ -295,6 +380,7 @@ class _Budget:
 
     def as_dict(self) -> dict:
         return {"seconds": self.seconds, "exhausted": self.exhausted, "stage": self.cuts[0] if self.cuts else None,
+                "by": self.by if self.cuts else None,
                 **({"stages": list(self.cuts)} if len(self.cuts) > 1 else {})}
 
 
@@ -344,26 +430,80 @@ def _patch_trace(path: Path, logs: list, update: dict, extra_ms: float) -> None:
                           for ev in lines))
 
 
-def _next_pass(passes, r: int, ms: float, elapsed: float, pass_budget_ms: float, loop_left_ms: float,
-               skipped: list, budget: _Budget):
+def pass_work_units(work: dict) -> float:
+    """Counted work of one pass in work units (M4): ``WORK_PER_JUDGEMENT`` per exact judgement
+    plus ``WORK_PER_GAIN_MCELL`` per gain evaluation and million cells of the pass's grid. Made of
+    counts only, so it is the same on every machine."""
+    w = work or {}
+    return (WORK_PER_JUDGEMENT * float(w.get("exact_judgements") or 0)
+            + WORK_PER_GAIN_MCELL * float(w.get("gain_evaluations") or 0) * float(w.get("cells") or 0) / 1e6)
+
+
+def _next_pass(passes, r: int, ms: float, pass_work: float, loop_left_ms: float, skipped: list,
+               budget: _Budget):
     """The resolution of the next ``--res auto`` pass, or None. One step up the ladder from the
-    highest resolution tried; a pass is only started when its expected end (this pass's time
-    scaled by ``(res / r) ** 2``) is within ``pass_budget_ms`` of the first pass's start and
-    before the loop's deadline (a pass that cannot finish is not started, decision 0039)."""
+    highest resolution tried. Decided on counted work (contract K21): a pass is started only when
+    the work units of the passes so far plus this pass's units scaled by ``(res / r) ** 2`` stay
+    within ``pass_work``. The clock is the outer limit only (K18): a pass whose expected time
+    (this pass's ``ms`` scaled the same way) does not fit before the loop's deadline is not started,
+    and that is recorded as a cut by the clock."""
     c = _next_res(max(q["res"] for q in passes))
     if c is None:
         return None
-    est = ms * (c / r) ** 2
-    if elapsed + est > pass_budget_ms:
-        skipped.append({"res": int(c), "reason": f"expected to end after {pass_budget_ms:.0f} ms "
-                                                 f"({elapsed:.0f} ms so far, about {est:.0f} ms more)"})
+    done = sum(pass_work_units(q.get("work")) for q in passes)
+    est = pass_work_units(passes[-1].get("work")) * (c / r) ** 2
+    if done + est > pass_work:
+        skipped.append({"res": int(c), "reason": f"expected work {done + est:.0f} units with it, the passes may "
+                                                 f"spend {pass_work:.0f}"})
         return None
-    if est > loop_left_ms:
+    est_ms = ms * (c / r) ** 2
+    if est_ms > loop_left_ms:  # outer limit (K18): reported as a clock cut
         skipped.append({"res": int(c), "reason": f"the time budget leaves {max(loop_left_ms, 0.0):.0f} ms for the "
-                                                 f"loop, the pass needs about {est:.0f} ms"})
-        budget.cut("passes")
+                                                 f"loop, the pass needs about {est_ms:.0f} ms"})
+        budget.cut("passes", by="clock")
         return None
     return c
+
+
+def _target_solids(prep) -> float:
+    """Build the exact target solids of the run (the converted bodies, and the whole file when
+    bodies were left out) into ``prep.cache``, where the passes, the acceptance and the reports
+    take them, and return the seconds the slower conversion took: this run's cost of one boolean
+    against the target, from which the finish stages reserve their time (contract K18). 0 when
+    the exact kernel is missing."""
+    try:
+        from . import mesh_kernel as mk
+    except ImportError:
+        return 0.0
+    if not getattr(mk, "HAVE_MANIFOLD", False):
+        return 0.0
+    cost = 0.0
+    for key, mesh in (("target_solid", prep.mesh), ("score_solid", prep.score_mesh)):
+        if mesh is None or key in prep.cache:
+            continue
+        t = time.perf_counter()
+        try:
+            prep.cache[key] = mk.mesh_to_manifold(mesh)
+        except Exception:
+            prep.cache[key] = None
+        cost = max(cost, time.perf_counter() - t)
+    return cost
+
+
+def _takes_deadline(policy) -> bool:
+    """True when ``policy`` is the search policy built with the run's deadline (contract K16)."""
+    return getattr(policy, "deadline", None) is not None and getattr(policy, "name", None) == "search"
+
+
+def _judge_triangles(prep) -> int:
+    """Triangles of the exact judge's target (the converted mesh): the size of one judgement."""
+    f = getattr(getattr(prep, "mesh", None), "faces", None)
+    return 0 if f is None else int(len(f))
+
+
+def _cells(env) -> int:
+    """Voxel cells of a pass's grid (its size in the units of contract K24)."""
+    return int(getattr(env.target, "size", 0) or 0)
 
 
 def _readback_iou(result_mesh, mesh, cache: dict, key: str) -> tuple[float | None, str | None]:
@@ -433,8 +573,8 @@ def _residual_kinds(program, env, budget: _Budget, notes: list, boolean_ms: floa
         return None, 0.0
     if not program:
         return None, 0.0
-    if budget.left() * 1000.0 < POST_COST["residual_kinds"] * boolean_ms:
-        budget.cut("residual_kinds")
+    if budget.left() * 1000.0 < POST_COST["residual_kinds"] * boolean_ms:  # outer limit (K18)
+        budget.cut("residual_kinds", by="clock")
         return None, 0.0
     t = time.perf_counter()
     kw = {"hints": env.mesh_hints, "max_regions": 8}
@@ -448,12 +588,15 @@ def _residual_kinds(program, env, budget: _Budget, notes: list, boolean_ms: floa
     except Exception as e:
         notes.append(f"residual kinds failed ({type(e).__name__}: {e})")
         regions = None
+    if "deadline" in kw and time.perf_counter() >= budget.deadline:  # outer limit (K18): it may have acted
+        budget.cut("residual_kinds", by="clock")
     return regions, (time.perf_counter() - t) * 1000.0
 
 
 def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, beam, depth, step, cleanup,
-                      min_feature, simplify_budget, preferred, ranker, pass_budget_ms, budget, t0, import_ms, notes,
-                      config_extra, body_mode="whole", partial=False, deadline=None) -> dict:
+                      min_feature, simplify_budget, preferred, ranker, pass_work, budget, t0, import_ms, notes,
+                      config_extra, body_mode="whole", partial=False, deadline=None, max_judgements=None,
+                      max_pass_work=None) -> dict:
     """Passes at one or more resolutions, then the finish stages once on the kept pass, STEP,
     cleanliness and summary.json for one prepared part. ``deadline`` (default the budget's) is the
     absolute time this part must be done by."""
@@ -462,10 +605,15 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
 
     out_dir.mkdir(parents=True, exist_ok=True)
     deadline = budget.deadline if deadline is None else deadline
-    tris = int(prep.info.get("triangles") or 0)
-    if prep.score_mesh is not None:
-        tris = max(tris, len(prep.score_mesh.faces))
-    loop_deadline = budget.loop_deadline(deadline, tris)
+    # (not when the budget is nearly gone already: then the loop stops at once and a conversion the
+    # run may not need would only add to the overrun)
+    boolean_s = 0.0
+    if deadline is not None:
+        if deadline - time.perf_counter() > LOOP_RESERVE_MIN_S + LOOP_RESERVE_FRAC * budget.seconds:  # outer (K18)
+            boolean_s = _target_solids(prep)
+        else:
+            budget.cut("reserve", by="clock")
+    loop_deadline = budget.loop_deadline(deadline, boolean_s)
     bounds = prep.info["bounds"]
     mf = float(min_feature) if min_feature is not None else default_min_feature(bounds)
     finish_opts = {"cleanup": bool(cleanup), "min_feature": mf, "simplify_budget": float(simplify_budget),
@@ -481,10 +629,10 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
     def new_policy():
         if not isinstance(policy, str):
             return policy
-        return make_policy(policy, beam=beam, depth=depth, min_feature=mf, ranker=ranker, deadline=loop_deadline)
+        return make_policy(policy, beam=beam, depth=depth, min_feature=mf, ranker=ranker, deadline=loop_deadline,
+                           max_judgements=max_judgements)
 
     passes, runs = [], []
-    t_first = time.perf_counter()
     skipped: list = []
     while True:
         pdir = out_dir if not runs else out_dir / f".pass-{r}"
@@ -494,16 +642,22 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
             shutil.rmtree(pdir, ignore_errors=True)
         tp = time.perf_counter()
         env = MeshToCadEnv.from_prepared(prep, res=r, iou_done=iou_done, finish_options=finish_opts)
-        rec = _Recorder(new_policy(), deadline=loop_deadline)
+        pol = new_policy()
+        # a policy that takes the deadline (K16) stops itself before an exact judgement past it, so
+        # the recorder does not also guess from the last decision's time (one slow first decision
+        # under load would stop the pass early)
+        rec = _Recorder(pol, deadline=loop_deadline, max_judgements=max_judgements, max_units=max_pass_work,
+                        cells=_cells(env), predict=not (loop_deadline is not None and _takes_deadline(pol)))
         out = _run(env, rec, pdir, max_steps)
         if rec.budget_stop:
-            budget.cut("loop")
+            budget.cut("loop", by=rec.stop_by or "clock")
         exact = env.final_info.get("exact_iou")  # the loop's program, before snap and clean-up
         ms = (time.perf_counter() - tp) * 1000.0
         vox = float((out.get("metrics") or {}).get("iou", 0.0))
         p = {"res": int(r), "exact_iou": exact, "voxel_iou": round(vox, 6),
              "iou_method": env.final_info.get("iou_method"), "ops": len(out.get("program") or []),
-             "loop_status": out.get("status"), "ms": round(ms, 1)}
+             "loop_status": out.get("status"), "ms": round(ms, 1), "work": dict(rec.work, cells=_cells(env)),
+             **({"stopped_by": rec.stop_by} if rec.budget_stop else {})}
         passes.append(p)
         runs.append((env, out, pdir, rec, ms))
         if not auto or len(runs) >= AUTO_MAX_PASSES:
@@ -512,9 +666,8 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
             break
         if rec.budget_stop:
             break
-        now = time.perf_counter()
-        loop_left = math.inf if loop_deadline is None else (loop_deadline - now) * 1000.0
-        nxt = _next_pass(passes, r, ms, (now - t_first) * 1000.0, pass_budget_ms, loop_left, skipped, budget)
+        loop_left = math.inf if loop_deadline is None else (loop_deadline - time.perf_counter()) * 1000.0
+        nxt = _next_pass(passes, r, ms, pass_work, loop_left, skipped, budget)
         if nxt is None:
             break
         r = nxt
@@ -546,6 +699,16 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
     loop_status = out.get("status")
 
     # ---- finish stages, once, on the kept pass (snap, clean-up, parameters, export, acceptance)
+    # A counted allowance (K21): when the loop's exact judgements times the judge's target triangles
+    # passed FINISH_JUDGE_TRIANGLES, the stages that judge the program again on that target (snap,
+    # face landing, clean-up) are left out, decided on the count and not on the time left
+    finish_work = sum(int(q["work"].get("exact_judgements") or 0) for q in passes) * _judge_triangles(prep)
+    if finish_work > FINISH_JUDGE_TRIANGLES and loop_status != "failed":
+        env.snap = False
+        env.finish_options = dict(env.finish_options, face_land=False, cleanup=False)
+        budget.cut("finish", by="work")
+        notes.append(f"snap, face landing and clean-up left out: the loop judged {finish_work / 1e6:.1f} million "
+                     f"judgement-triangles (allowance {FINISH_JUDGE_TRIANGLES / 1e6:.1f} million)")
     tf = time.perf_counter()
     logs: list = []
     env.log = lambda level, msg: logs.append((level, msg))
@@ -559,8 +722,8 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
             out["error"] = f"finish failed: {type(e).__name__}: {e}"
             logs.append(("error", out["error"]))
         fi = env.finish_info
-        for c in fi.get("budget_cut") or ():
-            budget.cut(c)
+        for c in fi.get("budget_cut") or ():  # the finish stages' cuts are all the clock's (K18)
+            budget.cut(c, by="clock")
     else:
         outputs_fin = {}
     prog_exact = env.final_info.get("exact_iou")
@@ -631,7 +794,7 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
         except ImportError:
             cleanliness_report = format_cleanliness = None
         if cleanliness_report is not None and budget.left() * 1000.0 < POST_COST["cleanliness"] * boolean_ms:
-            budget.cut("cleanliness")
+            budget.cut("cleanliness", by="clock")  # outer limit (K18)
             notes.append("cleanliness report skipped: the time budget is used up")
         elif cleanliness_report is not None:
             t = time.perf_counter()
@@ -645,6 +808,8 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
                     ckw["deadline"] = deadline
                 clean = jsonable_tree(cleanliness_report(program, env.mesh, **ckw))
                 clean_line = format_cleanliness(clean)
+                if "deadline" in ckw and time.perf_counter() >= deadline:  # outer limit (K18): it may have acted
+                    budget.cut("cleanliness", by="clock")
             except Exception as e:
                 notes.append(f"cleanliness report failed ({type(e).__name__}: {e})")
                 clean = None
@@ -658,8 +823,8 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
     if program:
         if budget.left() * 1000.0 >= POST_COST["unexplained"] * boolean_ms:
             unexplained = residual_regions(env, program)
-        else:  # exact booleans against the target: past the budget only the voxel estimate
-            budget.cut("unexplained")
+        else:  # exact booleans against the target: past the budget only the voxel estimate (K18)
+            budget.cut("unexplained", by="clock")
             unexplained = residual_regions(env, program, exact=False)
     if unexplained is None or unexplained.get("method") != "exact":
         pu = _policy_unexplained(rec)
@@ -729,10 +894,11 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
             summary["res_auto"]["skipped"] = skipped
     timings = {k: round(float(out[k]), 3) for k in _STAGE_KEYS + ("repair_ms", "import_ms", "cleanup_ms",
                                                                      "passes_ms")}
-    for k in ("snap_ms", "params_ms", "exact_ms"):
+    for k in ("snap_ms", "params_ms", "exact_ms", "face_land_ms"):
         if k in ft:
             timings[k] = round(float(ft[k]), 3)
     timings["readback_ms"] = round(readback_ms, 3)
+    timings["target_solid_ms"] = round(boolean_s * 1000.0, 3)  # the reserve of K18 is made from it
     timings["finish_ms"] = round(finish_ms, 3)
     if step_ms is not None:
         timings["step_ms"] = round(step_ms, 3)
@@ -745,6 +911,13 @@ def _convert_prepared(prep, out_dir: Path, *, res, max_steps, policy, iou_done, 
     summary.update({k: timings[k] for k in _STAGE_KEYS})
     if clean is not None:
         summary["cleanliness"] = clean
+    if fi.get("snap") is not None:
+        summary["snap"] = fi["snap"]  # counted tries of the snap and what stopped it
+    if isinstance(fi.get("face_land"), dict):  # contract K23: judgements, moves, what stopped it
+        summary["face_land"] = {k: fi["face_land"].get(k) for k in ("judgements", "max_judgements", "stopped",
+                                                                     "iou_before", "iou_after", "candidates")
+                                if k in fi["face_land"]}
+        summary["face_land"]["moved"] = len(fi["face_land"].get("moved") or [])
     if fi.get("cleanup") is not None:
         summary["cleanup"] = fi["cleanup"]
         summary["removed_small"] = fi["cleanup"].get("removed_small", []) if isinstance(fi["cleanup"], dict) else []
@@ -884,8 +1057,8 @@ def _run_each(path, out_dir: Path, loaded, *, align, canonical, scale, notes, bu
     n_bodies = len(split_bodies(mesh0))
     results, dirs = [], []
     for k in range(n_bodies):
-        if k and budget.left() <= 0:
-            budget.cut("bodies")
+        if k and budget.left() <= 0:  # outer limit (K18)
+            budget.cut("bodies", by="clock")
             break
         tb = time.perf_counter()
         prep = prepare_mesh(path, align=align, canonical=canonical, scale=scale, body=k, loaded=loaded)
@@ -933,14 +1106,18 @@ def run_mesh2cad(path, out_dir, res="auto", max_steps: int = 32, policy="search"
                  step: bool = True, cleanup: bool = True, min_feature: float | None = None,
                  simplify_budget: float = 1e-3, body: str = "whole", profile=None, scale: float = 1.0,
                  canonical: bool = True, time_budget: float | None = DEFAULT_TIME_BUDGET,
-                 pass_budget_ms: float = AUTO_BUDGET_MS) -> dict:
+                 pass_work: float = AUTO_PASS_WORK, max_judgements: int | None = MAX_JUDGEMENTS,
+                 max_pass_work: float | None = MAX_PASS_WORK) -> dict:
     """Mesh file -> editable program (contracts C7, K9, K14, K17, K18). Writes trace.jsonl,
     program.json, program_raw.json, model.py, model.scad, model.stl, frame.json, params.json (when
     the parameter table exists), model.step (``step=True`` and CadQuery installed, after the timed
     part) and summary.json into ``out_dir``.
 
     ``res`` is ``"auto"`` (from the part's thinnest wall, with up to ``AUTO_MAX_PASSES`` passes when
-    the exact and voxel IoU disagree; ``pass_budget_ms`` bounds the passes) or an int (one pass).
+    the exact and voxel IoU disagree; ``pass_work`` bounds the passes in counted work units) or an
+    int (one pass). ``max_judgements`` (contract K16): exact judgements one pass may make, and
+    ``max_pass_work``: work units one pass may spend; a pass that reaches either stops
+    (``budget.by == "work"``); ``None`` = no limit.
     Each pass is judged by the exact IoU of its program; the finish stages (snap, clean-up,
     parameter table, export, acceptance) run once, on the kept pass. Returns the ``run.end`` data of
     the kept pass with ``status`` replaced by the accepted status (``converged`` only at an exact IoU
@@ -957,7 +1134,9 @@ def run_mesh2cad(path, out_dir, res="auto", max_steps: int = 32, policy="search"
     ``out_dir/body_<k>``. ``time_budget`` (seconds; 0 or None = none, contract K18) is a deadline,
     not a kill: the loop stops at its next decision, a pass that cannot finish is not started, the
     snap and then the clean-up are skipped, and the outputs are always written; ``budget`` in the
-    summary says what was cut. ``profile``: a profile file or dict (contract K8). ``scale``
+    summary says what was cut and ``budget.by`` what cut it first (``"work"``: the work limit,
+    ``"clock"``: the time budget; contract K21: only a run with ``by == "clock"`` may give another
+    program on another run). ``profile``: a profile file or dict (contract K8). ``scale``
     multiplies the input. ``policy`` is a name for :func:`make_policy` or a policy object."""
     ti = time.perf_counter()
     _preload()
@@ -989,7 +1168,8 @@ def run_mesh2cad(path, out_dir, res="auto", max_steps: int = 32, policy="search"
     loaded = load_mesh(path)
     kw = dict(res=res, max_steps=max_steps, policy=policy, iou_done=iou_done, beam=beam, depth=depth, step=step,
               cleanup=cleanup, min_feature=min_feature, simplify_budget=simplify_budget, preferred=preferred,
-              ranker=ranker, pass_budget_ms=pass_budget_ms, import_ms=import_ms, config_extra=cfg)
+              ranker=ranker, pass_work=pass_work, import_ms=import_ms, config_extra=cfg,
+              max_judgements=max_judgements, max_pass_work=max_pass_work)
     if body == "each":
         from .env import split_bodies
 

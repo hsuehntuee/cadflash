@@ -15,14 +15,29 @@ const AUTOPLAY = params.get("autoplay") === "1";
 
 const state = {
   reels: [], fromServer: false, health: null, stage: null, lastHud: null, seekToken: 0,
-  lastNow: 0, raf: 0, frames: 0, about: null, scale: 1, narrow: false,
+  lastNow: 0, raf: 0, frames: 0, about: null, scale: 1, narrow: false, layout: "design",
 };
+
+// what the margin is (decision 0054 item 9): the About drawer always carries this line
+const MARGIN_NOTE = "margin, on the step card and the chips: in a mesh run it is the chosen candidate's score as a share "
+  + "of the summed score of the candidates the search verified at that step; in a sketch run it is the fit quality "
+  + "times the chosen primitive's score lead (in fit cost) over the runner-up. It compares candidates with each other: "
+  + "it is not a probability that the choice is right.";
 
 const S = {
   ready: false, error: null, capture: CAPTURE, live: false, reels: [], index: -1,
   duration: 0, segments: [], time: 0, playing: false, frames: 0,
   load, seek, play, pause, setParam,
   hud: () => state.lastHud,
+  // for tests: the cameras of the last drawn frame and the views they drew (CSS pixels of the host)
+  probe: () => {
+    const st = state.stage;
+    const r = host.getBoundingClientRect();
+    return { layout: state.layout, scale: state.scale, host: { x: r.left, y: r.top, w: r.width, h: r.height },
+      cams: st && st.lastCams ? st.lastCams : null, views: st && st.views ? st.views() : null,
+      marks: st && st.editMarks ? st.editMarks() : null,
+      features: st && st.featureInfo ? st.featureInfo() : null };
+  },
   // for tests: the heads-up state at any t without drawing (stage.hud is pure)
   hudAt: (t) => (state.stage ? state.stage.hud(Math.max(0, Math.min(S.duration, Number(t) || 0))) : null),
 };
@@ -79,6 +94,7 @@ const PAGE = `
     <button id="sc-play" type="button" title="play / pause (space)"><svg viewBox="0 0 16 16"><path id="sc-play-icon" d="M4 2 L13 8 L4 14 Z"/></svg></button>
     <select id="sc-picker" title="part"></select>
     <button id="sc-about-btn" type="button">About</button>
+    <button id="sc-program-btn" type="button" aria-pressed="false">program</button>
     <div id="sc-timeline"><div class="track"><div class="ticks"></div><div class="fill"></div><div class="head"></div></div></div>
     <div id="h-clock" data-hud></div>
   </div>
@@ -114,14 +130,21 @@ function setClass(el, name, on) { el.classList.toggle(name, !!on); }
 
 // ---------------------------------------------------------------- layout
 
+// Three layouts of one design: the 1280 x 720 recording layout scaled to the window; a phone held
+// sideways (wider than high, at most 560 px high), 1120 x 520 design pixels scaled to the height
+// so that 15 design pixels stay at least 11 CSS pixels, the program column behind a button; and
+// under 900 px of width a 640 px wide column that scrolls.
 function layout() {
   const W = window.innerWidth, H = window.innerHeight;
-  const narrow = W < 900;
-  const dw = narrow ? 640 : 1280, dh = narrow ? 900 : 720;
+  const phone = W > H && H <= 560;
+  const narrow = !phone && W < 900;
+  const dw = phone ? 1120 : narrow ? 640 : 1280, dh = phone ? 520 : narrow ? 900 : 720;
   const s = narrow ? W / dw : Math.min(W / dw, H / dh);
   state.scale = s;
   state.narrow = narrow;
+  state.layout = phone ? "phone" : narrow ? "narrow" : "design";
   document.body.classList.toggle("narrow", narrow);
+  document.body.classList.toggle("phone", phone);
   stageEl.style.setProperty("--s", String(s));
   stageEl.style.width = `${dw * s}px`;
   stageEl.style.height = `${dh * s}px`;
@@ -162,8 +185,10 @@ function applyHud(h) {
   setText($("h-ops"), String(h.ops ?? 0));
   setText($("h-real"), `${fmtIntS(h.clock ? h.clock.realMs || 0 : 0)} ms`);
 
-  // view furniture
+  // view furniture; while the edit camera is close to the part, the view texts get a dark backing
   const heatShown = seg !== "intro" && seg !== "end";
+  const onPart = seg === "edit" || seg === "export";
+  for (const id of ["h-title-target", "h-title-rebuild", "h-counters", "h-legend", "h-note", "h-credit"]) setClass($(id), "on-part", onPart);
   setAlpha($("h-legend"), heatShown ? 1 : 0);
   setText($("h-note"), seg === "intro" ? "" : h.note || "");
   setAlpha($("h-note"), seg === "intro" || !h.note ? 0 : 1);
@@ -193,7 +218,7 @@ function applyHud(h) {
     setClass($("st-label"), "dim", !s.locked);
     const conf = s.confidenceShown ?? 0;
     $("st-bar").style.width = `${Math.round(Math.max(0, Math.min(1, conf)) * 1000) / 10}%`;
-    setText($("st-conf"), s.locked && s.confidence !== null ? `conf ${conf.toFixed(2)}` : "");
+    setText($("st-conf"), s.locked && s.confidence !== null ? `margin ${conf.toFixed(2)}` : "");
     setText($("st-ms"), s.locked && typeof s.ms.decide === "number" ? `decide ${s.ms.decide < 10 ? s.ms.decide.toFixed(1) : fmtIntS(s.ms.decide)} ms` : "");
     setAlpha(sc, 1);
   } else setAlpha(sc, 0);
@@ -539,6 +564,8 @@ async function load(i) {
   const factory = stages[reel.kind];
   if (typeof factory !== "function") throw new Error(`this page has no stage for reels of kind "${reel.kind}"`);
   const live = liveFor(reel, idx);
+  // one view (a sketch): the stage spans the width the second view would take (D2 item 6)
+  document.body.classList.toggle("one-view", reel.kind === "sketch");
   S.index = idx;
   state.stage = await factory(host, reel, { capture: CAPTURE, live });
   S.live = !!live;
@@ -604,12 +631,12 @@ async function openFile(file) {
 
 function showAbout(on) {
   const d = $("sc-about");
-  if (on && state.about) {
-    const a = state.about;
+  if (on) {
+    const a = state.about || { heading: "cadflash showcase", lines: [], links: [] };
     const c = d.querySelector(".content");
     c.replaceChildren();
     if (a.heading) { const h = document.createElement("h2"); h.textContent = a.heading; c.appendChild(h); }
-    for (const l of a.lines || []) { const p = document.createElement("p"); p.textContent = l; c.appendChild(p); }
+    for (const l of [...(a.lines || []), MARGIN_NOTE]) { const p = document.createElement("p"); p.textContent = l; c.appendChild(p); }
     for (const l of a.links || []) {
       const p = document.createElement("p"), x = document.createElement("a");
       x.textContent = l.text; x.href = l.href; x.rel = "noopener"; x.target = "_blank";
@@ -624,6 +651,12 @@ function installControls() {
   $("sc-picker").addEventListener("change", (e) => { load(e.target.value).catch(fail); });
   $("sc-about-btn").addEventListener("click", () => showAbout($("sc-about").hidden));
   $("sc-about-close").addEventListener("click", () => showAbout(false));
+  $("sc-program-btn").addEventListener("click", () => {
+    const on = !document.body.classList.contains("show-program");
+    document.body.classList.toggle("show-program", on);
+    $("sc-program-btn").setAttribute("aria-pressed", String(on));
+    if (!S.playing) drawNow(S.time);
+  });
   document.addEventListener("keydown", (e) => {
     if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "SELECT")) return;
     if (e.code === "Space") { e.preventDefault(); S.playing ? pause() : play(); }
@@ -663,7 +696,8 @@ async function init() {
   layout();
   installControls();
   state.about = readAbout();
-  document.body.classList.toggle("has-about", !!state.about);
+  // the drawer always has the margin note, so the About button is always there (not in capture)
+  document.body.classList.add("has-about");
   try {
     let reels = await readEmbedded();
     if (!reels.length && (location.protocol === "http:" || location.protocol === "https:")) {

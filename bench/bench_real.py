@@ -336,6 +336,7 @@ def summary_columns(summary: dict) -> dict:
     if isinstance(budget, dict):
         out["budget"] = budget
         out["budget_exhausted"] = bool(budget.get("exhausted"))
+        out["budget_by"] = budget.get("by")  # M4 (K18, K21): "work", "clock" or None
     tm = summary.get("timings")
     if isinstance(tm, dict):
         out["stage_ms"] = {k: round(float(v), 1) for k, v in tm.items() if isinstance(v, (int, float))}
@@ -431,6 +432,8 @@ def summarize(rows: list[dict]) -> dict:
         "crashed": sum(1 for r in rows if r.get("status") in ("crashed", "failed")),
         "budget_exhausted": sum(1 for r in rows if r.get("budget_exhausted")),
         "budget_reported": sum(1 for r in rows if "budget_exhausted" in r),
+        "budget_by_work": sum(1 for r in rows if r.get("budget_by") == "work"),
+        "budget_by_clock": sum(1 for r in rows if r.get("budget_by") == "clock"),
         "median_peak_mb": _med([r.get("peak_mb") for r in rows]),
         "max_peak_mb": max([r["peak_mb"] for r in rows if r.get("peak_mb") is not None], default=None),
         "multi_body_files": sum(1 for r in rows if ((r.get("bodies") or {}).get("n") or 1) > 1),
@@ -706,7 +709,8 @@ def main(argv=None) -> int:
         print(f"  {n:<15} exact {_fmt(iou, '.4f')} ({row.get('iou_method', '-')}) self {_fmt(row.get('self_iou'), '.4f')}"
               f" ops {row.get('n_ops')} clean {row.get('clean')} {row.get('status')} {_fmt(row.get('time_ms'), '.0f')} ms"
               f" peak {_fmt(row.get('peak_mb'), '.0f')} MB residual {row.get('largest_residual_kind', '-')}"
-              f"{' BUDGET' if row.get('budget_exhausted') else ''}", flush=True)
+              f"{' BUDGET' if row.get('budget_exhausted') else ''}"
+              f"{' (' + str(row['budget_by']) + ')' if row.get('budget_by') else ''}", flush=True)
 
     export_summ = check_exports(rows, jobs, out_root / "_work") if args.check_exports else None
 
@@ -746,7 +750,8 @@ def main(argv=None) -> int:
           f"{summ['converged_below_success']}; non-exact scoring: {summ['non_exact_method']}")
     print(f"time: median / p90 / max {_fmt(summ['median_time_ms'], '.0f')} / {_fmt(summ['p90_time_ms'], '.0f')} / "
           f"{_fmt(summ['max_time_ms'], '.0f')} ms; operations >= 20: {summ['ops_ge_20']}; budget exhausted: "
-          f"{summ['budget_exhausted']}/{summ['n']} (reported by {summ['budget_reported']})")
+          f"{summ['budget_exhausted']}/{summ['n']} (reported by {summ['budget_reported']}; by work "
+          f"{summ['budget_by_work']}, by clock {summ['budget_by_clock']})")
     print(f"memory: worker peak median / max {_fmt(summ['median_peak_mb'], '.0f')} / {_fmt(summ['max_peak_mb'], '.0f')} MB")
     if summ.get("residual_kind_volume_mm3"):
         kv = summ["residual_kind_volume_mm3"]

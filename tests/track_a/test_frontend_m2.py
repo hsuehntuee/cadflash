@@ -216,7 +216,7 @@ def test_no_second_pass_beyond_the_time_budget(files, tmp_path, monkeypatch):
     monkeypatch.setattr(A, "_stl_readback_iou", lambda mesh, env: (None, None))  # judge by the fake
     monkeypatch.setattr(A, "_thinnest_wall", lambda prep: (None, "none"))
     out = tmp_path / "budget"
-    r = _run(files / "box.stl", out, pass_budget_ms=1.0)
+    r = _run(files / "box.stl", out, pass_work=1.0)
     s = json.loads((out / "summary.json").read_text())
     assert len(s["passes"]) == 1 and s["res_auto"]["skipped"][0]["res"] == 96
     assert r["status"] == "approximate" and s["status"] == "approximate"

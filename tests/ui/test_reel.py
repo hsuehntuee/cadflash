@@ -549,3 +549,131 @@ def test_real_part_reel(tmp_path, time_bound):
     text = R.reel_text(reel)
     assert "Users" not in text and not DRIVE_PATH.search(text) and not BACKSLASH_PATH.search(text)
     assert reel["source"]["file"] == "thingi_65004.stl" and reel["target"]["mesh"]["n_vertices"] <= 40000
+
+
+# ---------------------------------------------------------------- package D2-demo: skins and revolve
+
+_BLOCK = {"op": "extrude", "params": {"plane": "XY", "profile": {"type": "rect", "cx": 0.0, "cy": 0.0, "w": 81.9291, "h": 60.0},
+                                      "z0": 0.0, "z1": 24.7239, "mode": "add"}}
+# decision 0054 item 1: the cavity written with four decimals ends 0.00005 mm short of the +x face
+_CAVITY = {"op": "extrude", "params": {"plane": "XZ", "profile": {"type": "polygon", "points": [
+    [-39.0, 1.0], [40.9645, 1.0], [40.9645, 24.7239], [-39.0, 24.7239]]}, "z0": -28.4, "z1": 28.4, "mode": "cut"}}
+
+
+def _case_payloads(monkeypatch, flush: bool):
+    with monkeypatch.context() as m:
+        if not flush:
+            m.setattr(R._States, "_flush", staticmethod(lambda a, extent, tol=R.FLUSH_TOL_MM: a))
+        st = R._States()
+        st.push(_BLOCK)
+        return R._solid_payload(st.push(_CAVITY))
+
+
+def _with_states(reel, state, final):
+    r = copy.deepcopy(_clean(reel))
+    for s in r["steps"]:
+        s["state"] = state
+    r["final"]["mesh"] = final
+    return r
+
+
+def test_skin_check_finds_the_four_decimal_cavity_of_decision_0054(gen_reel, monkeypatch):
+    skin = _case_payloads(monkeypatch, flush=False)
+    fixed = _case_payloads(monkeypatch, flush=True)
+    v, f = R.decode_mesh(skin)
+    area = R.inward_box_area(v, f, 0, 1, float(v[:, 0].max()))
+    assert area > 1000.0, area   # measured 1,347.5 mm2 on the +x face
+    v2, f2 = R.decode_mesh(fixed)
+    assert all(R.inward_box_area(v2, f2, a, sd, float((v2.min(0), v2.max(0))[sd][a])) <= R.SKIN_MAX_MM2
+               for a in range(3) for sd in (0, 1))
+    # the replay without the flush fix: rejected, naming the state and the face
+    with pytest.raises(ValueError, match=r"reel\.steps\[0\]\.state: .*mm2 of inward-facing triangles on the \+x face"):
+        R.validate_reel(_with_states(gen_reel, skin, fixed))
+    # with the fix: accepted
+    R.validate_reel(_with_states(gen_reel, fixed, fixed))
+    # a skin the final mesh has too is the product's own and is not the reel's to refuse
+    R.validate_reel(_with_states(gen_reel, skin, skin))
+
+
+def test_skin_check_ignores_a_small_sliver():
+    # one inward triangle of 0.5 mm2 on the top face of a unit-free box: under the 1 mm2 limit
+    v = np.array([[0, 0, 0], [10, 0, 0], [0, 10, 0], [0, 0, 10], [1, 0, 10], [0, 1, 10]], np.float32)
+    f = np.array([[3, 5, 4]], np.uint32)   # normal -z on the top plane z = 10
+    assert R.inward_box_area(v, f, 2, 1, 10.0) == pytest.approx(0.5)
+    assert R.inward_box_area(v, f, 2, 0, 0.0) == 0.0
+
+
+def _revolve_run(gen_run, tmp_path):
+    """The generated run with one step's chosen action (and one candidate of another step)
+    turned into a revolve (contract K22): a boss turned about Z on the plate."""
+    import shutil
+
+    run = tmp_path / "run"
+    shutil.copytree(gen_run, run)
+    evs = read_trace(run / "trace.jsonl")
+    steps = sorted({e["step"] for e in evs if e["type"] == "exec.applied" and e["data"].get("ok")})
+    lo, hi = evs[0]["data"]["input"]["bounds"]
+    cx, cy, top = (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, hi[2]
+    # a boss on the top face, inside the part's footprint (the axis position is in world mm)
+    rev = {"op": "revolve", "params": {"axis": "Z", "cx": round(cx, 4), "cy": round(cy, 4),
+                                       "profile": [[0.0, top - 1.0], [4.0, top - 1.0], [4.0, top + 3.0], [0.0, top + 3.0]],
+                                       "mode": "add"}}
+    last = steps[-1]
+    for e in evs:
+        if e.get("step") == last and e["type"] in ("exec.applied", "decision.chosen"):
+            e["data"]["action"] = copy.deepcopy(rev)
+            if e["type"] == "decision.chosen":
+                e["data"]["label"] = "add revolve about Z"
+        if e.get("step") == last and e["type"] == "decision.candidates" and e["data"].get("candidates"):
+            e["data"]["candidates"][0]["action"] = copy.deepcopy(rev)
+        if e.get("step") == steps[0] and e["type"] == "decision.candidates" and len(e["data"].get("candidates") or []) > 1:
+            e["data"]["candidates"][-1]["action"] = dict(copy.deepcopy(rev), params=dict(rev["params"], mode="cut"))
+    (run / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in evs), encoding="utf-8")
+    return run, rev
+
+
+@pytest.mark.parametrize("kernel_knows", [True, False])
+def test_reel_with_a_revolve_builds_whether_or_not_the_kernel_knows_it(gen_run, tmp_path, monkeypatch, capsys, kernel_knows):
+    from cadflash.track_a import mesh_kernel as mk
+
+    run, rev = _revolve_run(gen_run, tmp_path)
+    if not kernel_knows:
+        real_apply, real_tool = mk._apply_action, mk.action_to_manifold
+
+        def apply(state, a, segments):
+            if a.op == "revolve":
+                raise ValueError("unknown op 'revolve'")
+            return real_apply(state, a, segments)
+
+        def tool(action, *a, **k):
+            if action.op == "revolve":
+                raise ValueError("unknown op 'revolve'")
+            return real_tool(action, *a, **k)
+
+        monkeypatch.setattr(mk, "_apply_action", apply)
+        monkeypatch.setattr(mk, "action_to_manifold", tool)
+    reel = R.build_reel(run, credit="generated by cadflash (plate_holes, seed 0)", generated=True, sweeps=None)
+    R.validate_reel(reel)
+    last = reel["steps"][-1]
+    assert last["chosen"]["mode"] == "add" and last["chosen"]["op"] == "revolve"
+    assert R._mode(rev) == "add" and R._mode(dict(rev, params=dict(rev["params"], mode="cut"))) == "cut"
+    assert "revolve" in R.GHOST_KINDS
+    ghosts = [c["ghost"] for c in last["candidates"] if c["chosen"]]
+    err = capsys.readouterr().err
+    if kernel_knows:
+        from cadflash.core.dsl import Action
+
+        try:   # package V's kernel builds the kind; before it lands this raises and nothing is shown
+            known = mk.action_to_manifold(Action.from_dict(rev)) is not None
+        except Exception:
+            known = False
+        if known:
+            assert ghosts[0] is not None   # the ghost is the kernel's tool solid
+            assert _volume(last["state"]) > _volume(reel["steps"][-2]["state"]) + 1.0
+        else:
+            assert ghosts == [None]
+    else:
+        assert ghosts == [None]   # silent: no ghost, no error
+        assert _volume(last["state"]) == pytest.approx(_volume(reel["steps"][-2]["state"]), rel=1e-9)
+        assert any("cannot build 'revolve'" in w for w in reel.get("warnings", []))
+        assert "revolve" in err

@@ -76,6 +76,7 @@ body.capture, body.capture * { cursor: none !important; }
 #h-phase.verify { color: #fff; border-color: rgba(255, 255, 255, 0.7); background: rgba(255, 255, 255, 0.08); }
 #h-status { left: calc(746 * var(--u)); top: calc(65 * var(--u)); }
 #h-status.ok { color: var(--add); border-color: var(--add); }
+.on-part { background: rgba(10, 13, 19, 0.78); border-radius: calc(4 * var(--u)); padding: 0 calc(6 * var(--u)); margin-left: calc(-6 * var(--u)); }
 #h-headline { left: calc(16 * var(--u)); width: calc(984 * var(--u)); top: calc(540 * var(--u)); text-align: center; font-size: calc(40 * var(--u)); font-weight: 700; letter-spacing: -0.02em; color: #fff; text-shadow: 0 0 calc(18 * var(--u)) rgba(0, 0, 0, 0.9); line-height: 1.2; }
 
 /* step card */
@@ -163,7 +164,9 @@ body.has-about #sc-about-btn { display: block; }
 #sc-timeline .ticks i.step { top: calc(-1 * var(--u)); height: calc(6 * var(--u)); background: rgba(255, 255, 255, 0.25); }
 #sc-timeline .head { position: absolute; top: 50%; width: calc(10 * var(--u)); height: calc(10 * var(--u)); margin: calc(-5 * var(--u)) 0 0 calc(-5 * var(--u)); border-radius: 50%; background: #fff; }
 #h-clock { white-space: nowrap; color: var(--ink); max-width: calc(560 * var(--u)); overflow: hidden; text-overflow: ellipsis; }
-body.capture #sc-play, body.capture #sc-picker, body.capture #sc-about-btn { display: none !important; }
+#sc-program-btn { display: none; font-family: var(--sans); font-size: calc(15 * var(--u)); background: none; color: var(--ink-dim); border: 1px solid rgba(255, 255, 255, 0.25); border-radius: calc(4 * var(--u)); cursor: pointer; }
+#sc-program-btn[aria-pressed="true"] { color: var(--chosen); border-color: var(--chosen); }
+body.capture #sc-play, body.capture #sc-picker, body.capture #sc-about-btn, body.capture #sc-program-btn { display: none !important; }
 
 /* overlays outside the stage */
 #sc-drop { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: var(--bg); z-index: 5; }
@@ -177,6 +180,9 @@ body.capture #sc-play, body.capture #sc-picker, body.capture #sc-about-btn { dis
 #sc-about h2 { font-size: 20px; margin: 8px 0 12px; }
 #sc-about-close { float: right; font-size: 15px; background: none; border: 1px solid rgba(255, 255, 255, 0.3); color: var(--ink); border-radius: 4px; cursor: pointer; }
 #sc-error { position: fixed; left: 50%; top: 24px; transform: translateX(-50%); max-width: 80vw; padding: 10px 16px; background: #3a1010; border: 1px solid var(--cut); border-radius: 6px; color: #fff; font-size: 16px; z-index: 7; }
+
+/* one view (a sketch run): the stage takes the width of both views; the program column lies over its right edge */
+body.one-view #sc-host { width: calc(1248 * var(--u)); }
 
 /* under 900 px of width: a 640 px wide design, the program column below the views */
 body.narrow #sc-stage { height: 900px; }
@@ -201,3 +207,42 @@ body.narrow #h-param { height: auto; }
 body.narrow #h-endcard { left: calc(8 * var(--u)); width: calc(624 * var(--u)); top: calc(240 * var(--u)); }
 body.narrow #h-endcard .cmd { font-size: calc(24 * var(--u)); }
 body.narrow #sc-bottom { top: calc(836 * var(--u)); height: calc(56 * var(--u)); flex-wrap: wrap; }
+
+/* a phone held sideways (wider than high, at most 560 px high): a 1120 x 520 design scaled to the height,
+   brand, file and metric strip on one line, the two views side by side, the program column behind a button */
+body.phone #sc-stage { height: 520px; }
+body.phone #h-brand { left: calc(12 * var(--u)); top: calc(7 * var(--u)); font-size: calc(20 * var(--u)); }
+body.phone #h-file { left: calc(98 * var(--u)); top: calc(8 * var(--u)); max-width: calc(340 * var(--u)); }
+body.phone #h-metrics { right: calc(10 * var(--u)); top: calc(2 * var(--u)); height: calc(36 * var(--u)); gap: calc(6 * var(--u)); }
+body.phone #h-metrics .lab { margin-left: calc(4 * var(--u)); }
+body.phone #h-metric-name { min-width: 0; }
+body.phone #h-metric-value { min-width: calc(80 * var(--u)); }
+body.phone #h-metric-delta { min-width: calc(54 * var(--u)); }
+body.phone #h-spark { width: calc(40 * var(--u)); }
+body.phone #h-ops { min-width: calc(24 * var(--u)); }
+body.phone #h-real { min-width: calc(120 * var(--u)); }
+body.phone #h-metrics .big { font-size: calc(22 * var(--u)); }
+body.phone #sc-host { left: calc(8 * var(--u)); top: calc(40 * var(--u)); width: calc(1104 * var(--u)); height: calc(440 * var(--u)); }
+body.phone #h-title-target { left: calc(20 * var(--u)); top: calc(48 * var(--u)); }
+body.phone #h-counters { left: calc(20 * var(--u)); top: calc(70 * var(--u)); }
+body.phone #h-legend { left: calc(20 * var(--u)); top: calc(408 * var(--u)); }
+body.phone #h-note { left: calc(20 * var(--u)); top: calc(430 * var(--u)); max-width: calc(520 * var(--u)); overflow: hidden; text-overflow: ellipsis; }
+body.phone #h-credit { left: calc(20 * var(--u)); top: calc(454 * var(--u)); max-width: calc(520 * var(--u)); }
+body.phone #h-title-rebuild { left: calc(582 * var(--u)); top: calc(48 * var(--u)); }
+body.phone #h-phase { left: calc(676 * var(--u)); top: calc(45 * var(--u)); }
+body.phone #h-status { left: calc(794 * var(--u)); top: calc(45 * var(--u)); }
+body.phone #h-headline { left: calc(8 * var(--u)); width: calc(1104 * var(--u)); top: calc(330 * var(--u)); font-size: calc(32 * var(--u)); }
+body.phone #h-step { left: calc(576 * var(--u)); top: calc(386 * var(--u)); width: calc(524 * var(--u)); }
+body.phone #st-label { max-width: calc(500 * var(--u)); }
+body.phone #h-badges { left: calc(576 * var(--u)); top: calc(362 * var(--u)); width: calc(524 * var(--u)); }
+body.phone #h-program { display: none; left: calc(842 * var(--u)); top: calc(76 * var(--u)); width: calc(262 * var(--u)); height: calc(398 * var(--u)); background: rgba(17, 23, 35, 0.94); z-index: 2; }
+body.phone.show-program #h-program { display: block; }
+body.phone #h-program .lines { height: calc(358 * var(--u)); }
+body.phone #h-param { left: calc(20 * var(--u)); top: calc(96 * var(--u)); width: calc(300 * var(--u)); background: rgba(17, 23, 35, 0.94); }
+body.phone #h-param .spacer { height: calc(20 * var(--u)); }
+body.phone #h-code { left: calc(20 * var(--u)); top: calc(96 * var(--u)); width: calc(524 * var(--u)); height: calc(291 * var(--u)); overflow: hidden; background: rgba(17, 23, 35, 0.94); }
+body.phone #h-endcard { left: calc(8 * var(--u)); width: calc(1104 * var(--u)); top: calc(170 * var(--u)); }
+body.phone #h-endcard .cmd { font-size: calc(28 * var(--u)); }
+body.phone #sc-bottom { top: calc(482 * var(--u)); height: calc(38 * var(--u)); gap: calc(10 * var(--u)); padding: 0 calc(10 * var(--u)); }
+body.phone #h-clock { max-width: calc(470 * var(--u)); }
+body.phone #sc-program-btn { display: block; }

@@ -121,9 +121,10 @@ def test_extra_box_touching_the_target_is_not_an_extra_body():
 
 
 def test_thin_sliver_is_small_features_and_a_thin_fin_is_thin_wall():
-    # the program stops 0.1 mm below the target's top face: a 60 x 40 x 0.1 sliver
+    # the program stops 0.1 mm below the target's top face: a 60 x 40 x 0.1 sliver (M3 kinds;
+    # since M4 the same region is an offset skin, see the tests below)
     prog = [ext(rect(0, 0, 60, 40), 0, 19.9)]
-    r = only(classify_residual(prog, mesh(block_solid())))
+    r = only(classify_residual(prog, mesh(block_solid()), skin=False))
     assert r["kind"] == "small_features" and r["sign"] == "missing"
     # a 1 mm fin of 40 x 15 on top that the program lacks; min_feature 0.5 -> thin wall
     fin = m3d.Manifold.cube((1.0, 40.0, 15.0)).translate((0, -20, 20))
@@ -178,3 +179,65 @@ def test_thin_curved_skin_is_curved_not_small_features():
     cap = m3d.Manifold.sphere(R, 256).translate((0, 0, 20.3 - R)) ^ m3d.Manifold.cube((40, 40, 5)).translate((-20, -20, 20))
     r = only(classify_residual(BLOCK, mesh(block_solid() + cap), hints={"min_feature": 0.4}))
     assert r["kind"] == "curved" and r["sign"] == "missing"
+
+
+# ---------------------------------------------------------------- M4: offset_skin (contract K15)
+
+def residual_volume(prog, target_solid) -> float:
+    S = program_to_manifold(prog)
+    return float((target_solid - S).volume()) + float((S - target_solid).volume())
+
+
+def test_face_misplaced_by_less_than_min_feature_is_offset_skin():
+    # the top face sits 0.1 mm low (missing skin) and the +x face 0.2 mm out (extra skin)
+    prog = [ext(rect(0.1, 0, 60.2, 40), 0, 19.9)]
+    regs = classify_residual(prog, mesh(block_solid()), hints={"min_feature": 0.5})
+    kinds = {(r["sign"], r["kind"]) for r in regs}
+    assert ("missing", "offset_skin") in kinds and ("extra", "offset_skin") in kinds, regs
+    top = only(regs, "missing")
+    assert top["volume_mm3"] == pytest.approx(60 * 40 * 0.1, rel=0.01)
+    assert top["min"][2] == pytest.approx(19.9) and top["max"][2] == pytest.approx(20.0)
+
+
+def test_misplaced_side_face_of_a_slot_is_offset_skin():
+    # a 10 mm slot cut 0.3 mm too wide on one side: the skin lies along the slot's wall
+    target = block_solid() - m3d.Manifold.cube((10, 40, 10)).translate((-5, -20, 10))
+    prog = BLOCK + [ext(rect(-0.15, 0, 10.3, 40), 10, 20, "cut")]
+    r = only(classify_residual(prog, mesh(target), hints={"min_feature": 0.5}))
+    assert r["kind"] == "offset_skin" and r["sign"] == "missing"
+
+
+def test_missing_feature_thinner_than_min_feature_is_small_features():
+    # a 0.2 mm pad of 10 x 10 on top of the block: thin, along the program's top face, but it
+    # does not have that face's outline (a detail, not a misplaced face)
+    pad = m3d.Manifold.cube((10, 10, 0.2)).translate((-5, -5, 20))
+    r = only(classify_residual(BLOCK, mesh(block_solid() + pad), hints={"min_feature": 0.5}))
+    assert r["kind"] == "small_features" and r["sign"] == "missing"
+    # a 0.3 mm fin standing free of every program face
+    fin = m3d.Manifold.cube((0.3, 20, 10)).translate((0, -10, 20))
+    r = only(classify_residual(BLOCK, mesh(block_solid() + fin), hints={"min_feature": 0.5}))
+    assert r["kind"] == "small_features"
+
+
+def test_misplaced_face_thicker_than_min_feature_is_not_offset_skin():
+    prog = [ext(rect(0, 0, 60, 40), 0, 19.0)]  # 1 mm low, min_feature 0.5
+    r = only(classify_residual(prog, mesh(block_solid()), hints={"min_feature": 0.5}))
+    assert r["kind"] != "offset_skin"
+    assert r["kind"] == "thin_wall"
+
+
+def test_kind_volumes_sum_to_the_residual_volume():
+    target = block_solid() + m3d.Manifold.cube((10, 10, 0.2)).translate((-5, -5, 20)) \
+        - m3d.Manifold.cube((8, 8, 6)).translate((10, 0, 14))
+    prog = [ext(rect(0.1, 0, 60.2, 40), 0, 19.9), ext(rect(-25, -15, 4, 4), 19.9, 23)]
+    regs = classify_residual(prog, mesh(target), hints={"min_feature": 0.5}, max_regions=100)
+    kv = kind_volumes(regs)
+    assert "offset_skin" in kv and kv["offset_skin"] > 0
+    assert sum(kv.values()) == pytest.approx(residual_volume(prog, target), rel=1e-6)
+
+
+def test_skin_off_gives_the_m3_kinds_and_legacy_kind_maps_offset_skin():
+    prog = [ext(rect(0, 0, 60, 40), 0, 19.9)]
+    assert only(classify_residual(prog, mesh(block_solid()), skin=False))["kind"] == "small_features"
+    assert RK.legacy_kind("offset_skin") == "small_features"
+    assert RK.legacy_kind("cone") == "cone"

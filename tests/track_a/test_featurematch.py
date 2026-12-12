@@ -42,7 +42,7 @@ def test_kinds_of_features():
                     ext({"type": "circle", "cx": -10, "cy": 10, "r": 2}, -1, 7, "cut")]
     kinds = sorted(f.kind for f in program_features(prog))
     assert kinds == ["boss", "fillet", "hole", "hole", "hole", "pocket"]
-    assert set(COMPATIBLE) == {"hole", "boss", "pocket", "fillet"}
+    assert set(COMPATIBLE) == {"hole", "boss", "pocket", "fillet", "revolve"}  # revolve: M4 (contract K22)
 
 
 def test_tolerance_is_0_1_mm_or_1_percent():

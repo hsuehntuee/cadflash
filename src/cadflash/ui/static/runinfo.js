@@ -17,8 +17,13 @@ export const REGION_KINDS = {
 };
 export const KIND_ORDER = Object.keys(REGION_KINDS);
 
+// kinds added after M3 that this legend shows as their M3 kind (contract K15):
+// offset_skin, a skin along program faces placed slightly off, is shown as small_features
+export const LEGACY_KINDS = { offset_skin: "small_features" };
+
 export function regionKind(kind) {
-  return REGION_KINDS[kind] ? kind : "unknown";
+  if (REGION_KINDS[kind]) return kind;
+  return LEGACY_KINDS[kind] || "unknown";
 }
 
 // unexplained.regions[] -> [{kind, label, role, hint, sign, volume, frac, min, max}], invalid entries dropped

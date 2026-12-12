@@ -8,6 +8,9 @@ import { decodeImage } from "./trace.js";
 // ------------------------------------------------------------------ constants
 
 const SEG = { intro: 0.6, scan: 1.0, beat: 0.35, fitMax: 3.5, beatMin: 0.15, constraints: 0.8, export: 0.9 };
+// a snap group (consecutive snaps of one kind) gets GROUP_BEAT of the constraints segment, which
+// grows from SEG.constraints up to CON_MAX; each group's entities stay lit for at least GROUP_BEAT
+const GROUP_BEAT = 0.25, CON_MAX = 2.5, FLASH_IN = 0.06, FLASH_OUT = 0.35;
 const SEG_LABEL = { intro: "Sketch", scan: "Scan", fit: "Fit", constraints: "Constraints", export: "Export" };
 const GEOMETRIC = new Set(["line", "arc", "circle", "polyline"]);
 const MAX_GHOSTS = 3;
@@ -222,6 +225,13 @@ function buildModel(reel) {
   steps.forEach((st, i) => { if (!st.isSnap) lastFit = i; });
   const fitSteps = steps.slice(0, lastFit + 1), conSteps = steps.slice(lastFit + 1);
   const nFit = fitSteps.length;
+  // snap groups: consecutive constraint steps of one kind (axis x4, weld x8, ... are one group each)
+  const groups = [];
+  for (const st of conSteps) {
+    const kind = String((st.params && st.params.kind) || st.op);
+    const last = groups[groups.length - 1];
+    if (last && last.kind === kind) last.steps.push(st); else groups.push({ kind, steps: [st] });
+  }
   const beat = nFit ? (nFit * SEG.beat > SEG.fitMax ? Math.max(SEG.beatMin, SEG.fitMax / nFit) : SEG.beat) : 0;
   const segs = [];
   let t = 0;
@@ -229,12 +239,18 @@ function buildModel(reel) {
   push("intro", SEG.intro);
   push("scan", SEG.scan);
   push("fit", nFit * beat);
-  push("constraints", conSteps.length ? SEG.constraints : 0);
+  push("constraints", groups.length ? Math.min(CON_MAX, Math.max(SEG.constraints, GROUP_BEAT * groups.length)) : 0);
   push("export", SEG.export);
   const seg = Object.fromEntries(segs.map((g) => [g.id, g]));
-  const conBeat = conSteps.length ? SEG.constraints / conSteps.length : 0;
   fitSteps.forEach((st, i) => { st.t0 = seg.fit.t0 + i * beat; st.t1 = st.t0 + beat; st.seg = "fit"; });
-  conSteps.forEach((st, i) => { st.t0 = seg.constraints.t0 + i * conBeat; st.t1 = st.t0 + conBeat; st.seg = "constraints"; });
+  // each group an equal slot, its steps sharing the slot; its entities lit from the slot's start
+  // for at least GROUP_BEAT (past the slot's end when more than CON_MAX / GROUP_BEAT groups share it)
+  const slot = groups.length ? (seg.constraints.t1 - seg.constraints.t0) / groups.length : 0;
+  groups.forEach((g, gi) => {
+    g.t0 = seg.constraints.t0 + gi * slot; g.t1 = g.t0 + slot; g.hold = Math.max(g.t1, g.t0 + GROUP_BEAT);
+    const d = slot / g.steps.length;
+    g.steps.forEach((st, j) => { st.t0 = g.t0 + j * d; st.t1 = st.t0 + d; st.seg = "constraints"; st.group = g; });
+  });
   steps.forEach((st, i) => { st.index = i; });
 
   // real clock: the scan segment shows step 0's observe time; each beat runs to its step's last event;
@@ -289,7 +305,7 @@ function buildModel(reel) {
   const fileName = base(src.file) || base(input.path) || "sketch.png";
   const W = (src.width ?? input.w ?? (target && target.w)) || null, H = (src.height ?? input.h ?? (target && target.h)) || null;
   return {
-    s, extent, content, steps, fitSteps, conSteps, segs, seg, beat, duration: t, totalMs, slowdown, scanReal,
+    s, extent, content, steps, fitSteps, conSteps, groups, segs, seg, beat, duration: t, totalMs, slowdown, scanReal,
     regions, nLoops, initCov: num(initMetrics.coverage) ?? 0, initErr: (init && init.data && init.data.error) || null,
     finalEnts, finalCov, finalErr: err, status: ed.status || ed.summary_status || null, stop,
     dims: { bbox: fb, big }, outputs, target, fileName, imgW: W, imgH: H,
@@ -763,14 +779,27 @@ function createSketchStage(host, reel, opts = {}) {
     if (seg === "fit" || seg === "constraints" || seg === "export") {
       const glyphFade = seg === "export" ? 1 - ease(ramp01(ue, 0, 0.35)) : 1;
       const cur = seg === "export" ? model.finalEnts : (st ? (st.isSnap && L.su >= 0.5 ? st.after : st.before) : []);
+      // the entities a snap group joins flash amber together (cut colour for a reverted snap)
+      if (seg !== "export") {
+        model.groups.forEach((g) => {
+          const flash = groupFlash(g, t);
+          if (flash <= 0.001) return;
+          const seen = new Set();
+          for (const s2 of g.steps) {
+            for (const e of relatedEntities(s2, cur.length ? cur : s2.after)) {
+              const key = entKey(e) + (s2.reverted ? "r" : "");
+              if (seen.has(key)) continue;
+              seen.add(key);
+              glowPts(ctx, V, samplePts(e), s2.reverted ? C.cut : C.amber, 0.9 * flash, 2.4 * k);
+            }
+          }
+        });
+      }
       for (const s2 of model.steps) {
         if (!s2.isSnap || t < s2.t0) continue;
         const age = t - (s2.t0 + 0.25 * (s2.t1 - s2.t0));
         const kind = String(s2.params.kind || "");
         const rel = relatedEntities(s2, cur.length ? cur : s2.after);
-        // the related entities flash amber
-        const flash = age < 0 ? ease(ramp01(t, s2.t0, s2.t0 + 0.25 * (s2.t1 - s2.t0))) : Math.max(0, 1 - age / 0.35);
-        if (flash > 0.001 && seg !== "export") for (const e of rel) glowPts(ctx, V, samplePts(e), s2.reverted ? C.cut : C.amber, 0.9 * flash, 2.4 * k);
         if (age < 0) continue;
         const pop = ease(age / 0.12);
         let a = glyphFade * pop, col = mix(C.amber, C.white, ease(age / 0.4));
@@ -786,6 +815,14 @@ function createSketchStage(host, reel, opts = {}) {
       ctx.fillStyle = rgba([0, 0, 0], 1 - ease(L.u / 0.5));
       ctx.fillRect(0, 0, W, H);
     }
+  }
+
+  // how lit the entities of snap group g are at t: in over FLASH_IN, on until g.hold, out over FLASH_OUT
+  function groupFlash(g, t) {
+    if (t < g.t0) return 0;
+    if (t < g.t0 + FLASH_IN) return ease((t - g.t0) / FLASH_IN);
+    if (t <= g.hold) return 1;
+    return Math.max(0, 1 - (t - g.hold) / FLASH_OUT);
   }
 
   // one fit beat: ghosts, lock in amber, drawn along its length, settles to white with nodes
@@ -827,7 +864,7 @@ function createSketchStage(host, reel, opts = {}) {
     let [x, y] = midPoint(pts);
     if (st.entity.op === "circle") { x = st.entity.params.cx; y = st.entity.params.cy + st.entity.params.r; }
     const parts = [];
-    if (st.confidence !== null) parts.push(`conf ${st.confidence.toFixed(3)}`);
+    if (st.confidence !== null) parts.push(`margin ${st.confidence.toFixed(3)}`);
     if (st.rmsPx !== null) parts.push(`fit ${st.rmsPx.toFixed(2)} px`);
     return { x: clamp(V.X(x) / V.W), y: clamp(V.Y(y) / V.H), text: parts.join("  "), kind: "entity", alpha: clamp(alpha) };
   }
@@ -975,12 +1012,15 @@ function createSketchStage(host, reel, opts = {}) {
     },
     hud,
     resize() { if (images) sizeCanvas(); },
+    // for tests: how lit each snap group's entities are at t (the amber flash), in group order
+    snapFlash(t) { return model.groups.map((g) => groupFlash(g, t)); },
     setParam() { return Promise.resolve({ ms: null, source: null }); },
     dispose() { disposed = true; if (canvas.parentNode) canvas.parentNode.removeChild(canvas); },
     // for tests and for the recording's provenance: what the timeline was built from
     info() {
       return {
         steps: model.steps.length, fitSteps: model.fitSteps.length, constraintSteps: model.conSteps.length,
+        snapGroups: model.groups.map((g) => ({ kind: g.kind, steps: g.steps.length, t0: g.t0, t1: g.t1, hold: g.hold })),
         beat: model.beat, totalMs: model.totalMs, slowdown: model.slowdown, finalCoverage: model.finalCov,
         entities: model.finalEnts.length, loops: model.nLoops,
       };

@@ -195,7 +195,7 @@ def test_readme_top_section_opens_with_the_hero():
     assert "docs/media/hero.mp4" in hero
     assert "Playback is slowed; the clock in the clip is the real one." in top
     assert "docs/media/sketch.gif" in top and "docs/gallery/index.html" in top
-    assert "docs/results/m3-report.md" in top
+    assert "#measured-numbers-m4" in top
     assert "## Status and limits" in README.read_text(encoding="utf-8")
 
 
@@ -215,3 +215,18 @@ def test_readme_caption_numbers_come_from_hero_json():
     for e in expect:
         assert e in cap, (e, cap)
     assert h["input"]["credit"].split(",")[0] in cap
+
+
+def test_recorder_media_option_leaves_docs_media_alone(tmp_path):
+    import record_demo as rd
+
+    assert rd.media_dir(None) == rd.ROOT / "docs" / "media"
+    assert rd.media_dir("cadflash_out/demoD2/media") == rd.ROOT / "cadflash_out" / "demoD2" / "media"
+    assert rd.media_dir(str(tmp_path)) == tmp_path
+    old = rd.MEDIA
+    try:
+        rd.MEDIA = tmp_path
+        p = rd.write_hero_json("hero", {"x": 1})
+        assert p.parent == tmp_path and json.loads(p.read_text(encoding="utf-8"))["hero"] == {"x": 1}
+    finally:
+        rd.MEDIA = old

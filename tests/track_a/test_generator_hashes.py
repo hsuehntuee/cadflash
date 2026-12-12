@@ -92,3 +92,42 @@ def test_generator_seeds_0_to_31_unchanged(family):
     got = [sample_hash(generate(seed, family)) for seed in range(32)]
     changed = [seed for seed in range(32) if got[seed] != GOLDEN[family][seed]]
     assert not changed, f"{family}: seeds {changed} changed"
+
+
+# M4 (package V): one revolve per part (generator.generate_revolve, the 'revolve' variant of
+# a_mesh_v2), seeds 0-7, recorded when the family was added. The six families above are unchanged.
+GOLDEN_REVOLVE = {
+    "plate_holes": [
+        "25eca9191a86584c", "2549f1b5860aae9b", "04d81f2f600cfad3", "80e286c8a783da2b",
+        "ab0735239ce4966e", "dc4b5f5660847b44", "ce7758e05d1db4d3", "5eeef1ce8bb4d38a",
+    ],
+    "plate_slot_rounded": [
+        "537a47773f64e731", "ca368af8ccf0c5bf", "428195a78af1e669", "f91879c4522b4b53",
+        "6dbbdf85084b19f7", "0554fa61679ba2fb", "39e4431704a0df89", "1b97be98d1c352e4",
+    ],
+    "l_bracket": [
+        "47be9ebc3ae25d31", "66491a58f63f478e", "ac44d37b99d3b423", "8ab1f63fb58e0bde",
+        "e9435c97d5da63a1", "4369d801482c18f4", "81c17694151ef3b5", "0b349dc5d2e55668",
+    ],
+    "stepped_block": [
+        "8c514af0730424d9", "973794260a75bd0b", "74d3c4e0ef497395", "39a7e80b5c7487b1",
+        "74efee4ee61b7ec2", "85549775c1f84e73", "275af4e9010632d8", "c2dadad4dd332e5e",
+    ],
+    "flange": [
+        "89fe4729f811291c", "06a85eeb51fd3b19", "cd4f39dfccb493a9", "e425224b9337f93c",
+        "61428e7ccb1ad836", "7784f9f199712fca", "dad7d23f413b25cb", "bd807b0d92ffc4cd",
+    ],
+    "block_pocket_boss": [
+        "6ea1b8630e49cf88", "a1391044ceb8fd9d", "06ac251949ed1407", "c6786a67b8d47262",
+        "d0fa9d355e5dbbc2", "b766e0a24b1fc6e6", "77323d63266b7506", "560a069f6cba1f1a",
+    ],
+}
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_revolve_variant_seeds_0_to_7_unchanged(family):
+    from cadflash.track_a.generator import generate_revolve
+
+    got = [sample_hash(generate_revolve(seed, family)) for seed in range(8)]
+    changed = [seed for seed in range(8) if got[seed] != GOLDEN_REVOLVE[family][seed]]
+    assert not changed, f"{family} revolve: seeds {changed} changed"

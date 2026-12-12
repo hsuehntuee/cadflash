@@ -62,7 +62,6 @@ def test_pool_recording_through_the_ranker_hook():
 
 
 def test_no_recording_id_leaks_into_the_decision():
-    from cadflash.model.record import RecordingPolicy
     from cadflash.track_a.env import MeshToCadEnv
     from cadflash.track_a.generator import generate
 

@@ -18,6 +18,10 @@ poster, runs the frame check (``tools/check_frames.py``), writes ``docs/media/he
 it from ``file://`` the same way; writes ``docs/media/sketch.gif`` and ``sketch.mp4`` and adds a
 ``sketch`` entry to ``hero.json``.
 
+``--media DIR`` writes the clips, the poster and ``hero.json`` into DIR instead of ``docs/media``
+(for example ``--reuse-run --keep-frames --media cadflash_out/demoD2/media`` to look at a trial
+recording without touching the committed media).
+
 Nothing is downloaded: the browsers are the installed Chrome or Edge, ffmpeg is the binary the
 ``imageio-ffmpeg`` package already carries. A statement that cannot be computed fails the
 recording (exit 1) instead of showing a placeholder (decision 0049).
@@ -57,14 +61,15 @@ HERO_INPUT = "tests/data/real/thingi_65004.stl"
 HERO_SWEEPS = ["hole_1_d=3.5:6.5", "pocket_2_size_y=6:20"]
 SKETCH = {"seed": 1, "family": "rounded_rect_plate_holes", "level": 3}
 
-# decision 0050 item 1
+# decision 0050 item 1; the sketch clip may last 7.5 s since M4 (decision 0059: every snap
+# group is shown for 0.25 s, which made the clip of the chosen sketch 7.25 s)
 BUDGET = {
     "hero.gif": {"bytes": 8_000_000, "width": 960, "height": 540, "seconds": [14.0, 18.0]},
     "hero.mp4": {"bytes": 6_000_000, "width": 1920, "height": 1080, "fps": 25.0, "seconds": [14.0, 18.0]},
     "hero.webm": {"bytes": 5_000_000, "width": 1920, "height": 1080, "fps": 25.0, "seconds": [14.0, 18.0]},
     "hero.png": {"bytes": 600_000, "width": 1920, "height": 1080},
-    "sketch.gif": {"bytes": 2_500_000, "width": 960, "height": 540, "seconds": [5.0, 7.0]},
-    "sketch.mp4": {"bytes": 2_000_000, "width": 1920, "height": 1080, "fps": 25.0, "seconds": [5.0, 7.0]},
+    "sketch.gif": {"bytes": 2_500_000, "width": 960, "height": 540, "seconds": [5.0, 7.5]},
+    "sketch.mp4": {"bytes": 2_000_000, "width": 1920, "height": 1080, "fps": 25.0, "seconds": [5.0, 7.5]},
 }
 GIF_TARGET = {"hero.gif": 6_000_000}
 # frame-check thresholds that differ from tools/check_frames.py, per stage kind, with the measured
@@ -481,6 +486,14 @@ def edit_stats(info: dict) -> dict | None:
             else None}
 
 
+def media_dir(arg: str | None) -> Path:
+    """The folder the clips are written to: ``docs/media`` unless ``--media`` names another."""
+    if not arg:
+        return ROOT / "docs" / "media"
+    p = Path(arg)
+    return p if p.is_absolute() else ROOT / p
+
+
 def _load_json(p: Path):
     return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
 
@@ -627,7 +640,7 @@ def record_hero(args) -> int:
         "pointer": "scripted",
     }
     write_hero_json("hero", entry)
-    log(f"wrote docs/media/hero.gif ({sizes['hero.gif']:,} B), hero.mp4 ({sizes['hero.mp4']:,} B), "
+    log(f"wrote {rel(MEDIA)}/hero.gif ({sizes['hero.gif']:,} B), hero.mp4 ({sizes['hero.mp4']:,} B), "
         f"hero.webm ({sizes['hero.webm']:,} B), hero.png ({sizes['hero.png']:,} B), hero.json")
     if not args.keep_frames:
         shutil.rmtree(frames, ignore_errors=True)
@@ -682,7 +695,7 @@ def record_sketch(args) -> int:
         "frame_check": {"ok": res["ok"], "failures": res["failures"], "stats": res["stats"]},
     }
     write_hero_json("sketch", entry)
-    log(f"wrote docs/media/sketch.gif ({entry['media']['sketch.gif']['bytes']:,} B), "
+    log(f"wrote {rel(MEDIA)}/sketch.gif ({entry['media']['sketch.gif']['bytes']:,} B), "
         f"sketch.mp4 ({entry['media']['sketch.mp4']['bytes']:,} B)")
     if not args.keep_frames:
         shutil.rmtree(frames, ignore_errors=True)
@@ -701,8 +714,13 @@ def main(argv=None) -> int:
     ap.add_argument("--family", default=SKETCH["family"])
     ap.add_argument("--level", type=int, default=SKETCH["level"])
     ap.add_argument("--keep-frames", action="store_true", help="keep the PNG frames under cadflash_out/demo/")
+    ap.add_argument("--media", default=None, metavar="DIR",
+                    help="write the clips, poster and hero.json here instead of docs/media (relative paths are "
+                         "read from the repository root), so a trial recording leaves docs/media unchanged")
     args = ap.parse_args(argv)
     os.chdir(ROOT)
+    global MEDIA
+    MEDIA = media_dir(args.media)
     rc = 0
     try:
         if args.what in ("hero", "all"):

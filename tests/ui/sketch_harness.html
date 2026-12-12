@@ -62,7 +62,7 @@ function drawHud(h) {
     el(c.x * W + 10 * k, c.y * H - 26 * k, c.text, { fontSize: fs(15), opacity: c.alpha, background: "rgba(10,13,19,0.82)",
       border: "1px solid rgba(255,176,32,0.7)", padding: `${2 * k}px ${6 * k}px`, borderRadius: "4px" }).className = "mono";
   }
-  if (h.step) el(560 * k, 44 * k, `step ${h.step.index + 1}/${h.step.count}  ${h.step.label}  conf ${(h.step.confidenceShown ?? 0).toFixed(3)}`,
+  if (h.step) el(560 * k, 44 * k, `step ${h.step.index + 1}/${h.step.count}  ${h.step.label}  margin ${(h.step.confidenceShown ?? 0).toFixed(3)}`,
                  { fontSize: fs(15), color: "#ffb020" }).className = "mono";
   el(16 * k, H - 32 * k, h.clock.text, { fontSize: fs(15), color: "#c9d2e0" }).className = "mono";
   h.badges.forEach((b, i) => el((560 + 150 * i) * k, (H / k - 96) * k, `${b.text}\n${b.sub}`, { fontSize: fs(15), opacity: b.alpha,

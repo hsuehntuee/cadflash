@@ -244,7 +244,84 @@ def cmd_validate(args) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
+def _track_commands(module: str, depth: int = 0):
+    """``[(command, help)]`` that ``<module>.register`` adds (``help`` None: hidden with
+    ``argparse.SUPPRESS``), read from the module's source without importing it, in the order the
+    commands are added; ``[]`` when the module's file does not exist (an import error, which the
+    command line skips too); None when the commands are not plain literals (M4: ``cadflash --help``
+    imports nothing heavier than the standard library). Followed: helpers called with the
+    subparsers object, and a loop over literal module names whose ``register`` is called."""
+    import ast
+
+    parts = module.split(".")
+    if parts[0] != "cadflash" or depth > 3:
+        return None
+    base = Path(__file__).resolve().parent.joinpath(*parts[1:])
+    path = base.with_suffix(".py") if base.with_suffix(".py").exists() else base / "__init__.py"
+    if not path.exists():
+        return []
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, ValueError):
+        return None
+    funcs = {f.name: f for f in tree.body if isinstance(f, ast.FunctionDef)}
+    reg = funcs.get("register")
+    if reg is None or not reg.args.args:
+        return []
+    out = []
+
+    def call(node, param, level) -> bool:
+        f = node.func
+        if isinstance(f, ast.Attribute) and f.attr == "add_parser" and isinstance(f.value, ast.Name) \
+                and f.value.id == param:
+            if not node.args or not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[0].value, str):
+                return False
+            text = ""
+            for kw in node.keywords:
+                if kw.arg == "help":
+                    if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                        text = kw.value.value
+                    elif isinstance(kw.value, ast.Attribute) and kw.value.attr == "SUPPRESS":
+                        text = None
+                    else:
+                        return False
+                elif kw.arg == "aliases":
+                    return False
+            out.append((node.args[0].value, text))
+        elif isinstance(f, ast.Name) and f.id in funcs and level < 3:
+            pos = [i for i, a in enumerate(node.args) if isinstance(a, ast.Name) and a.id == param]
+            callee = funcs[f.id]
+            if pos and pos[0] < len(callee.args.args):
+                return visit(callee, callee.args.args[pos[0]].arg, level + 1)
+        elif isinstance(f, ast.Name) and f.id == "reg" and any(isinstance(a, ast.Name) and a.id == param for a in node.args):
+            return False  # a register call this reader did not follow
+        return True
+
+    def visit(node, param, level) -> bool:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.For) and isinstance(child.iter, (ast.Tuple, ast.List)) \
+                    and isinstance(child.target, ast.Name) and "import_module" in ast.dump(child) \
+                    and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in child.iter.elts):
+                for e in child.iter.elts:  # for mod in ("pkg.a", "pkg.b"): import_module(mod).register(...)
+                    sub = _track_commands(e.value, depth + 1)
+                    if sub is None:
+                        return False
+                    out.extend(sub)
+                continue
+            if isinstance(child, ast.Call) and not call(child, param, level):
+                return False
+            if not visit(child, param, level):
+                return False
+        return True
+
+    return out if visit(reg, reg.args.args[0].arg, 0) else None
+
+
+def build_parser(light: bool = False) -> argparse.ArgumentParser:
+    """The command line parser. ``light`` (M4, for ``--help``, ``--version`` and no arguments): the
+    tracks' commands are listed from their source (``_track_commands``) instead of importing the
+    tracks, so nothing heavier than the standard library is imported; a track whose commands cannot
+    be read that way is imported as usual."""
     from . import __version__
 
     ap = argparse.ArgumentParser(
@@ -311,10 +388,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("trace")
     p.set_defaults(func=cmd_validate)
 
-    for mod in available_tracks().values():
-        reg = getattr(mod, "register", None)
-        if reg is not None:
-            reg(sub)
+    if light:
+        for name in TRACKS:
+            cmds = _track_commands(f"cadflash.{name}.cli")
+            if cmds is None:
+                try:
+                    mod = importlib.import_module(f"cadflash.{name}.cli")
+                except Exception:
+                    continue
+                reg = getattr(mod, "register", None)
+                if reg is not None:
+                    reg(sub)
+                continue
+            for cmd, text in cmds:
+                sub.add_parser(cmd, help=argparse.SUPPRESS if text is None else text)
+    else:
+        for mod in available_tracks().values():
+            reg = getattr(mod, "register", None)
+            if reg is not None:
+                reg(sub)
     _hide_suppressed(sub)
     return ap
 
@@ -329,6 +421,9 @@ def _hide_suppressed(sub) -> None:
 
 
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if not argv or argv[0] in ("-h", "--help", "--version"):
+        build_parser(light=True).parse_args(argv)  # prints and exits (help, version, the usage error)
     ap = build_parser()
     args = ap.parse_args(argv)
     return int(args.func(args) or 0)

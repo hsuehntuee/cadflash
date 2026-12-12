@@ -196,19 +196,19 @@ def build(reuse: bool) -> dict:
         "heading": "cadflash gallery: recorded runs",
         "lines": [
             f"Recorded runs of cadflash {__version__} on {date}, on a laptop CPU ({machine}). Each part is one run "
-            "of the command listed in README.md next to this file, unedited.",
+            "of the command listed in gallery.json next to this file, unedited.",
             "Every frame is computed from that run's trace. Playback is slowed; the clock on screen is the run's "
             "own, and the bottom line says how much slower it is shown.",
             "Edits are recorded stops: each stop was rebuilt by the exact kernel when the gallery was built, and "
             "the time shown is the time it took then. With the local server (cadflash ui RUN/trace.jsonl, then "
             "/showcase) the edit is live.",
-            "Benchmark (M3, 2026-12-11): 24 of 40 real Thingi10K files reach exact IoU 0.97; the others come back "
+            "Benchmark (M4, 2026-12-12): 28 of 40 real Thingi10K files reach exact IoU 0.97; the others come back "
             f"approximate. {n_approx} part here ends approximate and is shown as such.",
-            "Credits: every real part shows its author and licence on screen; the list is in README.md and in "
+            "Credits: every real part shows its author and licence on screen; the list is in gallery.json and in "
             "the repository's NOTICE file, section 4.",
         ],
-        "links": [{"text": "How this page was built, and the credits", "href": "README.md"},
-                  {"text": "M3 report (benchmark)", "href": "../results/m3-report.md"}],
+        "links": [{"text": "Run details and credits", "href": "gallery.json"},
+                  {"text": "M4 report (benchmark)", "href": "../../README.md#measured-numbers-m4"}],
     }
     OUT.mkdir(parents=True, exist_ok=True)
     size = write_showcase_html(reels, OUT / "index.html", title="cadflash gallery", about=about)
@@ -243,8 +243,8 @@ def readme(meta: dict) -> str:
         f"Built with `python tools/build_gallery.py` from cadflash {meta['cadflash']}"
         + (f" (commit {meta['commit']})" if meta.get("commit") else "")
         + f" on {meta['date']}, {meta['machine']}. One run per part, unedited. Numbers per reel are in",
-        "`gallery.json`. Benchmark context: 24 of 40 real Thingi10K files reach exact IoU 0.97 in the M3 run",
-        "(`docs/results/m3-report.md`); results vary between runs until M4.",
+        "`gallery.json`. Benchmark context: 28 of 40 real Thingi10K files reach exact IoU 0.97 in the M4 run",
+        "(`README.md#measured-numbers-m4`); two runs of the same file give the same feature list.",
         "",
         "| # | Part | Command | Status | Exact IoU | Ops | Loop |",
         "|---|---|---|---|---|---|---|",

@@ -169,7 +169,6 @@ def cross_holes():
 def hex_standoff():
     """Hexagonal prism (across flats 20 mm, 30 mm tall) with a through bore r = 4: the sides at
     60 degrees are line hints, not axis planes. Ideal: hexagon + hole."""
-    import manifold3d as m
 
     R = 10.0 / math.cos(math.pi / 6)
     pts = [[R * math.cos(math.pi / 6 + k * math.pi / 3), R * math.sin(math.pi / 6 + k * math.pi / 3)] for k in range(6)]

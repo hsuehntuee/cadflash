@@ -10,9 +10,9 @@
   },
   "command": "cadflash demo b --seed 1 --family rounded_rect_plate_holes --level 3",
   "cadflash": "0.3.0.dev0",
-  "commit": "cfbdaf6",
+  "commit": "8863c8e",
   "worktree_modified": true,
-  "date": "2026-12-11",
+  "date": "2026-12-12",
   "cpu": "13th Gen Intel(R) Core(TM) i9-13900H",
   "os": "Windows 11",
   "attempts": 1,
@@ -20,7 +20,7 @@
    "status": "converged",
    "steps": 24,
    "coverage": 1.0,
-   "loop_ms": 110.452,
+   "loop_ms": 240.724,
    "outputs": [
     {
      "name": "part.dxf",
@@ -37,64 +37,64 @@
    ]
   },
   "clip": {
-   "seconds": 6.8,
+   "seconds": 7.24,
    "fps": 25,
-   "frames": 170,
+   "frames": 181,
    "browser": "chrome",
-   "capture_s": 81.0,
+   "capture_s": 163.4,
    "segments": [
     {
      "id": "intro",
      "t0": 0,
      "t1": 0.6,
-     "slowdown": 47.98464491362764,
-     "clock_first": "real time 0 ms of 110 ms, shown 48 x slower",
-     "clock_last": "real time 0 ms of 110 ms, shown 48 x slower"
+     "slowdown": 23.886276399528093,
+     "clock_first": "real time 0 ms of 241 ms, shown 24 x slower",
+     "clock_last": "real time 0 ms of 241 ms, shown 24 x slower"
     },
     {
      "id": "scan",
      "t0": 0.6,
      "t1": 1.6,
-     "slowdown": 47.98464491362764,
-     "clock_first": "real time 0 ms of 110 ms, shown 48 x slower",
-     "clock_last": "real time 47 ms of 110 ms, shown 48 x slower"
+     "slowdown": 23.886276399528093,
+     "clock_first": "real time 0 ms of 241 ms, shown 24 x slower",
+     "clock_last": "real time 95 ms of 241 ms, shown 24 x slower"
     },
     {
      "id": "fit",
      "t0": 1.6,
      "t1": 5.1,
-     "slowdown": 47.98464491362764,
-     "clock_first": "real time 47 ms of 110 ms, shown 48 x slower",
-     "clock_last": "real time 78 ms of 110 ms, shown 48 x slower"
+     "slowdown": 23.886276399528093,
+     "clock_first": "real time 95 ms of 241 ms, shown 24 x slower",
+     "clock_last": "real time 158 ms of 241 ms, shown 24 x slower"
     },
     {
      "id": "constraints",
      "t0": 5.1,
-     "t1": 5.9,
-     "slowdown": 47.98464491362764,
-     "clock_first": "real time 79 ms of 110 ms, shown 48 x slower",
-     "clock_last": "real time 110 ms of 110 ms, shown 48 x slower"
+     "t1": 6.35,
+     "slowdown": 23.886276399528093,
+     "clock_first": "real time 159 ms of 241 ms, shown 24 x slower",
+     "clock_last": "real time 241 ms of 241 ms, shown 24 x slower"
     },
     {
      "id": "export",
-     "t0": 5.9,
-     "t1": 6.8,
-     "slowdown": 47.98464491362764,
-     "clock_first": "real time 110 ms, shown 48 x slower",
-     "clock_last": "real time 110 ms, shown 48 x slower"
+     "t0": 6.35,
+     "t1": 7.25,
+     "slowdown": 23.886276399528093,
+     "clock_first": "real time 241 ms, shown 24 x slower",
+     "clock_last": "real time 241 ms, shown 24 x slower"
     }
    ],
-   "clock_last": "real time 110 ms, shown 48 x slower"
+   "clock_last": "real time 241 ms, shown 24 x slower"
   },
   "media": {
    "sketch.gif": {
-    "bytes": 1525012,
+    "bytes": 1469415,
     "width": 960,
     "fps": 12.5,
     "colors": 256
    },
    "sketch.mp4": {
-    "bytes": 894858,
+    "bytes": 920242,
     "width": 1920,
     "height": 1080,
     "fps": 25,
@@ -106,18 +106,18 @@
    "ok": true,
    "failures": [],
    "stats": {
-    "frames": 170,
-    "seconds": 6.8,
+    "frames": 181,
+    "seconds": 7.24,
     "fps": 25.0,
     "mean_luma": [
-     5.93,
-     27.01
+     3.62,
+     27.94
     ],
-    "min_std_checked": 17.04,
-    "motion_mad_min": 0.043,
-    "motion_mad_median": 0.26,
-    "first_mean": 5.93,
-    "last_mean": 13.6,
+    "min_std_checked": 17.34,
+    "motion_mad_min": 0.049,
+    "motion_mad_median": 0.288,
+    "first_mean": 3.62,
+    "last_mean": 13.89,
     "thresholds": {
      "blank_std": 4.0,
      "motion_mad": 0.03,
@@ -144,51 +144,51 @@
   "command": "cadflash convert thingi_65004.stl -o run",
   "reel_command": "cadflash reel run -o thingi_65004.reel.json (built in tools/record_demo.py with the credit above)",
   "cadflash": "0.3.0.dev0",
-  "commit": "cfbdaf6",
+  "commit": "8863c8e",
   "worktree_modified": true,
-  "date": "2026-12-11",
+  "date": "2026-12-12",
   "cpu": "13th Gen Intel(R) Core(TM) i9-13900H",
   "os": "Windows 11",
   "attempts": 1,
   "run": {
    "status": "converged",
-   "exact_iou": 0.978124,
-   "loop_iou": 0.9863481604724704,
+   "exact_iou": 0.981532,
+   "loop_iou": 0.9875764757757813,
    "steps": 14,
    "ops_raw": 14,
    "ops": 12,
    "params": 40,
    "shared_params": 4,
-   "loop_ms": 4016.3,
-   "total_ms": 5143.613,
-   "pre_ms": 93.03,
-   "cleanup_ms": 357.378,
-   "export_ms": 442.669,
-   "step_ms": 3078.359,
+   "loop_ms": 6970.0,
+   "total_ms": 9388.732,
+   "pre_ms": 143.632,
+   "cleanup_ms": 1084.438,
+   "export_ms": 566.755,
+   "step_ms": 6044.437,
    "outputs": [
     {
      "name": "model.step",
-     "bytes": 254365
+     "bytes": 351617
     },
     {
      "name": "model.stl",
-     "bytes": 63484
+     "bytes": 69684
     },
     {
      "name": "model.scad",
-     "bytes": 12744
+     "bytes": 13253
     },
     {
      "name": "model.py",
-     "bytes": 14190
+     "bytes": 14699
     },
     {
      "name": "program.json",
-     "bytes": 4844
+     "bytes": 6247
     },
     {
      "name": "params.json",
-     "bytes": 31891
+     "bytes": 30786
     }
    ]
   },
@@ -203,66 +203,66 @@
    "device_scale_factor": 1.5,
    "browser": "chrome",
    "renderer": "headless browser, software WebGL (SwiftShader), seeked frame by frame",
-   "capture_s": 128.1,
+   "capture_s": 221.3,
    "segments": [
     {
      "id": "intro",
      "t0": 0,
      "t1": 1.2,
      "slowdown": null,
-     "clock_first": "load, repair, align, voxelise: 93 ms (measured)",
-     "clock_last": "load, repair, align, voxelise: 93 ms (measured)"
+     "clock_first": "load, repair, align, voxelise: 144 ms (measured)",
+     "clock_last": "load, repair, align, voxelise: 144 ms (measured)"
     },
     {
      "id": "scan",
      "t0": 1.2,
      "t1": 2.5,
      "slowdown": null,
-     "clock_first": "real time 0 ms of 4,016 ms",
-     "clock_last": "real time 0 ms of 4,016 ms"
+     "clock_first": "real time 0 ms of 6,970 ms",
+     "clock_last": "real time 0 ms of 6,970 ms"
     },
     {
      "id": "build",
      "t0": 2.5,
      "t1": 10.7,
-     "slowdown": 2.0416801533749966,
-     "clock_first": "real time 30 ms of 4,016 ms, shown 2.0 x slower",
-     "clock_last": "real time 3,644 ms of 4,016 ms, shown 2.0 x slower"
+     "slowdown": 1.1764705882352942,
+     "clock_first": "real time 53 ms of 6,970 ms, shown 1.2 x slower",
+     "clock_last": "real time 6,262 ms of 6,970 ms, shown 1.2 x slower"
     },
     {
      "id": "cleanup",
      "t0": 10.7,
      "t1": 11.9,
      "slowdown": null,
-     "clock_first": "clean-up 357 ms (measured)",
-     "clock_last": "clean-up 357 ms (measured)"
+     "clock_first": "clean-up 1,084 ms (measured)",
+     "clock_last": "clean-up 1,084 ms (measured)"
     },
     {
      "id": "edit",
      "t0": 11.9,
      "t1": 14.9,
      "slowdown": null,
-     "clock_first": "live edit, exact rebuild 46 ms",
-     "clock_last": "live edit, exact rebuild 38 ms"
+     "clock_first": "live edit, exact rebuild 179 ms",
+     "clock_last": "live edit, exact rebuild 142 ms"
     },
     {
      "id": "export",
      "t0": 14.9,
      "t1": 15.7,
      "slowdown": null,
-     "clock_first": "export 443 ms, 5,144 ms end to end (measured)",
-     "clock_last": "export 443 ms, 5,144 ms end to end (measured)"
+     "clock_first": "export 567 ms, 9,389 ms end to end (measured)",
+     "clock_last": "export 567 ms, 9,389 ms end to end (measured)"
     },
     {
      "id": "end",
      "t0": 15.7,
      "t1": 16.5,
      "slowdown": null,
-     "clock_first": "export 443 ms, 5,144 ms end to end (measured)",
-     "clock_last": "export 443 ms, 5,144 ms end to end (measured)"
+     "clock_first": "export 567 ms, 9,389 ms end to end (measured)",
+     "clock_last": "export 567 ms, 9,389 ms end to end (measured)"
     }
    ],
-   "build_slowdown": 2.0416801533749966,
+   "build_slowdown": 1.1764705882352942,
    "steps_on_screen": [
     {
      "i": 0,
@@ -345,27 +345,27 @@
     "live"
    ],
    "frames": 75,
-   "ms_min": 26.9,
-   "ms_median": 37.9,
-   "ms_max": 52,
+   "ms_min": 136.9,
+   "ms_median": 224.6,
+   "ms_max": 245.8,
    "pointer": "scripted (drawn by the page, labelled 'scripted' once)"
   },
   "end_card": {
    "command": "cadflash convert part.stl",
    "lines": [
     "no LLM, no cloud, laptop CPU",
-    "this part: 12 operations, exact IoU 0.978, 5.1 s end to end"
+    "this part: 12 operations, exact IoU 0.982, 9.4 s end to end"
    ]
   },
   "media": {
    "hero.gif": {
-    "bytes": 7629215,
+    "bytes": 6797553,
     "width": 864,
     "fps": 10.0,
     "colors": 128
    },
    "hero.mp4": {
-    "bytes": 4610029,
+    "bytes": 4681345,
     "width": 1920,
     "height": 1080,
     "fps": 25,
@@ -373,15 +373,15 @@
     "crf": 23
    },
    "hero.webm": {
-    "bytes": 4879484,
+    "bytes": 4157858,
     "width": 1920,
     "height": 1080,
     "fps": 25,
     "codec": "VP9",
-    "crf": 32
+    "crf": 35
    },
    "hero.png": {
-    "bytes": 264970,
+    "bytes": 265530,
     "width": 1920,
     "height": 1080,
     "t": 10.64,
@@ -398,11 +398,11 @@
     "fps": 25.0,
     "mean_luma": [
      0.0,
-     54.51
+     87.99
     ],
-    "min_std_checked": 25.12,
+    "min_std_checked": 25.17,
     "motion_mad_min": 0.008,
-    "motion_mad_median": 0.906,
+    "motion_mad_median": 0.904,
     "first_mean": 0.0,
     "last_mean": 2.65,
     "thresholds": {

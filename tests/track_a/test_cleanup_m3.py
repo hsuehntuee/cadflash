@@ -67,7 +67,7 @@ def test_deadline_in_the_past_returns_the_input_and_flags_it():
 def test_tight_deadline_returns_a_valid_program_within_the_guard():
     target = mk.program_to_trimesh(IDEAL)
     t0 = time.perf_counter()
-    out, log = cleanup_program(DIRTY, target, deadline=t0 + 0.002, time_budget_ms=None)
+    out, log = cleanup_program(DIRTY, target, deadline=t0 + 0.002, max_evals=None)
     assert program_valid(out) is None
     assert log["deadline"] is True
     assert iou(out, target) >= iou(DIRTY, target) - 1e-3 - 1e-9
@@ -80,19 +80,45 @@ def test_no_deadline_flag_when_there_is_time():
     assert [a.to_dict() for a in out] == [a.to_dict() for a in IDEAL]
 
 
-def test_automatic_time_budget_follows_program_length_and_dirt():
-    assert simplify.auto_time_budget_ms(1) < simplify.auto_time_budget_ms(10) < simplify.auto_time_budget_ms(20)
-    assert simplify.auto_time_budget_ms(10) < simplify.auto_time_budget_ms(10, dirt=3)
-    assert simplify.auto_time_budget_ms(10_000) == simplify.TIME_BUDGET_MS
+def test_automatic_work_budget_follows_program_length_and_dirt():
+    # M4 (contract K21): the clean-up's own budget is a count of guard work, not milliseconds
+    assert simplify.auto_eval_budget(1) <= simplify.auto_eval_budget(10) < simplify.auto_eval_budget(40)
+    assert simplify.auto_eval_budget(10) < simplify.auto_eval_budget(10, dirt=3)
+    assert simplify.auto_eval_budget(10_000) == simplify.EVAL_BUDGET_MAX
+    assert isinstance(simplify.auto_eval_budget(7, dirt=1), int)
     target = mk.program_to_trimesh(IDEAL)
     _, log = cleanup_program(DIRTY, target)
     dirt = simplify._proxy_dirt(simplify._to_items(DIRTY), simplify.default_min_feature(target.bounds))
     assert dirt >= 2  # the near slab faces and the sliver
-    assert log["budget_ms"] == simplify.auto_time_budget_ms(len(DIRTY), dirt)
+    assert log["budget_evals"] == simplify.auto_eval_budget(len(DIRTY), dirt)
+    assert log["budget_ms"] is None  # no time limit of its own
     _, log = cleanup_program(IDEAL, target)
-    assert log["budget_ms"] == simplify.auto_time_budget_ms(len(IDEAL))
-    _, log = cleanup_program(DIRTY, target, time_budget_ms=None)
-    assert log["budget_ms"] is None
+    assert log["budget_evals"] == simplify.auto_eval_budget(len(IDEAL))
+    _, log = cleanup_program(DIRTY, target, max_evals=None)
+    assert log["budget_evals"] is None
+
+
+def test_work_budget_stops_evaluations_and_says_so():
+    target = mk.program_to_trimesh(IDEAL)
+    out, log = cleanup_program(DIRTY, target, max_evals=0)
+    assert program_valid(out) is None
+    assert log["by"] == "work" and log["deadline"] is False
+    assert any(c["stage"] == "budget" and "work budget" in c["note"] for c in log["changes"])
+    assert log["removed_small"] == []  # removing needs evaluations
+    assert iou(out, target) >= iou(DIRTY, target) - 1e-3 - 1e-9
+
+
+def test_same_work_budget_same_result_whatever_the_clock(monkeypatch):
+    # the clean-up's choices do not read the clock: a clock three times slower gives the same program
+    target = mk.program_to_trimesh(IDEAL)
+    ref, log_ref = cleanup_program(DIRTY, target)
+    real = time.perf_counter
+    t0 = real()
+    monkeypatch.setattr(time, "perf_counter", lambda: t0 + 3.0 * (real() - t0))
+    slow, log_slow = cleanup_program(DIRTY, target)
+    monkeypatch.setattr(time, "perf_counter", real)
+    assert [a.to_dict() for a in slow] == [a.to_dict() for a in ref]
+    assert log_slow["work"] == log_ref["work"] and log_slow["by"] == log_ref["by"] != "clock"
 
 
 # ---------------------------------------------------------------- kernel safety (contract K19)
@@ -133,7 +159,7 @@ def test_bad_solids_skip_the_stage_with_a_note(monkeypatch, kind, stage):
     target = mk.program_to_trimesh(IDEAL)
     # near faces, a body far away, and a duplicate the drop stage evaluates
     prog = DIRTY[:2] + [ext("XY", rect(90, 20, 5, 5), 0.0, 5.0), DIRTY[0]]
-    out, log = cleanup_program(prog, target, stages=(stage,), time_budget_ms=None)
+    out, log = cleanup_program(prog, target, stages=(stage,), max_evals=None)
     assert program_valid(out) is None
     assert [a.to_dict() for a in out] == [a.to_dict() for a in prog]
     notes = [c for c in log["changes"] if c["stage"] in (stage, "guard")]
@@ -149,7 +175,7 @@ def test_invalid_target_falls_back_to_the_voxel_guard():
     good = mk.program_to_trimesh(IDEAL)
     ctx = voxelize_mesh(good, res=48)
     torn = trimesh.Trimesh(vertices=np.asarray(good.vertices), faces=np.asarray(good.faces)[:-10], process=False)
-    out, log = cleanup_program(DIRTY, torn, voxel_ctx=ctx, time_budget_ms=None)
+    out, log = cleanup_program(DIRTY, torn, voxel_ctx=ctx, max_evals=None)
     assert log["guard"] == "voxel"
     assert program_valid(out) is None
 
@@ -163,19 +189,19 @@ def test_body_on_a_hair_gap_is_joined():
     target = mk.program_to_trimesh([plate, ext("XY", rect(15, 20, 10, 10), 5.0, 15.0)])
     prog = [plate, block]
     assert bodies(prog) == 2
-    out, log = cleanup_program(prog, target, time_budget_ms=None, stages=("bodies",))
+    out, log = cleanup_program(prog, target, max_evals=None, stages=("bodies",))
     assert bodies(out) == 1
     assert any(c["stage"] == "bodies" and "joined" in c["note"] for c in log["changes"])
     assert iou(out, target) >= iou(prog, target) - 1e-3
     assert log["bodies_after"] == 1 and log["target_bodies"] == 1
-    out, log = cleanup_program(prog, target, time_budget_ms=None)  # the whole pass: unify closes the gap
+    out, log = cleanup_program(prog, target, max_evals=None)  # the whole pass: unify closes the gap
     assert bodies(out) == 1 and log["bodies_after"] == 1
 
 
 def test_stray_body_is_removed():
     target = mk.program_to_trimesh(IDEAL)
     prog = IDEAL + [ext("XY", rect(90, 20, 4, 4), 0.0, 4.0)]  # material the target does not have
-    out, log = cleanup_program(prog, target, time_budget_ms=None, stages=("bodies",))
+    out, log = cleanup_program(prog, target, max_evals=None, stages=("bodies",))
     assert bodies(out) == 1
     assert len(out) == len(IDEAL)
     assert iou(out, target) > iou(prog, target)
@@ -184,7 +210,7 @@ def test_stray_body_is_removed():
 def test_a_body_the_target_has_is_kept():
     two = [ext("XY", rect(0, 0, 30, 20), 0.0, 4.0), ext("XY", rect(50, 0, 20, 20), 0.0, 6.0)]
     target = mk.program_to_trimesh(two)
-    out, log = cleanup_program(two, target, time_budget_ms=None)
+    out, log = cleanup_program(two, target, max_evals=None)
     assert bodies(out) == 2
     assert [a.to_dict() for a in out] == [a.to_dict() for a in two]
     assert log["target_bodies"] == 2
@@ -200,7 +226,7 @@ def test_cut_remnant_is_removed_by_lengthening_the_cut():
     upper = ext("XY", rect(30, 30.65, 60, 18.7), 0.0, 5.0, "cut")  # leaves a 0.3 mm strip at the top
     prog = [plate, short, upper]
     assert bodies(prog) == 2
-    out, log = cleanup_program(prog, target, time_budget_ms=None)
+    out, log = cleanup_program(prog, target, max_evals=None)
     assert bodies(out) == 1
     assert iou(out, target) >= iou(prog, target) - 1e-3
 
@@ -209,7 +235,7 @@ def test_cut_remnant_is_removed_by_lengthening_the_cut():
 
 def test_near_faces_unified_on_a_bound_or_an_evaluation():
     target = mk.program_to_trimesh(IDEAL)
-    out, log = cleanup_program(DIRTY[:5], target, time_budget_ms=None, stages=("merge", "unify"))
+    out, log = cleanup_program(DIRTY[:5], target, max_evals=None, stages=("merge", "unify"))
     mf = log["min_feature"]
     assert simplify._near_clusters(simplify._to_items(out), mf) == []
     assert any(c["stage"] == "unify" for c in log["changes"])
@@ -245,7 +271,7 @@ def test_cap_keeps_a_success_a_success():
 def test_whole_pass_stays_within_the_budget(budget):
     target = mk.program_to_trimesh(IDEAL)
     before = iou(DIRTY, target)
-    out, log = cleanup_program(DIRTY, target, simplify_budget=budget, time_budget_ms=None)
+    out, log = cleanup_program(DIRTY, target, simplify_budget=budget, max_evals=None)
     assert iou(out, target) >= before - budget - 1e-9
     if log["iou_before"] is not None:
         assert log["iou_before"] - log["iou_after"] <= budget + 1e-9
@@ -373,7 +399,7 @@ def test_batched_unify_takes_many_clusters_in_one_change():
     target = mk.program_to_trimesh(truth)
     prog = [plate] + bosses + [rib]
     assert len(simplify._near_clusters(simplify._to_items(prog), 0.58)) >= 2
-    out, log = cleanup_program(prog, target, time_budget_ms=None, stages=("unify",))
+    out, log = cleanup_program(prog, target, max_evals=None, stages=("unify",))
     assert simplify._near_clusters(simplify._to_items(out), log["min_feature"]) == []
     assert any("groups of near faces" in c["note"] for c in log["changes"])
     assert iou(out, target) >= iou(prog, target)
@@ -411,7 +437,7 @@ def test_overlap_by_a_hair_moves_through_the_other_addition():
     boss = ext("XY", rect(0, 0, 10, 10), 4.99995, 12.0)  # a near pair with the plate's top
     target = mk.program_to_trimesh([plate, ext("XY", rect(0, 0, 10, 10), 5.0, 12.0)])
     prog = [plate, boss]
-    out, log = cleanup_program(prog, target, time_budget_ms=None, stages=("unify",))
+    out, log = cleanup_program(prog, target, max_evals=None, stages=("unify",))
     assert bodies(out) == 1
     assert simplify._near_clusters(simplify._to_items(out), log["min_feature"]) == []
     assert iou(out, target) >= iou(prog, target) - 1e-9
@@ -422,7 +448,7 @@ def test_nearly_identical_polygons_share_their_vertices():
     a = _poly(pts, 0.0, 6.0)
     b = _poly([[0, 0], [30, 0], [30.0004, 10.0003], [12.0002, 24.9998], [0, 25]], 6.0, 9.0)
     target = mk.program_to_trimesh([a, _poly(pts, 6.0, 9.0)])
-    out, log = cleanup_program([a, b], target, time_budget_ms=None, stages=("unify",))
+    out, log = cleanup_program([a, b], target, max_evals=None, stages=("unify",))
     assert any("nearly identical profile" in c["note"] for c in log["changes"])
     # the two slabs now have one profile and touch: unify's merge makes them one extrusion
     assert len(out) == 1 and out[0].params["profile"]["points"] == [[float(x), float(y)] for x, y in pts]

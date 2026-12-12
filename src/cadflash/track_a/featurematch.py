@@ -10,7 +10,16 @@ boss       an ``add`` extrude other than the program's first one   circle, or bo
            (the first is the body)                                 polygon)
 pocket     a ``cut`` extrude of a rect or polygon                  box
 fillet     a ``fillet`` step, or a rect/polygon ``corner_r`` > 0   radius
+revolve    a ``revolve`` step (M4, contract K22), add or cut       revolve
 =========  ======================================================  ==========================
+
+A revolve's box is the box of its solid (the axis segment grown by its largest radius), reached
+and clipped as a cut's or a boss's; its size is its largest radius. :func:`revolve_match` says
+whether a ground-truth revolve was found as one revolve of the result: same axis direction, and
+the points of the ground truth's slanted profile edges that lie on the ground-truth part's
+surface (the cone surfaces the revolve makes; a tool's edge through empty space or material is
+not surface), taken at four angles about the axis and mapped into the result's frame, lie within
+a tolerance of the result revolve's profile boundary.
 
 Compatible kinds are listed in :data:`COMPATIBLE` (a kind matches only itself; a circular hole
 made by a hole step or by a circle cut is the same kind). Each feature is reduced to its axis
@@ -36,11 +45,15 @@ import numpy as np
 
 from ..core.dsl import Action
 
-__all__ = ["Feature", "adds_box", "COMPATIBLE", "TOL_MM", "TOL_FRAC", "program_features", "match_features", "feature_match"]
+__all__ = ["Feature", "adds_box", "COMPATIBLE", "TOL_MM", "TOL_FRAC", "program_features", "match_features", "feature_match",
+           "revolve_match", "REVOLVE_TOL_MM", "REVOLVE_TOL_FRAC"]
 
 TOL_MM = 0.1
 TOL_FRAC = 0.01
-COMPATIBLE = {"hole": ("hole",), "boss": ("boss",), "pocket": ("pocket",), "fillet": ("fillet",)}
+COMPATIBLE = {"hole": ("hole",), "boss": ("boss",), "pocket": ("pocket",), "fillet": ("fillet",),
+              "revolve": ("revolve",)}
+REVOLVE_TOL_MM = 0.25  # revolve_match: a profile point may lie this far from the found profile ...
+REVOLVE_TOL_FRAC = 0.02  # ... or this fraction of the ground-truth profile's span, the larger
 _AXIS_COS = math.cos(math.radians(0.5))
 
 
@@ -144,9 +157,11 @@ def adds_box(program, M=None) -> np.ndarray | None:
     from .executor import resolve_fillets
 
     M = np.eye(3) if M is None else np.asarray(M, dtype=np.float64)
+    eff = resolve_fillets(_actions(program))
     boxes = [_mapped_box(a.params["plane"], a.params["profile"], float(a.params["z0"]), float(a.params["z1"]), M)
-             for a in resolve_fillets(_actions(program))
+             for a in eff
              if a is not None and a.op == "extrude" and a.params["mode"] == "add"]
+    boxes += [_revolve_box(a.params, M) for a in eff if a is not None and a.op == "revolve" and a.params["mode"] == "add"]
     if not boxes:
         return None
     return np.array([np.min([b[0] for b in boxes], axis=0), np.max([b[1] for b in boxes], axis=0)])
@@ -171,6 +186,16 @@ def program_features(program, part_box=None, M=None) -> list[Feature]:
         if a is None:
             continue
         p = a.params
+        if a.op == "revolve":
+            axis = M @ _revolve_axis(p)
+            box = _revolve_box(p, M)
+            rbox = box if p["mode"] == "add" else _reach(box, added)
+            if p["mode"] == "add":
+                added.append(box)
+            cbox = _clip(rbox, part_box) if rbox is not None else None
+            if cbox is not None:
+                feats.append(Feature("revolve", "revolve", axis, cbox, max(float(q[0]) for q in p["profile"]), k))
+            continue
         na = PLANE_AXES[p["plane"]][2]
         e = np.zeros(3)
         e[na] = 1.0
@@ -219,6 +244,169 @@ def program_features(program, part_box=None, M=None) -> list[Feature]:
             step = next((j for j, b in enumerate(acts) if b.op == "fillet" and int(b.params["step"]) == k), k)
             feats.append(Feature("fillet", "radius", axis, cbox, cr, step))
     return feats
+
+
+def _revolve_axis(p: dict) -> np.ndarray:
+    e = np.zeros(3)
+    e["XYZ".index(p["axis"])] = 1.0
+    return e
+
+
+def _revolve_frame(p: dict):
+    """(axis index, the two other axes in PLANE_AXES order, a point on the axis at h = 0)."""
+    from .ops import PLANE_AXES, REVOLVE_PLANE
+
+    ua, va, na = PLANE_AXES[REVOLVE_PLANE[p["axis"]]]
+    c = np.zeros(3)
+    c[ua], c[va] = float(p["cx"]), float(p["cy"])
+    return na, ua, va, c
+
+
+def _revolve_box(p: dict, M: np.ndarray) -> np.ndarray:
+    """Bounding box of a revolve's solid after mapping by ``M`` (axis segment grown by r_max)."""
+    na, _ua, _va, c = _revolve_frame(p)
+    pts = np.asarray(p["profile"], dtype=np.float64)
+    rmax = float(pts[:, 0].max())
+    e = np.zeros(3)
+    e[na] = 1.0
+    ends = np.array([c + e * float(pts[:, 1].min()), c + e * float(pts[:, 1].max())]) @ M.T
+    a = M @ e
+    a = a / max(np.linalg.norm(a), 1e-300)
+    grow = rmax * np.sqrt(np.clip(1.0 - a * a, 0.0, 1.0))
+    return np.array([ends.min(axis=0) - grow, ends.max(axis=0) + grow])
+
+
+def _seg_dist(P: np.ndarray, pts: np.ndarray) -> np.ndarray:
+    """Distance of 2D points ``P`` (k, 2) to the closed polyline ``pts``."""
+    A = pts
+    B = np.roll(pts, -1, axis=0)
+    D = B - A
+    dd = np.maximum(np.einsum("ij,ij->i", D, D), 1e-300)
+    W = P[:, None, :] - A[None, :, :]
+    t = np.clip(np.einsum("kij,ij->ki", W, D) / dd, 0.0, 1.0)
+    R = W - t[:, :, None] * D[None, :, :]
+    return np.sqrt(np.einsum("kij,kij->ki", R, R).min(axis=1))
+
+
+def _in_polys(P: np.ndarray, polys) -> np.ndarray:
+    """Even-odd inside test of 2D points against a set of loops."""
+    inside = np.zeros(len(P), dtype=bool)
+    x, y = P[:, 0], P[:, 1]
+    for poly in polys:
+        q = np.asarray(poly, dtype=np.float64)
+        for (x0, y0), (x1, y1) in zip(q, np.roll(q, -1, axis=0)):
+            if y0 == y1:
+                continue
+            cond = (y0 > y) != (y1 > y)
+            xi = x0 + (y - y0) * (x1 - x0) / (y1 - y0)
+            inside ^= cond & (x < xi)
+    return inside
+
+
+def _surface_sections(solid, p: dict):
+    """The sections of ``solid`` through a revolve's axis at 0 and 90 degrees, as loops in
+    (signed distance along the section's direction, h)."""
+    na, ua, va, c = _revolve_frame(p)
+    e = np.zeros(3)
+    e[na] = 1.0
+    out = []
+    for th in (0.0, 0.5 * math.pi):
+        d = np.zeros(3)
+        d[ua], d[va] = math.cos(th), math.sin(th)
+        M = np.stack([d, e, np.cross(d, e)])
+        t = -M @ c
+        t[1] = 0.0
+        out.append(solid.transform(np.hstack([M, t[:, None]])).slice(0.0).to_polygons())
+    return out
+
+
+def _revolve_samples(p: dict, solid=None) -> np.ndarray:
+    """3D points on the slanted profile edges of a revolve at four angles about its axis (every
+    edge when none is slanted). With ``solid`` (the part the revolve belongs to) only the points
+    that lie on its surface are kept (25 per edge tested), when at least three do; else the middle
+    half of each edge (five per edge)."""
+    na, ua, va, c = _revolve_frame(p)
+    pts = np.asarray(p["profile"], dtype=np.float64)
+    n = len(pts)
+    edges = [(pts[i], pts[(i + 1) % n]) for i in range(n)]
+    slanted = [(a, b) for a, b in edges if abs(b[0] - a[0]) > 1e-9 and abs(b[1] - a[1]) > 1e-9]
+    use = slanted or [(a, b) for a, b in edges if not (a[0] == 0 and b[0] == 0)]
+    rh = []
+    if solid is not None:
+        secs = _surface_sections(solid, p)
+        span = float(max(np.ptp(pts[:, 0]), np.ptp(pts[:, 1]), 1e-9))
+        for a, b in use:
+            nrm = np.array([b[1] - a[1], a[0] - b[0]])
+            nrm /= max(float(np.linalg.norm(nrm)), 1e-300)
+            q = a + np.linspace(0.02, 0.98, 25)[:, None] * (b - a)
+            on = np.ones(len(q), dtype=bool)
+            for loops in secs:
+                for sgn in (1.0, -1.0):  # both sides of the axis: angles th and th + 180
+                    Q = q * np.array([sgn, 1.0])
+                    dn = 1e-3 * span * nrm * np.array([sgn, 1.0])
+                    on &= _in_polys(Q + dn, loops) != _in_polys(Q - dn, loops)
+            rh += [tuple(x) for x in q[on]]
+        if len(rh) < 3:
+            rh = []
+    if not rh:
+        rh = [tuple(a + t * (b - a)) for a, b in use for t in np.linspace(0.25, 0.75, 5)]
+    out = []
+    for r, h in rh:
+        for ang in (0.0, 0.5 * math.pi, math.pi, 1.5 * math.pi):
+            q = c.copy()
+            q[ua] += r * math.cos(ang)
+            q[va] += r * math.sin(ang)
+            q[na] = h
+            out.append(q)
+    return np.asarray(out, dtype=np.float64).reshape(-1, 3)
+
+
+def revolve_match(gt_program, result_program, gt_to_result=None, tol: float | None = None) -> dict:
+    """Which ground-truth revolves the result found as one revolve each (see the module docstring).
+
+    Returns ``{"n_gt", "found", "pairs": [[gt step, result step, deviation mm]], "missed": [gt steps],
+    "one_op": found == n_gt and n_gt > 0, "result_revolves"}``. ``tol``: default
+    ``max(REVOLVE_TOL_MM, REVOLVE_TOL_FRAC * span)`` of each ground-truth profile."""
+    M = np.eye(3) if gt_to_result is None else np.asarray(gt_to_result, dtype=np.float64)
+    gt = [(i, a) for i, a in enumerate(_actions(gt_program)) if a.op == "revolve"]
+    res = [(j, a) for j, a in enumerate(_actions(result_program or [])) if a.op == "revolve"]
+    pairs, missed, used = [], [], set()
+    solid = None
+    if gt:
+        try:
+            from .mesh_kernel import program_to_manifold
+
+            solid = program_to_manifold(_actions(gt_program))
+        except Exception:  # noqa: BLE001 - without the kernel: the middle of the slanted edges
+            solid = None
+    for i, g in gt:
+        P = _revolve_samples(g.params, solid) @ M.T
+        ga = M @ _revolve_axis(g.params)
+        prof = np.asarray(g.params["profile"], dtype=np.float64)
+        span = float(max(np.ptp(prof[:, 0]), np.ptp(prof[:, 1])))
+        t = max(REVOLVE_TOL_MM, REVOLVE_TOL_FRAC * span) if tol is None else float(tol)
+        best = None
+        for j, r in res:
+            if j in used:
+                continue
+            ra = _revolve_axis(r.params)
+            if abs(float(ga @ ra)) < _AXIS_COS:
+                continue
+            na, _ua, _va, c = _revolve_frame(r.params)
+            d = P - c
+            h = d[:, na].copy()
+            d[:, na] = 0.0
+            rr = np.linalg.norm(d, axis=1)
+            dev = float(_seg_dist(np.stack([rr, h], axis=1), np.asarray(r.params["profile"], dtype=np.float64)).max())
+            if dev <= t and (best is None or dev < best[1]):
+                best = (j, dev)
+        if best is None:
+            missed.append(i)
+        else:
+            used.add(best[0])
+            pairs.append([i, best[0], round(best[1], 6)])
+    return {"n_gt": len(gt), "found": len(pairs), "pairs": pairs, "missed": missed,
+            "one_op": bool(gt) and len(pairs) == len(gt), "result_revolves": len(res)}
 
 
 def _deviation(g: Feature, r: Feature) -> float | None:

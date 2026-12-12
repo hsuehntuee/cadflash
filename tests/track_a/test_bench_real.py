@@ -423,10 +423,13 @@ def test_score_run_adds_residual_kinds_bodies_and_budget(br, tmp_path):
     assert row["stage_ms"] == {"loop_ms": 12.5, "snap_ms": 3.0}
     assert row["residual_iou"] == pytest.approx(row["exact_iou"], abs=1e-6)
     kinds = row["residual_kinds"]
-    assert len(kinds) == 1 and kinds[0]["sign"] == "missing" and kinds[0]["kind"] == "small_features"
-    assert row["residual_kind_volumes"]["small_features"] == pytest.approx(40 * 20 * 0.3, rel=1e-6)
-    assert row["largest_residual_kind"] == "small_features"
-    assert row["iou_without_kind"]["small_features"] == pytest.approx(1.0, abs=1e-9)
+    # a slab along one program face under min_feature: small_features, or offset_skin (K15, M4) where
+    # the classifier knows that kind
+    kind = kinds[0]["kind"]
+    assert len(kinds) == 1 and kinds[0]["sign"] == "missing" and kind in ("small_features", "offset_skin")
+    assert row["residual_kind_volumes"][kind] == pytest.approx(40 * 20 * 0.3, rel=1e-6)
+    assert row["largest_residual_kind"] == kind
+    assert row["iou_without_kind"][kind] == pytest.approx(1.0, abs=1e-9)
     no = br.score_run(inp, tmp_path / "run", surface_distance=False, residual=False)
     assert "residual_kinds" not in no
 
@@ -590,7 +593,8 @@ def test_make_results_m3_sections(tmp_path):
     assert mr.main(["--bench", str(tmp_path), "--out", str(out)]) == 0
     text = out.read_text(encoding="utf-8")
     assert "## Residual volume by kind (contract K15)" in text
-    assert "| `thingi_1` | 0.9500 | no | 20.0 | 5.0 | - | - | - | - | - | 2.50 | prismatic |" in text
+    # seven M3 kinds and offset_skin (M4, package W) as the last column
+    assert "| `thingi_1` | 0.9500 | no | 20.0 | 5.0 | - | - | - | - | - | - | 2.50 | prismatic |" in text
     assert "| **share of the residual volume** |  |  | 80.0% | 20.0% |" in text
     assert "| real_v0 dev | M3 tree | 0/1 | 0/1 | 0.9500 | 1/1 | 2,000 | 2,000 | 2,000 | 400 | 400 |" in text
     assert sum(1 for i in range(40) if f"| `thingi_{i}` |" in text.split("## mesh2cad on all 40")[1]) == 40

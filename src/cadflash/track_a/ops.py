@@ -1,4 +1,12 @@
-"""Track A op table: extrude, hole, fillet, stop (units: mm)."""
+"""Track A op table: extrude, hole, fillet, revolve, stop (units: mm).
+
+``revolve`` (M4, contract K22): a closed polyline ``profile`` of 3 to 8 points ``[r, h]`` in the
+half-plane ``r >= 0`` turned a full turn about a principal ``axis`` (``"X"``, ``"Y"`` or ``"Z"``)
+through the point ``(cx, cy)`` of the plane normal to that axis (coordinates in the order of
+``PLANE_AXES`` of that plane: Z -> (x, y), Y -> (x, z), X -> (y, z)); ``h`` is the coordinate along
+the axis in the frame of the other operations; ``mode`` add or cut. Either orientation of the
+polyline is accepted; it must be simple (no crossing or touching edges) with a non-zero area.
+"""
 from __future__ import annotations
 
 import math
@@ -6,7 +14,8 @@ import math
 from ..core.dsl import Action, OpRegistry, OpSpec, ParamSpec
 
 __all__ = ["REGISTRY", "PLANES", "PLANE_AXES", "NORMAL_TO_PLANE", "PROFILE_TYPES", "POLYGON_MIN_POINTS",
-           "POLYGON_MAX_POINTS", "validate_profile", "polygon_is_simple", "action_label"]
+           "POLYGON_MAX_POINTS", "validate_profile", "polygon_is_simple", "action_label", "REVOLVE_AXES",
+           "REVOLVE_PLANE", "REVOLVE_MIN_POINTS", "REVOLVE_MAX_POINTS", "validate_revolve_profile"]
 
 PLANES = ("XY", "XZ", "YZ")
 # plane -> (u axis, v axis, normal axis) as indices into (x, y, z)
@@ -17,6 +26,11 @@ PROFILE_TYPES = ("rect", "circle", "polygon")
 # corner_r on a polygon is the morphological opening by a disk of that radius (decision 0021).
 POLYGON_MIN_POINTS = 3
 POLYGON_MAX_POINTS = 64
+# revolve (M4, contract K22): axis name -> the plane normal to it (whose PLANE_AXES order gives cx, cy)
+REVOLVE_AXES = ("X", "Y", "Z")
+REVOLVE_PLANE = {"X": "YZ", "Y": "XZ", "Z": "XY"}
+REVOLVE_MIN_POINTS = 3
+REVOLVE_MAX_POINTS = 8
 
 REGISTRY = OpRegistry("a")
 REGISTRY.register(OpSpec("extrude", (
@@ -39,6 +53,13 @@ REGISTRY.register(OpSpec("fillet", (
     ParamSpec("r", "float", lo=0.0),
 ), "Round the profile corners of an earlier rect/polygon extrude (vertical-edge fillet)."))
 REGISTRY.register(OpSpec("stop", (), "End the episode."))
+REGISTRY.register(OpSpec("revolve", (
+    ParamSpec("axis", "enum", choices=REVOLVE_AXES),
+    ParamSpec("cx", "float"),
+    ParamSpec("cy", "float"),
+    ParamSpec("profile", "points", lo=REVOLVE_MIN_POINTS, hi=REVOLVE_MAX_POINTS),
+    ParamSpec("mode", "enum", choices=("add", "cut")),
+), "Turn a closed (r, h) polyline a full turn about a principal axis through (cx, cy); union or subtract."))
 
 
 def _num(d: dict, k: str, default=None) -> float:
@@ -151,8 +172,36 @@ def _check_hole(a: Action) -> None:
         raise ValueError("hole: z0 must be < z1")
 
 
+def validate_revolve_profile(pts) -> None:
+    """A revolve profile: 3 to 8 finite points ``[r, h]`` with ``r >= 0``, a simple closed polyline
+    (no crossing or touching edges, no repeated point) with a non-zero area. Raises ValueError."""
+    if not isinstance(pts, (list, tuple)) or not REVOLVE_MIN_POINTS <= len(pts) <= REVOLVE_MAX_POINTS:
+        raise ValueError(f"revolve: the profile needs {REVOLVE_MIN_POINTS}..{REVOLVE_MAX_POINTS} points")
+    for pt in pts:
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            raise ValueError(f"revolve: bad point {pt!r}")
+        for c in pt:
+            if isinstance(c, bool) or not isinstance(c, (int, float)) or not math.isfinite(c):
+                raise ValueError(f"revolve: bad coordinate {c!r}")
+        if float(pt[0]) < 0:
+            raise ValueError("revolve: every radius r must be >= 0")
+    area = 0.0
+    for i in range(len(pts)):
+        (x0, y0), (x1, y1) = pts[i], pts[(i + 1) % len(pts)]
+        area += float(x0) * float(y1) - float(x1) * float(y0)
+    if area == 0:
+        raise ValueError("revolve: the profile has no area")
+    if not polygon_is_simple(pts):
+        raise ValueError("revolve: the profile's edges must not cross or touch (simple polyline)")
+
+
+def _check_revolve(a: Action) -> None:
+    validate_revolve_profile(a.params["profile"])
+
+
 REGISTRY.add_check("extrude", _check_extrude)
 REGISTRY.add_check("hole", _check_hole)
+REGISTRY.add_check("revolve", _check_revolve)
 
 
 def _f(x) -> str:
@@ -181,4 +230,10 @@ def action_label(a: Action) -> str:
         return f"hole r={_f(p['r'])} on {p['plane']} {depth}"
     if a.op == "fillet":
         return f"fillet step {int(p['step'])} r={_f(p['r'])}"
+    if a.op == "revolve":
+        rs = [float(q[0]) for q in p["profile"]]
+        hs = [float(q[1]) for q in p["profile"]]
+        verb = "add" if p["mode"] == "add" else "cut"
+        return (f"{verb} revolve {len(rs)}pts r<={_f(max(rs))} about {p['axis']} at ({_f(p['cx'])}, {_f(p['cy'])}) "
+                f"[{_f(min(hs))}..{_f(max(hs))}]")
     return a.op

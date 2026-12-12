@@ -25,7 +25,10 @@ What is exposed (kinds in brackets):
   ``MAX_POLY_LEVELS`` distinct coordinates per axis: each coordinate as an offset from the
   smallest one [length];
 - positions of every feature but the first addition (which fixes the frame) [position];
-- fillets: radius [radius].
+- fillets: radius [radius];
+- revolves (M4, contract K22): the axis position in the two other world axes [position], each
+  distinct non-zero radius of the profile [radius] and each distinct height along the axis
+  [position]; a height on a face of an earlier feature follows that face instead.
 
 Shared parameters come from :func:`cadflash.track_a.annotate.annotate`: one diameter for equal
 holes, a bolt circle's diameter driving its holes' positions through cos/sin terms, a row's start
@@ -101,9 +104,15 @@ def feature_names(program, box=None) -> dict[int, str]:
     if box is None:
         box = _part_box(prog)
     names: dict[int, str] = {}
-    n = {"boss": 0, "hole": 0, "pocket": 0, "slot": 0, "cutout": 0}
+    n = {"boss": 0, "hole": 0, "pocket": 0, "slot": 0, "cutout": 0, "revolve": 0}
     first = True
     for i, a in enumerate(prog):
+        if a.op == "revolve":
+            if a.params["mode"] == "add":
+                first = False
+            n["revolve"] += 1
+            names[i] = f"revolve_{n['revolve']}"
+            continue
         if a.op == "hole" or (a.op == "extrude" and a.params["mode"] == "cut"
                                and a.params["profile"]["type"] == "circle"):
             n["hole"] += 1
@@ -400,10 +409,13 @@ def build_param_table(program, annotations: dict | None = None) -> dict:
             plan["groups"][key[1]]["params"].append(shared[key])
         return shared[key]
 
-    first_add = next((i for i, a in enumerate(prog) if a.op == "extrude" and a.params["mode"] == "add"), None)
+    first_add = next((i for i, a in enumerate(prog)
+                      if a.op in ("extrude", "revolve") and a.params["mode"] == "add"), None)
     for i, a in enumerate(prog):
         if a.op in ("extrude", "hole"):
             _feature(b, i, a, names.get(i, f"op_{i}"), i == first_add, plan, shared_param, prog)
+        elif a.op == "revolve":
+            _revolve(b, i, a, names.get(i, f"op_{i}"))
         elif a.op == "fillet":
             s = int(a.params["step"])
             feat = names.get(s, f"op_{s}")
@@ -907,19 +919,65 @@ def _polygon(b: _Builder, i: int, prof: dict, feat: str, ua: int, va: int, is_fi
                 b.add_face(ax, lev, t)
 
 
+def _revolve(b: _Builder, i: int, a: Action, feat: str) -> None:
+    """Parameters of a revolve: axis position, each distinct radius and height of its profile."""
+    from .ops import REVOLVE_PLANE
+
+    p = a.params
+    ua, va, na = PLANE_AXES[REVOLVE_PLANE[p["axis"]]]
+    L = _AXES
+    pts = [(float(q[0]), float(q[1])) for q in p["profile"]]
+    rmax = max(r for r, _ in pts)
+    for key, ax in (("cx", ua), ("cy", va)):
+        v = float(p[key])
+        lo, hi = _pos_limits(b, ax, v, rmax)
+        name = b.param(f"{feat}_{L[ax]}", v, "position", lo, hi, f"{feat}: axis {L[ax]}")
+        b.axis_of[name] = ax
+        b.ref(i, [key], v, [[name, 1.0]])
+    radii = sorted({r for r, _ in pts if r > 0})
+    for k, r in enumerate(radii, 1):
+        lo, hi = _size_limits(r)
+        name = b.param(f"{feat}_r{k}", r, "radius", lo, hi, f"{feat}: radius {k}")
+        for j, (rj, _) in enumerate(pts):
+            if rj == r:
+                b.ref(i, ["profile", j, 0], r, [[name, 1.0]])
+    # Only horizontal profile edges sweep out planar faces. Include the closing edge.
+    caps = {h for j, (_, h) in enumerate(pts) if pts[j - 1][1] == h}
+    heights = sorted({h for _, h in pts})
+    span = max(heights) - min(heights)
+    for k, h in enumerate(heights, 1):
+        f = b.face(na, h)
+        if f is not None and f[1]:
+            terms = f[1]
+        else:
+            lo, hi = _pos_limits(b, na, h, 0.0)
+            name = b.param(f"{feat}_h{k}", h, "position", lo - span, hi + span, f"{feat}: height {k} along {L[na]}")
+            b.axis_of[name] = na
+            terms = [[name, 1.0]]
+        if h in caps:
+            b.add_face(na, h, terms)
+        for j, (_, hj) in enumerate(pts):
+            if hj == h:
+                b.ref(i, ["profile", j, 1], h, terms)
+
+
 # ====================================================================== apply
 
-def _set_path(params: dict, path: list, value: float) -> None:
-    cur = params
-    for k in path[:-1]:
-        cur = cur[k]
-    last = path[-1]
-    if isinstance(cur, list):
-        if not isinstance(last, int) or not -len(cur) <= last < len(cur):
-            raise KeyError(last)
-    elif last not in cur:
-        raise KeyError(last)
-    cur[last] = float(value)
+def _set_path(cur, path: list, value: float):
+    """Update a copied parameter tree, rebuilding immutable point tuples along the path."""
+    key = path[0]
+    if isinstance(cur, (list, tuple)):
+        if not isinstance(key, int) or not -len(cur) <= key < len(cur):
+            raise KeyError(key)
+    elif key not in cur:
+        raise KeyError(key)
+    new = float(value) if len(path) == 1 else _set_path(cur[key], path[1:], value)
+    if isinstance(cur, tuple):
+        items = list(cur)
+        items[key] = new
+        return tuple(items)
+    cur[key] = new
+    return cur
 
 
 def apply_params(program, table: dict, values: dict | None = None) -> list[Action]:

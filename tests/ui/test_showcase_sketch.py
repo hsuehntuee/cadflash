@@ -21,6 +21,7 @@ MODULE = STATIC / "showcase_sketch.js"
 HARNESS = "tests/ui/sketch_harness.html"
 
 SEG = {"intro": 0.6, "scan": 1.0, "beat": 0.35, "fit_max": 3.5, "beat_min": 0.15, "constraints": 0.8, "export": 0.9}
+GROUP_BEAT, CON_MAX = 0.25, 2.5  # decision 0054 item 9: a snap group gets 0.25 s, the segment at most 2.5 s
 
 
 # ---------------------------------------------------------------- reel without package A
@@ -63,11 +64,23 @@ def stage_timeline(events) -> tuple[int, int]:
     return last + 1, len(ops) - last - 1
 
 
-def expected_segments(n_fit: int, n_con: int) -> list[tuple[str, float]]:
+def snap_groups(events) -> list[str]:
+    """Kinds of the snap groups: runs of consecutive constraint steps of one kind."""
+    acts = [e["data"]["action"] for e in events if e["type"] == "decision.chosen" and e["data"]["action"]["op"] != "stop"]
+    n_fit, _ = stage_timeline(events)
+    out = []
+    for a in acts[n_fit:]:
+        kind = str((a.get("params") or {}).get("kind") or a["op"])
+        if not out or out[-1] != kind:
+            out.append(kind)
+    return out
+
+
+def expected_segments(n_fit: int, n_groups: int) -> list[tuple[str, float]]:
     beat = SEG["beat"] if n_fit * SEG["beat"] <= SEG["fit_max"] else max(SEG["beat_min"], SEG["fit_max"] / n_fit)
     segs = [("intro", SEG["intro"]), ("scan", SEG["scan"]), ("fit", n_fit * beat)]
-    if n_con:
-        segs.append(("constraints", SEG["constraints"]))
+    if n_groups:
+        segs.append(("constraints", min(CON_MAX, max(SEG["constraints"], GROUP_BEAT * n_groups))))
     segs.append(("export", SEG["export"]))
     return [(i, d) for i, d in segs if d > 0]
 
@@ -178,6 +191,8 @@ def test_timeline_rule(n_fit, n_con, beat):
     segs = dict(expected_segments(n_fit, n_con))
     assert segs["fit"] == pytest.approx(n_fit * beat)
     assert ("constraints" in segs) == (n_con > 0)
+    if n_con:
+        assert 0.8 <= segs["constraints"] <= 2.5 and segs["constraints"] >= min(2.5, 0.25 * n_con)
 
 
 # ---------------------------------------------------------------- the stage in the browser
@@ -186,7 +201,7 @@ def test_stage_registers_and_follows_the_timeline(stage_page, reel):
     page, info = stage_page
     assert page.evaluate("typeof globalThis.__showcaseStages.sketch") == "function"
     n_fit, n_con = stage_timeline(reel["events"])
-    exp = expected_segments(n_fit, n_con)
+    exp = expected_segments(n_fit, len(snap_groups(reel["events"])))
     segs = info["segments"]
     assert [s["id"] for s in segs] == [i for i, _ in exp]
     t = 0.0
@@ -262,7 +277,7 @@ def test_hud_program_metric_and_clock(stage_page, reel):
     fit = segs["fit"]
     n_fit, _ = stage_timeline(events)
     mid = page.evaluate(f"window.__hud({fit['t0'] + 0.9 * (fit['t1'] - fit['t0']) / n_fit})")
-    assert mid["chips"] and re.search(r"conf 0\.\d{3}  fit \d+\.\d\d px", mid["chips"][0]["text"])
+    assert mid["chips"] and re.search(r"margin 0\.\d{3}  fit \d+\.\d\d px", mid["chips"][0]["text"])
     for h in huds:
         for c in h["chips"]:
             assert 0 <= c["x"] <= 1 and 0 <= c["y"] <= 1
@@ -352,5 +367,79 @@ def test_stage_plays_package_a_reel(browser, server, sketch_run):
         page.evaluate(f"window.__seek({info['duration'] / 2})")
         assert page.evaluate("window.__pixels()")["lit"] > 2000
         assert page.errors == []
+    finally:
+        ctx.close()
+
+
+
+def _lit_seconds(page, groups, t0, t1, dt=0.002):
+    times = [t0 - 0.2 + k * dt for k in range(int((t1 - t0 + 1.0) / dt))]
+    lit = page.evaluate("ts => ts.map(t => window.__stage.snapFlash(t))", times)
+    return [sum(dt for row in lit if row[gi] >= 0.5) for gi in range(len(groups))]
+
+
+def _more_snaps(reel, copies):
+    """The reel with its snap steps repeated ``copies`` more times after the run (new step and seq
+    numbers): more snap groups than 2.5 s can give 0.25 s each."""
+    evs = reel["events"]
+    snap_steps = sorted({e["step"] for e in evs if e["type"] == "decision.chosen" and e["data"]["action"]["op"] == "snap"})
+    top_step, top_seq = max(e.get("step", -1) for e in evs), max(e.get("seq", 0) for e in evs)
+    end = [e for e in evs if e["type"] == "run.end"]
+    out = [e for e in evs if e["type"] != "run.end"]
+    k = 0
+    for c in range(copies):
+        for st in snap_steps:
+            k += 1
+            for e in evs:
+                if e.get("step") == st:
+                    out.append(dict(e, step=top_step + k, seq=top_seq + 1000 * k + e.get("seq", 0) % 1000))
+    out += [dict(e, seq=top_seq + 1000 * (k + 1)) for e in end]
+    return dict(reel, events=out)
+
+
+def test_snap_groups_are_lit_long_enough(browser, server, reel, stage_page):
+    """Decision 0054 item 9 (g): every snap group (consecutive snaps of one kind) is lit, its
+    entities' amber flash at half strength or more, for at least 0.25 s of clip time, and the
+    constraints segment is at most 2.5 s; also with more groups than 2.5 s holds at 0.25 s each."""
+    page, info = stage_page
+    groups = page.evaluate("window.__stage.info()")["snapGroups"]
+    assert [g["kind"] for g in groups] == snap_groups(reel["events"]) and len(groups) >= 3
+    con = {s["id"]: s for s in info["segments"]}["constraints"]
+    assert con["t1"] - con["t0"] <= 2.5 + 1e-9
+    for g, on in zip(groups, _lit_seconds(page, groups, con["t0"], con["t1"])):
+        assert on >= 0.25 - 1e-6, (g, on)
+    page.evaluate(f"window.__seek({groups[0]['t0'] + 0.12})")
+    amber = page.evaluate("""() => { const c = window.__stage.canvas, d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+      let n = 0; for (let i = 0; i < d.length; i += 4) if (d[i] > 200 && d[i + 1] > 120 && d[i + 1] < 200 && d[i + 2] < 90) n++; return n; }""")
+    assert amber > 200, amber   # the lit entities are on the canvas
+    big = _more_snaps(reel, 3)
+    ctx, pg, inf = open_stage(browser, server.origin, big)
+    try:
+        gs = pg.evaluate("window.__stage.info()")["snapGroups"]
+        assert len(gs) > 10
+        c = {s["id"]: s for s in inf["segments"]}["constraints"]
+        assert c["t1"] - c["t0"] == pytest.approx(2.5)
+        assert min(_lit_seconds(pg, gs, c["t0"], c["t1"])) >= 0.25 - 1e-6
+        assert pg.errors == []
+    finally:
+        ctx.close()
+
+
+def test_one_view_stage_spans_the_width(browser, sketch_run, tmp_path):
+    """With no second view the shell gives the sketch stage at least 90% of the stage's width."""
+    reel_mod = pytest.importorskip("cadflash.ui.reel")
+    from cadflash.ui.showcase import write_showcase_html
+
+    out = tmp_path / "sketch.html"
+    write_showcase_html([reel_mod.build_reel(sketch_run)], out)
+    ctx = browser.new_context(viewport={"width": 1280, "height": 720}, device_scale_factor=1)
+    try:
+        pg = ctx.new_page()
+        pg.goto(out.as_uri() + "?capture=1")
+        pg.wait_for_function("() => window.__showcase && (window.__showcase.ready || window.__showcase.error)", timeout=30000)
+        assert pg.evaluate("__showcase.error") is None
+        w = pg.evaluate("document.querySelector('#sc-host canvas').getBoundingClientRect().width")
+        sw = pg.evaluate("document.getElementById('sc-stage').getBoundingClientRect().width")
+        assert w >= 0.9 * sw, (w, sw)
     finally:
         ctx.close()

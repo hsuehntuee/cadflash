@@ -27,6 +27,18 @@ export function stepLengths(n) {
   return lens;
 }
 
+// The drag of one sweep in shares of its window (decision 0054 item 9): the slider holds its first
+// value while the camera eases to the edited feature (EDIT_EASE seconds), is dragged to the last
+// stop, holds there, and comes back to about 60%.
+export const EDIT_EASE = 0.4;
+export function dragShares(d) {
+  const s0 = Math.min(0.5, Math.max(0.18, (EDIT_EASE + 0.02) / Math.max(d, 1e-6)));
+  const s1 = Math.max(0.5, s0 + 0.25);
+  const s2 = Math.min(0.95, s1 + 0.1);
+  const s3 = Math.max(s2, Math.min(0.92, s2 + 0.25));
+  return [s0, s1, s2, s3];
+}
+
 // a sweep is usable when it has at least two stops with one mesh each
 export function usableSweeps(reel) {
   const sw = reel && reel.edit && Array.isArray(reel.edit.sweeps) ? reel.edit.sweeps : [];
@@ -109,6 +121,106 @@ function basis(az, el) {
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const norm = (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
 
+// ---------------------------------------------------------------- the edited feature (D2 item 1)
+
+const FEAT_FILL = 0.65;    // share of the view the changed box fills in the binding direction
+const FEAT_MIN_H = 0.32;    // ... and at least this share of the view's height (plan: at least a quarter)
+const FEAT_EL = [20, 35, 50, 65];
+const FEAT_AZ_STEP = 15;
+const FEAT_SIDE = 0.12;    // the window that picks the side: the feature's box, at least this share of the diagonal
+const FEAT_CONTEXT = 0.3;  // the view shows at least a sphere of this share of the diagonal around the feature
+const FEAT_RES = 64;       // pixels per side of the depth images that pick the side
+
+// one key per triangle: its three corners rounded to 1 micrometre, in sorted order
+function triKeys(m) {
+  const v = m.vertices, f = m.faces, out = new Array(f.length / 3);
+  const corner = (j) => `${Math.round(v[3 * j] * 1000)},${Math.round(v[3 * j + 1] * 1000)},${Math.round(v[3 * j + 2] * 1000)}`;
+  for (let i = 0; i < f.length; i += 3) out[i / 3] = [corner(f[i]), corner(f[i + 1]), corner(f[i + 2])].sort().join("|");
+  return out;
+}
+
+// per triangle of m: unit normal, plane offset, and the three inward edge planes (16 numbers)
+function triTable(m) {
+  const v = m.vertices, f = m.faces, n = f.length / 3, T = new Float64Array(n * 16);
+  for (let i = 0; i < n; i++) {
+    const P = [0, 1, 2].map((k) => { const j = f[3 * i + k]; return [v[3 * j], v[3 * j + 1], v[3 * j + 2]]; });
+    const u = [P[1][0] - P[0][0], P[1][1] - P[0][1], P[1][2] - P[0][2]], w = [P[2][0] - P[0][0], P[2][1] - P[0][1], P[2][2] - P[0][2]];
+    const nn = norm([u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]]);
+    T.set([nn[0], nn[1], nn[2], dot(nn, P[0])], i * 16);
+    for (let e = 0; e < 3; e++) {
+      const a = P[e], b = P[(e + 1) % 3], d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+      const en = norm([nn[1] * d[2] - nn[2] * d[1], nn[2] * d[0] - nn[0] * d[2], nn[0] * d[1] - nn[1] * d[0]]);
+      T.set([en[0], en[1], en[2], dot(en, a)], i * 16 + 4 + 4 * e);
+    }
+  }
+  return T;
+}
+
+// is the point p within tol of a triangle of the table T?
+function onSurface(T, p, tol) {
+  for (let i = 0; i < T.length; i += 16) {
+    const dn = T[i] * p[0] + T[i + 1] * p[1] + T[i + 2] * p[2] - T[i + 3];
+    if (dn > tol || dn < -tol) continue;
+    let inside = true;
+    for (let o = i + 4; o < i + 16; o += 4) if (T[o] * p[0] + T[o + 1] * p[1] + T[o + 2] * p[2] - T[o + 3] < -tol) { inside = false; break; }
+    if (inside) return true;
+  }
+  return false;
+}
+
+// triangles of mesh m that the other stop does not have: their key is not in `other` and their
+// centroid does not lie on the other stop's surface (a face only cut into new triangles is not a
+// change). [{p (corners), n (unit), area, cen, mesh}]
+function changedTris(m, keys, other, otherTable, tol) {
+  const v = m.vertices, f = m.faces, out = [];
+  for (let i = 0; i < keys.length; i++) {
+    if (other.has(keys[i])) continue;
+    const p = [0, 1, 2].map((k) => { const j = f[3 * i + k]; return [v[3 * j], v[3 * j + 1], v[3 * j + 2]]; });
+    const u = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]], w = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
+    const c = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+    const l = Math.hypot(c[0], c[1], c[2]);
+    if (!(l > 0)) continue;
+    const cen = [(p[0][0] + p[1][0] + p[2][0]) / 3, (p[0][1] + p[1][1] + p[2][1]) / 3, (p[0][2] + p[1][2] + p[2][2]) / 3];
+    if (onSurface(otherTable, cen, tol)) continue;
+    out.push({ p, n: [c[0] / l, c[1] / l, c[2] / l], area: l / 2, cen, mesh: m });
+  }
+  return out;
+}
+
+// Depth image of mesh m, seen along -back (orthographic), N x N pixels over the square of half
+// size `half` around c in the (right, up) plane: per pixel the largest depth along back (the
+// surface nearest the eye), -Infinity where the mesh does not cover it.
+function depthImage(m, c, back, right, up, half, N) {
+  const v = m.vertices, f = m.faces, nv = v.length / 3;
+  const X = new Float64Array(nv), Y = new Float64Array(nv), Z = new Float64Array(nv);
+  const k = N / (2 * half);
+  for (let i = 0; i < nv; i++) {
+    const p = [v[3 * i] - c[0], v[3 * i + 1] - c[1], v[3 * i + 2] - c[2]];
+    X[i] = (dot(p, right) + half) * k; Y[i] = (half - dot(p, up)) * k; Z[i] = dot(p, back);
+  }
+  const D = new Float64Array(N * N).fill(-Infinity);
+  for (let i = 0; i < f.length; i += 3) {
+    const a = f[i], b = f[i + 1], cc = f[i + 2];
+    const area = (X[b] - X[a]) * (Y[cc] - Y[a]) - (Y[b] - Y[a]) * (X[cc] - X[a]);
+    if (Math.abs(area) < 1e-12) continue;
+    const x0 = Math.max(0, Math.floor(Math.min(X[a], X[b], X[cc]))), x1 = Math.min(N - 1, Math.ceil(Math.max(X[a], X[b], X[cc])));
+    const y0 = Math.max(0, Math.floor(Math.min(Y[a], Y[b], Y[cc]))), y1 = Math.min(N - 1, Math.ceil(Math.max(Y[a], Y[b], Y[cc])));
+    for (let y = y0; y <= y1; y++) {
+      const py = y + 0.5;
+      for (let x = x0; x <= x1; x++) {
+        const px = x + 0.5;
+        const w0 = ((X[b] - px) * (Y[cc] - py) - (Y[b] - py) * (X[cc] - px)) / area;
+        const w1 = ((X[cc] - px) * (Y[a] - py) - (Y[cc] - py) * (X[a] - px)) / area;
+        const w2 = 1 - w0 - w1;
+        if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+        const z = w0 * Z[a] + w1 * Z[b] + w2 * Z[cc];
+        if (z > D[y * N + x]) D[y * N + x] = z;
+      }
+    }
+  }
+  return D;
+}
+
 // ---------------------------------------------------------------- the stage
 
 class MeshStage {
@@ -147,6 +259,7 @@ class MeshStage {
     this.override = null;
     this.userAz = 0;
     this.userEl = 0;
+    this.lastCams = [null, null]; // the cameras of the last draw, for tests (probe)
 
     this.target = this.buildTarget();
     if (!this.bounds) this.bounds = this.target ? this.target.bounds : [-1, -1, -1, 1, 1, 1];
@@ -345,13 +458,180 @@ class MeshStage {
     return need;
   }
 
+  // ------------------------------------------------------------ edit camera (D2 item 1)
+
+  // the triangles that differ between the first and the last stop of sweep k, and their box
+  changedOf(k) {
+    const key = "changed" + k;
+    if (this.cache.has(key)) return this.cache.get(key);
+    let out = null;
+    const W = this.tl.sweeps[k];
+    const sw = W && W.sweep;
+    const a = sw && decodeMesh(sw.meshes[0]), b = sw && decodeMesh(sw.meshes[sw.meshes.length - 1]);
+    if (a && b) {
+      const ka = triKeys(a), kb = triKeys(b), tol = this.diag * 1e-4;
+      const tris = [...changedTris(a, ka, new Set(kb), triTable(b), tol), ...changedTris(b, kb, new Set(ka), triTable(a), tol)];
+      if (tris.length) {
+        // the feature is the largest group (by area) of changed triangles whose boxes touch: a hole
+        // through two lugs is two features, and the camera looks at one of them
+        const boxOf = (list) => {
+          const box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+          for (const t of list) for (const p of t.p) for (let q = 0; q < 3; q++) { box[q] = Math.min(box[q], p[q]); box[q + 3] = Math.max(box[q + 3], p[q]); }
+          return box;
+        };
+        const g = this.diag * 0.01, n = tris.length, parent = tris.map((_, i) => i);
+        const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+        const tb = tris.map((t) => boxOf([t]));
+        for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+          const a = tb[i], b = tb[j];
+          if (a[0] <= b[3] + g && b[0] <= a[3] + g && a[1] <= b[4] + g && b[1] <= a[4] + g && a[2] <= b[5] + g && b[2] <= a[5] + g) {
+            const ri = find(i), rj = find(j);
+            if (ri !== rj) parent[Math.max(ri, rj)] = Math.min(ri, rj);
+          }
+        }
+        const byRoot = new Map();
+        tris.forEach((t, i) => { const r = find(i); if (!byRoot.has(r)) byRoot.set(r, { area: 0, tris: [], first: i }); const G = byRoot.get(r); G.area += t.area; G.tris.push(t); });
+        const groups = [...byRoot.values()].sort((x, y) => (y.area - x.area) || (x.first - y.first)).slice(0, 4);
+        for (const G of groups) G.box = boxOf(G.tris);
+        out = { groups, nGroups: byRoot.size, all: tris, allBox: boxOf(tris) };
+      }
+    }
+    this.cache.set(key, out);
+    return out;
+  }
+
+  // Where the camera looks during sweep k: one group of changed triangles (a feature), from the
+  // direction in which the first and the last stop differ on the most pixels around it (depth
+  // images of both stops, occlusion included): the side on which the change is largest on screen.
+  // Ties go to the side nearest the orbit at the edit's start. Of the (at most four largest)
+  // groups, the one that shows the most change wins.
+  featurePose(k) {
+    const key = "pose" + k;
+    if (this.cache.has(key)) return this.cache.get(key);
+    let out = null;
+    const ch = this.changedOf(k);
+    const W = this.tl.sweeps[k];
+    const A = ch && decodeMesh(W.sweep.meshes[0]), Bm = ch && decodeMesh(W.sweep.meshes[W.sweep.meshes.length - 1]);
+    const az0 = this.seg.edit ? this.azAt(this.seg.edit.t0) : AZ0;
+    const tol = this.diag * 1e-3, N = FEAT_RES;
+    for (const G of ch && A && Bm ? ch.groups : []) {
+      const B = G.box;
+      const center = [(B[0] + B[3]) / 2, (B[1] + B[4]) / 2, (B[2] + B[5]) / 2];
+      const m = FEAT_SIDE * this.diag;
+      const frame = [0, 1, 2].map((q) => Math.max(B[q + 3] - B[q], m) / 2);
+      const half = 1.2 * Math.hypot(frame[0], frame[1], frame[2]);
+      const scores = [];
+      let best = null;
+      for (const el of FEAT_EL) {
+        for (let az = 0; az < 360; az += FEAT_AZ_STEP) {
+          const { back, right, up } = basis(az, el);
+          const da = depthImage(A, center, back, right, up, half, N), db = depthImage(Bm, center, back, right, up, half, N);
+          let n = 0;
+          for (let i = 0; i < N * N; i++) {
+            const a = da[i], b = db[i];
+            if (a === -Infinity ? b !== -Infinity : b === -Infinity || Math.abs(a - b) > tol) n++;
+          }
+          const dz = (((az - az0) % 360) + 540) % 360 - 180;
+          const s = (n / (N * N)) * (1 + 0.15 * Math.cos(dz * DEG));
+          scores.push([az, el, Math.round(s * 10000) / 10000]);
+          if (!best || s > best.s + 1e-9) best = { s, az: az0 + dz, el };
+        }
+      }
+      if (best) G.best = { s: Math.round(best.s * 10000) / 10000, az: best.az, el: best.el };
+      if (best && best.s > 0 && (!out || best.s > out.score + 1e-9)) {
+        out = { center, box: B, az: best.az, el: best.el, score: best.s, dists: new Map(), scores, triangles: G.tris.length };
+      }
+    }
+    this.cache.set(key, out);
+    return out;
+  }
+
+  // for tests and the report: what the edit camera looks at, per sweep
+  featureInfo() {
+    return this.tl.sweeps.map((W, k) => {
+      const ch = this.changedOf(k), p = this.featurePose(k);
+      return { param: W.sweep.param, triangles: ch ? ch.all.length : 0, groups: ch ? ch.nGroups : 0, featureTriangles: p ? p.triangles : 0,
+        box: p ? p.box.slice() : null, allBox: ch ? ch.allBox.slice() : null,
+        az: p ? p.az : null, el: p ? p.el : null, scores: p ? p.scores : null,
+        candidates: ch ? ch.groups.map((G) => ({ triangles: G.tris.length, area: Math.round(G.area * 10) / 10, box: G.box.map((x) => Math.round(x * 100) / 100), best: G.best || null })) : [] };
+    });
+  }
+
+  // distance at which the changed box fills FEAT_FILL of the view (both ways) and at least
+  // FEAT_MIN_H of its height
+  featureDist(pose, aspect) {
+    const key = aspect.toFixed(5);
+    if (pose.dists.has(key)) return pose.dists.get(key);
+    const B = pose.box, c = pose.center;
+    const { back, right, up } = basis(pose.az, pose.el);
+    const pts = [];
+    for (const x of [B[0], B[3]]) for (const y of [B[1], B[4]]) for (const z of [B[2], B[5]]) {
+      const p = [x - c[0], y - c[1], z - c[2]];
+      pts.push({ z: dot(p, back), x: dot(p, right), y: dot(p, up) });
+    }
+    const tanH = Math.tan(FOV / 2), fy = 1 - RESERVE_BOTTOM - RESERVE_TOP;
+    const zmax = Math.max(...pts.map((p) => p.z));
+    let d = zmax + this.diag * 0.02;
+    for (const p of pts) d = Math.max(d, p.z + Math.abs(p.x) / (tanH * aspect * FEAT_FILL), p.z + Math.abs(p.y) / (tanH * fy * FEAT_FILL));
+    // some of the part around the feature, unless that leaves the feature under FEAT_MIN_H of the height
+    d = Math.max(d, (0.5 * FEAT_CONTEXT * this.diag) / (tanH * Math.min(fy, aspect) * FEAT_FILL));
+    const share = (D) => { const ys = pts.map((p) => p.y / ((D - p.z) * tanH)); return (Math.max(...ys) - Math.min(...ys)) / 2; };
+    if (share(d) < FEAT_MIN_H) {
+      let lo = zmax + this.diag * 0.02, hi = d;
+      if (share(lo) >= FEAT_MIN_H) {
+        for (let it = 0; it < 50; it++) { const m = (lo + hi) / 2; if (share(m) >= FEAT_MIN_H) lo = m; else hi = m; }
+        d = lo;
+      }
+    }
+    pose.dists.set(key, d);
+    return d;
+  }
+
+  // {from, to, k} of the edit camera at t: from/to are poses (null = the scripted orbit), k the
+  // eased share between them; null when the edit camera is not in use
+  editBlend(t) {
+    const S = this.seg, W = this.tl.sweeps;
+    if (!S.edit || !W.length || t < S.edit.t0) return null;
+    if (S.export && t >= S.export.t0) {
+      const k = easeInOut(win(t, S.export.t0, S.export.t0 + EDIT_EASE));
+      if (k >= 1) return null;
+      return { from: this.featurePose(W.length - 1), to: null, k };
+    }
+    if (t >= S.edit.t1) return null;
+    let i = W.length - 1;
+    for (let q = 0; q < W.length; q++) if (t < W[q].t1) { i = q; break; }
+    const k = easeInOut(win(t, W[i].t0, W[i].t0 + EDIT_EASE));
+    return { from: i > 0 ? this.featurePose(i - 1) : null, to: this.featurePose(i), k };
+  }
+
   camera(t, rect) {
+    const blend = this.editBlend(t);
+    if (blend && (blend.from || blend.to)) return this.cameraBlend(t, rect, blend);
     const az = this.azAt(t) + this.userAz;
     const el = Math.max(-75, Math.min(80, EL0 + this.userEl));
     const { back, right, up } = basis(az, el);
     const aspect = rect.w / Math.max(rect.h, 1);
     const dist = this.distanceAt(t, aspect);
     const c = this.center;
+    return this.cameraAt(back, right, up, dist, c, aspect);
+  }
+
+  cameraBlend(t, rect, blend) {
+    const aspect = rect.w / Math.max(rect.h, 1);
+    const orbit = () => ({ az: this.azAt(t), el: EL0, c: this.center, dist: this.distanceAt(t, aspect) });
+    const of = (p) => (p ? { az: p.az, el: p.el, c: p.center, dist: this.featureDist(p, aspect) } : orbit());
+    const A = of(blend.from), Bp = of(blend.to), k = blend.k;
+    const da = (((Bp.az - A.az) % 360) + 540) % 360 - 180;
+    const az = A.az + da * k + this.userAz;
+    const el = Math.max(-75, Math.min(80, lerp(A.el, Bp.el, k) + this.userEl));
+    const c = [lerp(A.c[0], Bp.c[0], k), lerp(A.c[1], Bp.c[1], k), lerp(A.c[2], Bp.c[2], k)];
+    // the distance blends in log space, so a zoom reads as an even move
+    const dist = Math.exp(lerp(Math.log(A.dist), Math.log(Bp.dist), k));
+    const { back, right, up } = basis(az, el);
+    return this.cameraAt(back, right, up, dist, c, aspect);
+  }
+
+  cameraAt(back, right, up, dist, c, aspect) {
     const eye = [c[0] + dist * back[0], c[1] + dist * back[1], c[2] + dist * back[2]];
     const near = Math.max(dist - this.radius * 3, dist * 0.05), far = dist + this.radius * 4;
     const proj = mat4Perspective(FOV, aspect, near, far);
@@ -434,16 +714,27 @@ class MeshStage {
     return { axis: a, lo: span[0] - m, hi: span[1] + m, mode };
   }
 
-  // scripted slider value of a sweep at local u (plan section 3: value0 -> last stop -> about 60%)
-  editPath(sweep, u) {
+  // scripted slider value of a sweep at local u of a window of d seconds (plan section 3:
+  // value0 -> last stop -> about 60%; dragShares keeps it still while the camera moves)
+  editPath(sweep, u, d) {
     const v = sweep.values, lo = v[0], hi = v[v.length - 1];
     const v0 = Math.min(hi, Math.max(lo, num(sweep.value0) ? sweep.value0 : lo));
     const v60 = lo + 0.6 * (hi - lo);
+    const [s0, s1, s2, s3] = dragShares(d);
     let value = v0;
-    if (u >= 0.18 && u < 0.55) value = lerp(v0, hi, easeInOut(win(u, 0.18, 0.55)));
-    else if (u >= 0.55 && u < 0.65) value = hi;
-    else if (u >= 0.65) value = lerp(hi, v60, easeInOut(win(u, 0.65, 0.9)));
+    if (u >= s0 && u < s1) value = lerp(v0, hi, easeInOut(win(u, s0, s1)));
+    else if (u >= s1 && u < s2) value = hi;
+    else if (u >= s2) value = lerp(hi, v60, easeInOut(win(u, s2, s3)));
     return value;
+  }
+
+  // per sweep: when the drag leaves the first value (the camera has settled), when it reaches the
+  // last stop, and when it leaves it again
+  editMarks() {
+    return this.tl.sweeps.map((W) => {
+      const [s0, s1, s2] = dragShares(W.d);
+      return { param: W.sweep.param, start: r6(W.t0 + s0 * W.d), end: r6(W.t0 + s1 * W.d), release: r6(W.t0 + s2 * W.d) };
+    });
   }
 
   nearestStop(sweep, value) {
@@ -463,7 +754,7 @@ class MeshStage {
     if (a.id !== "edit") return null;
     const W = this.tl.sweeps[a.sweep];
     const sweep = W.sweep;
-    const value = this.editPath(sweep, a.u);
+    const value = this.editPath(sweep, a.u, W.d);
     if (this.live && !this.liveError) {
       const lk = this.liveKey(sweep, value);
       const hit = this.liveCache.get(lk.key);
@@ -564,6 +855,7 @@ class MeshStage {
       gl.clearColor(COLOR.panel[0], COLOR.panel[1], COLOR.panel[2], 1);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       const cam = this.camera(t, rect);
+      this.lastCams[vi] = { t, vp: Array.from(cam.vp), eye: cam.eye.slice(), rect: { ...rect } };
       this.r.begin({ ...cam, w: vw, h: vh });
       if (vi === 0) this.drawTarget(a, t);
       else this.drawRebuild(a, t);
@@ -945,7 +1237,8 @@ class MeshStage {
       if (F.status) h.status = String(F.status);
       const es = this.editState(t);
       const sw = es.sweep;
-      const lo = num(sw.min) ? sw.min : sw.values[0], hi = num(sw.max) ? sw.max : sw.values[sw.values.length - 1];
+      // the slider spans the drag: the sweep's first and last stop, not the parameter's own range
+      const lo = sw.values[0], hi = sw.values[sw.values.length - 1];
       const pu = es.u;
       const down = pu >= 0.14 && pu < 0.92;
       const lift = pu < 0.14 ? 1 - smooth(pu / 0.14) : pu >= 0.92 ? smooth((pu - 0.92) / 0.08) : 0;
@@ -972,8 +1265,9 @@ class MeshStage {
       const outs = Array.isArray(F.outputs) ? F.outputs : [];
       const le = t - S.export.t0;
       const endFade = id === "end" ? 1 - smooth(win(t, S.end.t0, S.end.t0 + 0.2)) : 1;
+      const gap = Math.min(0.12, 0.36 / Math.max(outs.length, 1));
       h.badges = outs.map((o, k) => {
-        const a0 = 0.08 + 0.12 * k;
+        const a0 = 0.08 + gap * k;
         const k1 = win(le, a0, a0 + 0.1);
         return { text: String(o.name), sub: fmtBytes(o.bytes), alpha: smooth(k1) * endFade, scale: k1 <= 0 ? 0.8 : 1 + 0.12 * Math.sin(Math.PI * k1) };
       });
@@ -1018,7 +1312,7 @@ class MeshStage {
       if (!p) continue;
       if (j === chosen && u >= B_LOCK) {
         const ms = step.ms && num(step.ms.decide) ? `, decide ${fmtMs(step.ms.decide)} ms` : "";
-        const conf = num(c.confidence) ? `conf ${(c.confidence * easeOut(win(u, B_LOCK, B_APPLY))).toFixed(2)}` : "chosen";
+        const conf = num(c.confidence) ? `margin ${(c.confidence * easeOut(win(u, B_LOCK, B_APPLY))).toFixed(2)}` : "chosen";
         chips.push({ x: p.x, y: p.y, text: conf + ms, kind: "chosen", alpha: a, order: j });
       } else if (num(c.score)) chips.push({ x: p.x, y: p.y, text: `score ${fmtScore(c.score)}`, kind: "candidate", alpha: a, order: j });
     }
@@ -1028,7 +1322,7 @@ class MeshStage {
         const B = this.bounds;
         const p = this.project(t, 1, [this.center[0], this.center[1], B[5]]);
         const ms = step.ms && num(step.ms.decide) ? `decide ${fmtMs(step.ms.decide)} ms` : "chosen";
-        const conf = step.chosen && num(step.chosen.confidence) ? `conf ${step.chosen.confidence.toFixed(2)}, ` : "";
+        const conf = step.chosen && num(step.chosen.confidence) ? `margin ${step.chosen.confidence.toFixed(2)}, ` : "";
         if (p) chips.push({ x: p.x, y: p.y, text: conf + ms, kind: "chosen", alpha: smooth(win(u, B_LOCK, B_LOCK + 0.05)) * fadeApply, order: -1 });
       }
     }

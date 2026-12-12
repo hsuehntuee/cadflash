@@ -405,3 +405,14 @@ def test_fixtures_without_hints(tmp_path_factory):
         env = _fixture_env(name, tmp_path_factory)
         res, _ = _run(env, GreedyResidualPolicy(hints=False))
         assert res["metrics"]["iou"] >= 0.99, name
+
+
+def test_refit_edges_merges_again_after_crossing_contour_start():
+    from cadflash.track_a.fitting import _refit_edges
+
+    # The two short bottom edges differ by over 4 degrees. Only after merging
+    # the long closing edge with the first can we merge the second as well.
+    mids = np.array([[10, 0], [11, 0.05], [12, 0.015], [12, 5], [0, 5], [0, 0]])
+    fitted = _refit_edges(mids, np.arange(len(mids)), snap_deg=0)
+    assert fitted.shape == (4, 2)
+    np.testing.assert_allclose(fitted, [[0, 0], [12, 0], [12, 5], [0, 5]], atol=0.06)

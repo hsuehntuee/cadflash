@@ -80,6 +80,19 @@ M3 additions:
   (0.001) is on by default within ``short_window`` (0.025) below ``success_iou``, and the cavity
   lookahead runs while the program has fewer than ``lookahead_ops`` (4) operations.
 
+M4 additions (package W):
+
+- **Thin walls from the mesh** (``wall_sections``): a hint wall or slot (two opposite-facing mesh
+  planes) thinner than two voxels also gets proposals whose outline is the mesh's exact section
+  through the middle of the wall, on the wall's own plane, extruded between the two planes
+  (``_wall_sections``). Such a wall has both faces on mesh planes and is exempt from decision
+  0026's rule against operations thinner than ``min_feature``; voxel proposals keep the rule.
+- **Work limit** (``max_judgements``, contract K16): the exact judgements the policy asks for are
+  counted; at the limit the decision in progress ends and the policy stops with
+  ``budget_by: "work"`` (the deadline's stop says ``budget_by: "clock"``).
+
+Faces are moved onto the mesh's planes after the loop, in ``track_a/face_land.py`` (contract K23).
+
 Resolution independence: tolerances, fillet radii, contour simplification and minimum areas are
 expressed through the reference length ``ref = largest part side / 64`` (mm) and the part's
 ``min_feature`` (mm), not through voxel counts, so a part gives essentially the same program at
@@ -103,465 +116,21 @@ import numpy as np
 
 from ..core.dsl import Action, jsonable
 from . import labels
+from . import workcount as _wc
 from ..core.policy import Candidate, Decision
-from .executor import resolve_fillets
 from .fitting import FitCache, fit_circle, to_mm
 from .ops import NORMAL_TO_PLANE, PLANE_AXES, REGISTRY, action_label
 from .profiles import inside, profile_bounds
+from .voxel_eval import (  # noqa: F401  (moved in M4; names kept importable from here)
+    _PLANE_STRUCT, _STRUCT2, GainEvaluator, _fill_cached, _grid_key, _group_layers, _plane_struct, _scan_source,
+    fill_holes_planar, scan_slabs,
+)
 
 __all__ = ["GreedyResidualPolicy", "GainEvaluator", "scan_slabs", "fill_holes_planar", "HintIndex",
            "snap_action", "LOOKAHEAD_LAMBDA", "unexplained_regions", "action_dims", "default_min_feature"]
 
 LOOKAHEAD_LAMBDA = 0.002
-
-_PLANE_STRUCT = {}
-# connected components come from .labels: numpy on small grids, so a cold command on a small
-# part does not import scipy.ndimage (about 0.8 s)
-_STRUCT2 = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], bool)  # generate_binary_structure(2, 1)
-
-
-def _plane_struct(axis: int) -> np.ndarray:
-    if axis not in _PLANE_STRUCT:
-        s = np.zeros((3, 3, 3), bool)
-        s2 = _STRUCT2
-        sl = [slice(None)] * 3
-        sl[axis] = 1
-        s[tuple(sl)] = s2
-        _PLANE_STRUCT[axis] = s
-    return _PLANE_STRUCT[axis]
-
-
-# ---------------------------------------------------------------- gain evaluation
-
-def _grid_key(g: np.ndarray) -> tuple:
-    return g.shape, hash(np.packbits(g).tobytes())
-
-
-class GainEvaluator:
-    """Exact IoU after one action.
-
-    Extrude/hole solids are a 2D profile mask times a slab along the plane normal, so the voxels
-    an action changes are masked column sums over its bounding box. By default these are summed
-    directly over the box (cost ~ box volume, no full-grid temporaries). ``focus(action)`` builds
-    column prefix sums over the action's box plus a margin, after which any action whose box
-    fits inside costs one 2D mask and one masked difference of two layers: that is what makes
-    coordinate-descent refinement cheap. Counts are identical to intersecting the executor's 3D
-    region with the residuals (tested against that reference)."""
-
-    def __init__(self, obs):
-        self.obs = obs
-        self.ex = obs.executor
-        self.target = obs.target
-        self.current = obs.current
-        self.missing = obs.missing
-        self.extra = obs.extra
-        n_cur = int(np.count_nonzero(obs.current))
-        self.inter = n_cur - int(np.count_nonzero(obs.extra))
-        self.union = n_cur + int(np.count_nonzero(obs.target)) - self.inter
-        self.base = self.inter / self.union if self.union else 1.0
-        self.calls = 0
-        self._moved: dict = {}
-        self._focus: dict = {}  # normal axis -> (i0, i1, j0, j1, {kind: prefix (n+1, a, b)})
-        self._masks: dict = {}
-        self._polys: list = []  # recent sharp polygon masks: (plane, points array, i0, j0, mask)
-
-    def _views(self, na: int):
-        v = self._moved.get(na)
-        if v is None:
-            v = (np.moveaxis(self.target, na, 0), np.moveaxis(self.current, na, 0))
-            self._moved[na] = v
-        return v
-
-    @staticmethod
-    def _kind_block(T, C, kind):
-        if kind == "missing":
-            return T & ~C
-        if kind == "neither":
-            return ~(T | C)
-        if kind == "both":
-            return T & C
-        return C & ~T  # extra
-
-    def focus(self, action: Action, margin: int = 6) -> None:
-        """Build prefix sums around ``action``'s footprint (all layers, box + margin) for the two
-        residual kinds its mode needs."""
-        fp = self.footprint(action)
-        if fp is None:
-            return
-        na, k0, k1, i0, j0, m2 = fp
-        add = action.op == "extrude" and action.params["mode"] == "add"
-        kinds = ("missing", "neither") if add else ("both", "extra")
-        i1, j1 = i0 + m2.shape[0] - 1, j0 + m2.shape[1] - 1
-        f = self._focus.get(na)
-        if f is not None and all(k in f[4] for k in kinds) and f[0] <= i0 and i1 <= f[1] and f[2] <= j0 and j1 <= f[3]:
-            return
-        T, C = self._views(na)
-        a0, a1 = max(0, i0 - margin), min(T.shape[1] - 1, i1 + margin)
-        b0, b1 = max(0, j0 - margin), min(T.shape[2] - 1, j1 + margin)
-        Tb = T[:, a0:a1 + 1, b0:b1 + 1]
-        Cb = C[:, a0:a1 + 1, b0:b1 + 1]
-        dt = np.int8 if T.shape[0] < 127 else np.int16
-        pre = {}
-        for kind in kinds:
-            X = self._kind_block(Tb, Cb, kind)
-            c = np.empty((X.shape[0] + 1,) + X.shape[1:], dt)
-            c[0] = 0
-            for k in range(X.shape[0]):  # a layer loop is ~3x faster than np.cumsum on axis 0 here
-                np.add(c[k], X[k], out=c[k + 1])
-            pre[kind] = c
-        self._focus[na] = (a0, a1, b0, b1, pre)
-
-    def footprint(self, action: Action):
-        """(normal axis, k0, k1, i0, j0, 2D mask) of an extrude/hole, or None if it covers no voxel."""
-        p = action.params
-        ua, va, na = PLANE_AXES[p["plane"]]
-        if action.op == "extrude":
-            prof = p["profile"]
-            z0, z1 = float(p["z0"]), float(p["z1"])
-        else:
-            prof = {"type": "circle", "cx": p["cx"], "cy": p["cy"], "r": p["r"]}
-            z0 = -math.inf if p.get("z0") is None else float(p["z0"])
-            z1 = math.inf if p.get("z1") is None else float(p["z1"])
-        ex = self.ex
-        k0, k1 = ex._irange(na, z0, z1)
-        if k1 < k0:
-            return None
-        # the 2D mask depends only on the profile: refinement moves of z0/z1 keep the same profile
-        # object, so it is memoised by identity (the memo holds the object, so ids stay unique)
-        hit = self._masks.get(id(prof)) if action.op == "extrude" else None
-        if hit is not None and hit[0] is prof and hit[1] == p["plane"]:
-            i0, j0, m2 = hit[2]
-        else:
-            umin, vmin, umax, vmax = profile_bounds(prof)
-            i0, i1 = ex._irange(ua, umin, umax)
-            j0, j1 = ex._irange(va, vmin, vmax)
-            if i1 < i0 or j1 < j0:
-                m2 = None
-            else:
-                m2 = None
-                sharp_poly = prof["type"] == "polygon" and not prof.get("corner_r")
-                if sharp_poly:
-                    m2 = self._poly_mask(p["plane"], prof, ua, va, i0, i1, j0, j1)
-                if m2 is None:
-                    m2 = inside(ex.centres[ua][i0:i1 + 1, None], ex.centres[va][None, j0:j1 + 1], prof)
-                if sharp_poly:
-                    if len(self._polys) >= 8:
-                        self._polys.pop(0)
-                    self._polys.append((p["plane"], np.asarray(prof["points"], dtype=np.float64), i0, j0, m2))
-                if not m2.any():
-                    m2 = None
-            if action.op == "extrude":
-                if len(self._masks) > 256:
-                    self._masks.clear()
-                self._masks[id(prof)] = (prof, p["plane"], (i0, j0, m2))
-        if m2 is None:
-            return None
-        return na, k0, k1, i0, j0, m2
-
-    def _poly_mask(self, plane, prof, ua, va, i0, i1, j0, j1):
-        """Mask of a sharp polygon from a recent one that differs in one or two vertices (a
-        refinement move): only the window around the moved vertices and their neighbours is
-        tested again, with the same ``inside`` test, so the mask is identical to a full one. The
-        symmetric difference of the two polygons lies in that window."""
-        pts = np.asarray(prof["points"], dtype=np.float64)
-        n = len(pts)
-        for pl, q, pi0, pj0, pm in reversed(self._polys):
-            if pl != plane or len(q) != n:
-                continue
-            moved = np.flatnonzero(np.any(q != pts, axis=1))
-            if not 1 <= len(moved) <= 2:
-                continue
-            idx = np.unique(np.concatenate([moved - 1, moved, moved + 1]) % n)
-            w = np.concatenate([q[idx], pts[idx]])
-            ex = self.ex
-            wi0, wi1 = ex._irange(ua, float(w[:, 0].min()), float(w[:, 0].max()))
-            wj0, wj1 = ex._irange(va, float(w[:, 1].min()), float(w[:, 1].max()))
-            wi0, wi1 = max(i0, wi0 - 1), min(i1, wi1 + 1)
-            wj0, wj1 = max(j0, wj0 - 1), min(j1, wj1 + 1)
-            m2 = np.zeros((i1 - i0 + 1, j1 - j0 + 1), bool)
-            r0, r1 = max(i0, pi0), min(i1, pi0 + pm.shape[0] - 1)
-            c0, c1 = max(j0, pj0), min(j1, pj0 + pm.shape[1] - 1)
-            if r1 >= r0 and c1 >= c0:
-                m2[r0 - i0:r1 - i0 + 1, c0 - j0:c1 - j0 + 1] = pm[r0 - pi0:r1 - pi0 + 1, c0 - pj0:c1 - pj0 + 1]
-            if wi1 >= wi0 and wj1 >= wj0:
-                m2[wi0 - i0:wi1 - i0 + 1, wj0 - j0:wj1 - j0 + 1] = inside(
-                    ex.centres[ua][wi0:wi1 + 1, None], ex.centres[va][None, wj0:wj1 + 1], prof)
-            return m2
-        return None
-
-    def _sums(self, na, kinds, k0, k1, i0, j0, m2) -> list[int]:
-        a, b = m2.shape
-        f = self._focus.get(na)
-        if (f is not None and f[0] <= i0 and i0 + a - 1 <= f[1] and f[2] <= j0 and j0 + b - 1 <= f[3]
-                and all(k in f[4] for k in kinds)):
-            pre = f[4]
-            si, sj = i0 - f[0], j0 - f[2]
-            out = []
-            for kind in kinds:
-                c = pre[kind]
-                d = c[k1 + 1, si:si + a, sj:sj + b].astype(np.int16) - c[k0, si:si + a, sj:sj + b]
-                out.append(int(d[m2].sum(dtype=np.int64)))
-            return out
-        T, C = self._views(na)
-        Tb = T[k0:k1 + 1, i0:i0 + a, j0:j0 + b]
-        Cb = C[k0:k1 + 1, i0:i0 + a, j0:j0 + b]
-        out = []
-        for kind in kinds:
-            col = self._kind_block(Tb, Cb, kind).sum(axis=0, dtype=np.int32)
-            out.append(int(col[m2].sum(dtype=np.int64)))
-        return out
-
-    def counts(self, action: Action):
-        """(d_inter, d_union, good, bad) for an extrude/hole; None when it changes nothing."""
-        fp = self.footprint(action)
-        if fp is None:
-            return None
-        na, k0, k1, i0, j0, m2 = fp
-        if action.op == "extrude" and action.params["mode"] == "add":
-            d_i, d_u = self._sums(na, ("missing", "neither"), k0, k1, i0, j0, m2)
-            return d_i, d_u, d_i, d_u
-        d_i, d_u = self._sums(na, ("both", "extra"), k0, k1, i0, j0, m2)
-        return -d_i, -d_u, d_u, d_i
-
-    def detail(self, action: Action) -> tuple[float, float]:
-        """(IoU after the action, precision): precision is the fraction of the voxels the action
-        changes that it changes in the right direction (1.0 = it creates no new error)."""
-        r = self.detail_counts(action)
-        return r[0], r[1]
-
-    def detail_counts(self, action: Action) -> tuple[float, float, int, int]:
-        """(IoU after, precision, good voxels, bad voxels)."""
-        self.calls += 1
-        if action.op == "fillet":
-            return self._fillet_detail(action)
-        if action.op not in ("extrude", "hole"):
-            return self.base, 0.0, 0, 0
-        c = self.counts(action)
-        if c is None:
-            return self.base, 0.0, 0, 0
-        d_i, d_u, good, bad = c
-        i, u = self.inter + d_i, self.union + d_u
-        prec = good / (good + bad) if good + bad else 0.0
-        return (i / u if u else 1.0), prec, good, bad
-
-    def _fillet_detail(self, action: Action):
-        """A fillet only removes corner voxels of one extrude: replay the program inside the
-        bounding box of those voxels (``execute_window``) instead of the whole grid."""
-        prog = list(self.obs.program) + [action]
-        try:
-            eff_new = resolve_fillets(prog)
-        except ValueError:  # refers to a step that is not a rect/polygon extrude
-            return self.base, 0.0, 0, 0
-        s = int(action.params["step"])
-        eff_old = resolve_fillets(list(self.obs.program))
-        a_old, a_new = eff_old[s], eff_new[s]
-        p = a_new.params
-        ua, va, na = PLANE_AXES[p["plane"]]
-        ex = self.ex
-        umin, vmin, umax, vmax = profile_bounds(p["profile"])
-        i0, i1 = ex._irange(ua, umin, umax)
-        j0, j1 = ex._irange(va, vmin, vmax)
-        k0, k1 = ex._irange(na, float(p["z0"]), float(p["z1"]))
-        if i1 < i0 or j1 < j0 or k1 < k0:
-            return self.base, 1.0, 0, 0
-        cu = ex.centres[ua][i0:i1 + 1, None]
-        cv = ex.centres[va][None, j0:j1 + 1]
-        diff = inside(cu, cv, a_old.params["profile"]) != inside(cu, cv, p["profile"])
-        if not diff.any():
-            return self.base, 1.0, 0, 0
-        ra = np.flatnonzero(diff.any(1))
-        rb = np.flatnonzero(diff.any(0))
-        w = [None, None, None]
-        w[ua] = slice(i0 + int(ra[0]), i0 + int(ra[-1]) + 1)
-        w[va] = slice(j0 + int(rb[0]), j0 + int(rb[-1]) + 1)
-        w[na] = slice(k0, k1 + 1)
-        w = tuple(w)
-        g = ex.execute_window(prog, w)
-        T = self.target[w]
-        C = self.current[w]
-        d_i = int(np.count_nonzero(g & T)) - int(np.count_nonzero(C & T))
-        d_u = int(np.count_nonzero(g | T)) - int(np.count_nonzero(C | T))
-        i, u = self.inter + d_i, self.union + d_u
-        return (i / u if u else 1.0), 1.0, 0, 0
-
-    def iou_after(self, action: Action) -> float:
-        return self.detail(action)[0]
-
-    def gain(self, action: Action) -> float:
-        return self.iou_after(action) - self.base
-
-
-# ---------------------------------------------------------------- scan
-
-def fill_holes_planar(grid: np.ndarray, axis: int) -> np.ndarray:
-    """Fill the enclosed holes of every cross-section perpendicular to ``axis`` (4-connected
-    background, the crop border counts as outside). Same result as
-    ``ndimage.binary_fill_holes(grid, structure=_plane_struct(axis))``, from one labelling pass."""
-    bg = ~grid
-    lab, n = labels.label(bg, axes=[a for a in range(3) if a != axis])
-    if n == 0:
-        return grid.copy()
-    others = [a for a in range(3) if a != axis]
-    touch = np.zeros(n + 1, bool)
-    for a in others:
-        for idx in (0, grid.shape[a] - 1):
-            touch[np.take(lab, idx, axis=a)] = True
-    touch[0] = True
-    return grid | ~touch[lab]
-
-
-def _group_layers(G: np.ndarray, min_area: int, thr: float, area=None):
-    """G: (n, a, b) bool. Returns [(k0, k1)] of slabs of consecutive similar layers."""
-    if area is None:
-        area = G.sum(axis=(1, 2))
-    if G.shape[0] > 1:
-        inter = np.count_nonzero((G[:-1] & G[1:]).reshape(G.shape[0] - 1, -1), axis=1)
-        union = area[:-1] + area[1:] - inter
-        sim = np.where(union > 0, inter / np.maximum(union, 1), 0.0)
-    else:
-        sim = np.zeros(0)
-    slabs = []
-    k, n = 0, G.shape[0]
-    while k < n:
-        if area[k] < min_area:
-            k += 1
-            continue
-        k0 = k
-        while k + 1 < n and area[k + 1] >= min_area and sim[k] >= thr:
-            k += 1
-        slabs.append((k0, k))
-        k += 1
-    return slabs
-
-
-def _fill_cached(grid: np.ndarray, axis: int, key, cache: dict | None) -> np.ndarray:
-    """``fill_holes_planar(grid, axis)``, recomputed only on the layers that changed since the
-    last call with the same ``key`` and shape (layers are filled independently, so the result is
-    the same as a full fill)."""
-    if cache is None:
-        return fill_holes_planar(grid, axis)
-    hit = cache.get(key)
-    if hit is not None and hit[0].shape == grid.shape:
-        prev, filled = hit
-        others = tuple(a for a in range(3) if a != axis)
-        changed = np.flatnonzero(np.any(prev != grid, axis=others))
-        if len(changed) == 0:
-            return filled
-        if len(changed) < 0.5 * grid.shape[axis]:
-            out = filled.copy()
-            sub = fill_holes_planar(np.take(grid, changed, axis=axis), axis)
-            idx = [slice(None)] * 3
-            idx[axis] = changed
-            out[tuple(idx)] = sub
-            cache[key] = (grid.copy(), out)
-            return out
-    out = fill_holes_planar(grid, axis)
-    cache[key] = (grid.copy(), out)
-    return out
-
-
-def _scan_source(full: np.ndarray, source: str, min_area: int, thr: float, ext_cov: float,
-                 ext_spill: float = 0.05, max_slabs: int = 16, fill_cache: dict | None = None):
-    """The ``max_slabs`` largest slabs of one residual (unsorted)."""
-    slabs = []
-    if np.count_nonzero(full) < min_area:
-        return slabs
-    nzx = [np.flatnonzero(np.any(full, axis=tuple(a for a in range(3) if a != ax))) for ax in range(3)]
-    lo = [int(v[0]) for v in nzx]
-    hi = [int(v[-1]) + 1 for v in nzx]
-    grid = full[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
-    ranges = []
-    for axis in (2, 1, 0):
-        others = [a for a in range(3) if a != axis]
-        variants = [("raw", grid)]
-        if source == "missing":
-            filled = _fill_cached(grid, axis, ("fill", source, axis, tuple(lo), tuple(hi)), fill_cache)
-            if np.count_nonzero(filled) != np.count_nonzero(grid):
-                variants.append(("filled", filled))
-        # layer-major contiguous copies: every later reduction runs over contiguous memory
-        Graw = np.ascontiguousarray(np.moveaxis(grid, axis, 0))
-        Gfill = np.ascontiguousarray(np.moveaxis(variants[1][1], axis, 0)) if len(variants) > 1 else None
-        area_raw = np.count_nonzero(Graw.reshape(Graw.shape[0], -1), axis=1)
-        for variant, G in (("raw", Graw),) + ((("filled", Gfill),) if Gfill is not None else ()):
-            area = area_raw if G is Graw else np.count_nonzero(G.reshape(G.shape[0], -1), axis=1)
-            for k0, k1 in _group_layers(G, min_area, thr, area):
-                # the slab's volume is the residual it holds: enclosed holes of a filled section
-                # are not residual
-                ranges.append((int(area_raw[k0:k1 + 1].sum()), axis, variant, k0, k1, G, area, Graw, Gfill, others))
-    # cross-sections only for the largest slabs (scan_slabs keeps max_slabs of them anyway)
-    ranges.sort(key=lambda r: -r[0])
-    for volume, axis, variant, k0, k1, G, area, Graw, Gfill, others in ranges[:max_slabs]:
-        nl = k1 - k0 + 1
-        if nl == 1:
-            rep_c = G[k0]
-        else:  # majority of the slab's layers (same as mean >= 0.5)
-            rep_c = G[k0:k1 + 1].sum(0, dtype=np.int16) * 2 >= nl
-        rep_area = int(np.count_nonzero(rep_c))
-        if rep_area < min_area:
-            continue
-        rep = np.zeros((full.shape[others[0]], full.shape[others[1]]), bool)
-        rep[lo[others[0]]:hi[others[0]], lo[others[1]]:hi[others[1]]] = rep_c
-        ra = np.flatnonzero(rep_c.any(1))
-        rb = np.flatnonzero(rep_c.any(0))
-        a0, a1, b0, b1 = ra[0], ra[-1], rb[0], rb[-1]
-        fill = None
-        if Gfill is not None:  # per pixel: how many of the slab's layers have an enclosed hole there
-            fc = (Gfill[k0:k1 + 1] & ~Graw[k0:k1 + 1]).sum(0, dtype=np.int32)
-            fill = np.zeros(rep.shape, np.int32)
-            fill[lo[others[0]]:hi[others[0]], lo[others[1]]:hi[others[1]]] = fc
-        k0e, k1e = k0, k1
-        if rep_area:
-            # extend through neighbouring layers that cover most of the cross-section and add
-            # little outside it (holes through a body: yes; a different body: no). For cuts the
-            # same rule joins one hole that the scan split at a layer where its surroundings change.
-            # spill is counted near the cross-section only (its box grown by one pixel), so an
-            # unrelated residual elsewhere in the layer does not stop the extension
-            bx = (slice(max(0, a0 - 1), a1 + 2), slice(max(0, b0 - 1), b1 + 2))
-            rep_b = rep_c[bx]
-
-            def ok(k):
-                if area[k] < ext_cov * rep_area:  # cannot cover enough of the cross-section
-                    return False
-                Gk = G[k][bx]
-                inter = int(np.count_nonzero(Gk & rep_b))
-                return inter >= ext_cov * rep_area and int(np.count_nonzero(Gk)) - inter <= ext_spill * rep_area
-
-            while k0e > 0 and ok(k0e - 1):
-                k0e -= 1
-            while k1e + 1 < G.shape[0] and ok(k1e + 1):
-                k1e += 1
-        slabs.append({
-            "axis": axis, "k0": int(k0) + lo[axis], "k1": int(k1) + lo[axis], "source": source,
-            "variant": variant, "rep": rep, "fill": fill,
-            "bbox2": (int(a0) + lo[others[0]], int(b0) + lo[others[1]], int(a1) + lo[others[0]],
-                      int(b1) + lo[others[1]]),
-            "volume": volume, "k0e": int(k0e) + lo[axis], "k1e": int(k1e) + lo[axis], "rep_area": rep_area,
-        })
-    return slabs
-
-
-def scan_slabs(obs, min_area: int = 4, thr: float = 0.95, max_slabs: int = 24, ext_cov: float = 0.85,
-               cache: dict | None = None):
-    """Return a list of slab dicts (region + representative cross-section), largest first.
-    ``cache`` (optional dict) memoises the per-residual scan by content."""
-    slabs = []
-    for source, full in (("missing", obs.missing), ("extra", obs.extra)):
-        if cache is not None:
-            key = (source, min_area, thr, ext_cov, max_slabs) + _grid_key(full)
-            hit = cache.get(key)
-            if hit is None:
-                fills = cache.setdefault("fills", {})
-                hit = _scan_source(full, source, min_area, thr, ext_cov, max_slabs=max_slabs, fill_cache=fills)
-                if len(fills) > 12:
-                    fills.clear()
-                if len(cache) > 64:
-                    cache.clear()
-                cache[key] = hit
-            slabs.extend(hit)
-        else:
-            slabs.extend(_scan_source(full, source, min_area, thr, ext_cov, max_slabs=max_slabs))
-    slabs = sorted(slabs, key=lambda s: -s["volume"])
-    return slabs[:max_slabs]
+WALL_SECTIONS_MAX = 6  # thin walls read from the mesh's section offered per decision (M4)
 
 
 # ---------------------------------------------------------------- hints
@@ -1342,16 +911,25 @@ def _hole_layers(obs, na: int, ua: int, va: int, cu: float, cv: float, r: float)
     return float(o[na] + (k_mid + 0.5) * p)
 
 
-def _make_obs(obs, program: list, grid: np.ndarray):
-    """Observation of a hypothetical state (for lookahead rollouts)."""
+def _make_obs(obs, program: list, grid: np.ndarray, states: bool = False):
+    """Observation of a hypothetical state (for lookahead rollouts). With ``states`` (M4) it is
+    derived from the state of ``obs`` (``voxel_eval.child_observation``): the same values, the
+    counts read from the last action's box, the residuals computed only when read."""
     from .env import Observation
 
+    if states:
+        from .voxel_eval import child_observation
+
+        o = child_observation(obs, program, grid)
+        if o is not None:
+            return o
+    _wc.add(5 * grid.size)  # intersection, two counts, missing, extra
     inter = int(np.count_nonzero(grid & obs.target))
     union = int(np.count_nonzero(grid)) + int(np.count_nonzero(obs.target)) - inter
     return Observation(
         target=obs.target, current=grid, missing=obs.target & ~grid, extra=grid & ~obs.target,
         program=list(program), step=obs.step + 1, banned=set(obs.banned), origin=obs.origin, pitch=obs.pitch,
-        executor=obs.executor, iou=inter / union if union else 1.0,
+        executor=obs.executor, iou=inter / union if union else 1.0, union_voxels=union,
         extra_info=dict(getattr(obs, "extra_info", None) or {}),
     )
 
@@ -1359,7 +937,12 @@ def _make_obs(obs, program: list, grid: np.ndarray):
 # ---------------------------------------------------------------- exact judge
 
 class _Expired(Exception):
-    """The policy's deadline (contract K16) passed during a decision."""
+    """The policy's deadline (contract K16) passed during a decision (``by == "clock"``), or its
+    work limit was reached (``by == "work"``, M4)."""
+
+    def __init__(self, by: str = "clock"):
+        super().__init__(by)
+        self.by = by
 
 
 class _Judge:
@@ -1389,10 +972,18 @@ class _Judge:
         self.calls = 0
         self.ms = 0.0
         self.deadline = None  # set by the policy for the length of one decision (contract K16)
+        # set by the policy for one decision (K16, M4): the value of ``calls`` at which the policy's
+        # work limit is reached (a judgement past it ends the decision)
+        self.limit = None
 
     def _check(self) -> None:
         if self.deadline is not None and time.perf_counter() > self.deadline:
             raise _Expired()
+
+    def _count(self) -> None:
+        """Before one more exact judgement: past the policy's work limit the decision ends."""
+        if self.limit is not None and self.calls >= self.limit:
+            raise _Expired("work")
 
     def _pkey(self, program) -> tuple:
         memo = getattr(self, "_pk_memo", None)
@@ -1428,6 +1019,13 @@ class _Judge:
 
                 solid = m3.Manifold()
             for a in program[k:]:
+                if a.op == "revolve":  # revolve (M4, contract K22): its solid from the kernel
+                    part = action_to_manifold(a, solid, self.segments)  # revolve
+                    if part is not None and a.params["mode"] == "add":  # revolve
+                        solid = solid + part  # revolve
+                    elif part is not None and not solid.is_empty():  # revolve cut
+                        solid = solid - part  # revolve cut
+                    continue  # revolve
                 if a.op not in ("extrude", "hole"):
                     continue
                 part = action_to_manifold(a, solid, self.segments)
@@ -1561,9 +1159,9 @@ class _Judge:
         return False
 
     def iou(self, program) -> float:
-        _, V, I = self._state(list(program))
-        U = V + self.VT - I
-        return I / U if U > 0 else 1.0
+        _, V, Iv = self._state(list(program))
+        U = V + self.VT - Iv
+        return Iv / U if U > 0 else 1.0
 
     @staticmethod
     def _abox(a: Action):
@@ -1609,22 +1207,24 @@ class _Judge:
         """(IoU after, precision, good mm^3, bad mm^3, IoU before) of appending ``action``."""
         from .mesh_kernel import action_to_manifold
 
-        C, V, I = self._state(program)
         pkey = self._pkey(program)
         akey = _key(_round_action(action))
         mkey = (pkey, akey)
+        C, V, Iv = self._state(program)
         hit = self._memo.get(mkey)
         if hit is not None:
             return hit
-        U = V + self.VT - I
-        base = I / U if U > 0 else 1.0
+        U = V + self.VT - Iv
+        base = Iv / U if U > 0 else 1.0
         t0 = time.perf_counter()
         try:
             if action.op == "fillet":
                 self._check()
+                self._count()
                 self.calls += 1
+                _wc.tick("exact_judgements")
                 _, V2, I2 = self._state(list(program) + [action])
-                dv, di = V2 - V, I2 - I
+                dv, di = V2 - V, I2 - Iv
                 good, bad = max(0.0, -dv + di), max(0.0, -di)  # a fillet removes material
             elif action.op in ("extrude", "hole"):
                 A = action_to_manifold(action, C, self.segments)
@@ -1641,7 +1241,9 @@ class _Judge:
                     self.reused += 1
                 else:
                     self._check()
+                    self._count()
                     self.calls += 1
+                    _wc.tick("exact_judgements")
                     box = self._box(A)
                     Tb, Cb = self.T, C
                     if box is not None:
@@ -1670,7 +1272,7 @@ class _Judge:
                 return base, 0.0, 0.0, 0.0, base
         finally:
             self.ms += (time.perf_counter() - t0) * 1000.0
-        I2, V2 = I + di, V + dv
+        I2, V2 = Iv + di, V + dv
         if action.op in ("extrude", "hole") and len(self._pending) < 256:
             nxt = (C + A) if (action.op == "extrude" and action.params["mode"] == "add") else (C - A)
             self._pending[pkey + (akey,)] = (nxt, V2, I2)
@@ -1830,11 +1432,14 @@ class GreedyResidualPolicy:
     ``success_iou`` (stop rule, module docstring item 9). M3 adds ``deadline`` (contract K16),
     ``sections``, ``section_tol``, ``section_cover``, ``section_prec``, ``single_body``,
     ``face_land``, ``short_window``, ``lookahead_ops``, ``land_vox_filter`` and ``circle_sections``
-    (module docstring, M3 additions).
+    (module docstring, M3 additions). M4 adds ``max_judgements`` (contract K16: a work limit in
+    exact judgements) and ``wall_sections`` (module docstring, M4 additions).
     ``verify_chunk`` is accepted and checked for compatibility; since M3 a ranker no longer
     changes which candidates are verified (K7)."""
 
     name = "search"
+    voxel_states = True  # M4 (package S): scans, counts and rollout states derived from the last action's box
+    revolve = True  # M4 (package V, contract K25): revolve proposals after the exact choice (revolve_proposals)
 
     def __init__(self, k: int = 8, eps: float = 0.002, min_area: int = 4, slab_iou: float = 0.95,
                  refine_passes: int = 3, fillet_radii=(1, 2, 3, 4, 6), beam: int = 1, max_features: int = 160,
@@ -1849,7 +1454,7 @@ class GreedyResidualPolicy:
                  sections: bool = True, section_tol: float = 0.004, section_cover: float = 0.8,
                  section_prec: float = 0.85, single_body: bool = True, face_land: bool = True,
                  short_window: float = 0.025, lookahead_ops: int = 4, land_vox_filter: bool = True,
-                 circle_sections: bool = True):
+                 circle_sections: bool = True, max_judgements: int | None = None, wall_sections: bool = True):
         if int(beam) < 1:
             raise ValueError("beam must be >= 1")
         if int(depth) < 1:
@@ -1902,6 +1507,14 @@ class GreedyResidualPolicy:
         self.lookahead_ops = int(lookahead_ops)  # the cavity lookahead runs while the program is shorter
         self.land_vox_filter = bool(land_vox_filter)  # _land_values judges no move that loses voxel IoU
         self.circle_sections = bool(circle_sections)  # _exact_circle starts from the mesh section's circle
+        if max_judgements is not None and int(max_judgements) < 0:
+            raise ValueError("max_judgements must be >= 0")
+        # M4 (contract K16): work limit in exact judgements asked for since the policy was created
+        self.max_judgements = None if max_judgements is None else int(max_judgements)
+        self.wall_sections = bool(wall_sections)  # thin hint walls get their outline from the mesh (M4)
+        # exact judgements (booleans of the judge, as ``last_stats["exact_calls"]`` counts them) made
+        # in this policy's decisions since it was created: the unit of ``max_judgements`` (K16)
+        self.judgements = 0
         self.last_stats: dict = {}
         self.last_info: dict = {}
         self._n_chunks = 0
@@ -1998,7 +1611,11 @@ class GreedyResidualPolicy:
         c.min_area = max(int(self.min_area), int(round(self.min_area * min(c.scale, 2.0) ** 2 / 2.0)))
         c.snap_tol = max(self.snap_tol * p, c.ref)
         c.land_tol = max(1.5 * p, c.ref)
-        c.union = int(np.count_nonzero(obs.current | tgt))
+        # Both real and lookahead observations already computed the union for IoU.
+        c.union = getattr(obs, "union_voxels", None)
+        if c.union is None:
+            c.union = int(np.count_nonzero(obs.current | tgt))
+            _wc.add(2 * tgt.size)
         c.vox_tol = 0.5e-4
         return c
 
@@ -2008,6 +1625,7 @@ class GreedyResidualPolicy:
         hit = self._comp_cache.get(key)
         if hit is not None:
             return hit
+        _wc.add(2 * rep.size, "scan")  # labelling and component sizes
         lab, n = labels.label(rep)  # 4-connected (_STRUCT2)
         comps = []
         if n:
@@ -2021,6 +1639,7 @@ class GreedyResidualPolicy:
         self._comp_cache[key] = comps
         return comps
 
+    @_wc.in_phase("scan")
     def scan(self, obs, ctx: _Ctx | None = None, wide: bool = False):
         """Scan + detect + propose. Components are fitted lazily in order of an upper bound of
         their prior (area x layers; a fit score is at most 1): once ``keep_factor * k`` proposals
@@ -2031,7 +1650,7 @@ class GreedyResidualPolicy:
         t0 = time.perf_counter()
         max_slabs = 2 * self.max_slabs if wide else self.max_slabs
         slabs = scan_slabs(obs, ctx.min_area, self.slab_iou, max_slabs=max_slabs, ext_cov=self.ext_cov,
-                           cache=self._scan_cache)
+                           cache=self._scan_cache, incremental=self.voxel_states)
         o, p = obs.origin, obs.pitch
         # a feature of volume V changes IoU by at most about V / union, so anything below
         # thr * union / 2 cannot pass the threshold: skip it before fitting
@@ -2087,16 +1706,31 @@ class GreedyResidualPolicy:
         cut differ too much to form one slab; their projection does not. Proposals are made as
         for a slab over the current solid's extent in the cut's footprint (circle fits become
         through holes); priors count the extra voxels the footprint really holds."""
-        extra, cur = obs.extra, obs.current
-        if not extra.any():
-            return
-        key = ("through", ctx.min_area) + _grid_key(extra) + _grid_key(cur)
-        pseudo = self._scan_cache.get(key)
+        from .voxel_eval import state_of
+
+        st = state_of(obs) if self.voxel_states else None
+        cur = obs.current
+        if st is not None:  # projections kept per state (M4): read the last action's box only
+            proj = st.proj()
+            if not proj[0][0].any():
+                return
+            key = ("through", ctx.min_area)
+            pseudo = st.inc("extra").memo.get(key)
+        else:
+            extra = obs.extra
+            if not extra.any():
+                return
+            key = ("through", ctx.min_area) + _grid_key(extra) + _grid_key(cur)
+            pseudo = self._scan_cache.get(key)
         if pseudo is None:
             pseudo = []
             for axis in (2, 1, 0):
-                E = np.count_nonzero(extra, axis=axis)
-                Cc = np.count_nonzero(cur, axis=axis)
+                if st is not None:
+                    E, Cc = st.proj()[axis]
+                else:
+                    _wc.add(2 * extra.size, "scan")  # two projections
+                    E = np.count_nonzero(extra, axis=axis)
+                    Cc = np.count_nonzero(cur, axis=axis)
                 mask = (Cc >= 2) & (E * 5 >= Cc * 4)
                 if np.count_nonzero(mask) < ctx.min_area:
                     continue
@@ -2116,9 +1750,12 @@ class GreedyResidualPolicy:
                     pseudo.append(({"axis": axis, "k0": k0, "k1": k1, "k0e": k0, "k1e": k1, "source": "extra",
                                     "variant": "through", "rep": fp, "fill": None, "volume": vox,
                                     "rep_area": size}, size, sl, comp, vox))
-            if len(self._scan_cache) > 64:
-                self._scan_cache.clear()
-            self._scan_cache[key] = pseudo
+            if st is not None:
+                st.inc("extra").memo[key] = pseudo
+            else:
+                if len(self._scan_cache) > 64:
+                    self._scan_cache.clear()
+                self._scan_cache[key] = pseudo
         for i, (s, size, sl, comp, vox) in enumerate(pseudo):
             n0 = len(proposals)
             self._propose(obs, s, si0 + i, size, sl, comp, features, proposals, [], keep, ctx)
@@ -2130,6 +1767,7 @@ class GreedyResidualPolicy:
     def _propose(self, obs, s, si, size, sl, comp, features, proposals, priors, keep, ctx=None):
         """Fit one component and append its proposals (and their priors to the bound heap)."""
         o, p = obs.origin, obs.pitch
+        _wc.add(comp.size, "scan")  # the fit of one component, counted as one pass over it
         scale = ctx.scale if ctx is not None else 1.0
         axis = s["axis"]
         plane = NORMAL_TO_PLANE[axis]
@@ -2366,13 +2004,71 @@ class GreedyResidualPolicy:
                 out.append((prior, Action("extrude", {"plane": plane, "profile": prof, "z0": float(w["lo"]),
                                                       "z1": float(w["hi"]), "mode": mode}),
                             f"w{wi}", "hints", {"enclosed": 0, "variant": f"hint-{w['kind']}", "wall": wi}))
+        if ctx is not None and H.walls and self.wall_sections and ctx.mesh is not None:
+            out += self._wall_sections(H, obs, ctx)
         return out
+
+    def _wall_sections(self, H: HintIndex, obs, ctx: _Ctx):
+        """Thin walls and slots from the mesh (M4, ``wall_sections``): a hint wall (two opposite-
+        facing mesh planes, decision 0008) thinner than two voxels gets its outline from the
+        mesh's exact section through the middle of the wall, on the wall's own plane (XY, XZ or
+        YZ): every section loop around material (a wall) or around a hole (a slot) that overlaps
+        the wall's box, simplified like a slab's section (``section_tol``), extruded between the
+        two planes. Both faces lie on mesh planes, so decision 0026's rule against operations
+        thinner than ``min_feature`` does not apply to these (``_prepared``)."""
+        out = []
+        p = float(obs.pitch)
+        p3 = p ** 3
+        o = np.asarray(obs.origin, dtype=np.float64)
+        for wi, w in enumerate(H.walls):
+            t = float(w["t"])
+            if not 0.0 < t < 2.0 * ctx.pitch:
+                continue
+            ax = int(w["axis"])
+            plane = NORMAL_TO_PLANE[ax]
+            ua, va, _ = PLANE_AXES[plane]
+            u0, v0, u1, v1 = (float(x) for x in w["box"])
+            lo, hi = float(w["lo"]), float(w["hi"])
+            want = 1 if w["kind"] == "wall" else -1
+            mode = "add" if want == 1 else "cut"
+            # only where the residual has something to give: voxels of the missing (wall) or extra
+            # (slot) residual in the wall's box, one voxel around it along its axis
+            R = obs.missing if want == 1 else obs.extra
+            sl = [slice(None)] * 3
+            for a_, (x0, x1) in ((ax, (lo - p, hi + p)), (ua, (u0, u1)), (va, (v0, v1))):
+                i0 = max(0, int(math.floor((x0 - o[a_]) / p)))
+                i1 = min(R.shape[a_], int(math.ceil((x1 - o[a_]) / p)))
+                sl[a_] = slice(i0, max(i0, i1))
+            if int(np.count_nonzero(R[tuple(sl)])) < ctx.min_area:
+                continue
+            for li, (L, sign, (bu0, bv0, bu1, bv1)) in enumerate(self._raw_section(ctx.mesh, ax, 0.5 * (lo + hi))):
+                if sign != want or bu1 < u0 or bu0 > u1 or bv1 < v0 or bv0 > v1:
+                    continue
+                pts = self._simplified(L)
+                if pts is None:
+                    continue
+                x, y = np.asarray(pts, dtype=np.float64).T
+                area = abs(0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)))
+                prof = {"type": "polygon", "points": pts}
+                out.append((area * t / p3 * 1.0005,
+                            Action("extrude", {"plane": plane, "profile": prof, "z0": lo, "z1": hi, "mode": mode}),
+                            f"ws{wi}.{li}", "hints",
+                            {"enclosed": 0, "variant": f"hint-{w['kind']}-section", "wall": wi, "section": True,
+                             "wall_section": True}))
+        # one proposal per outline (walls of one plane pair share their loops), the largest few
+        uniq: dict = {}
+        for prop in out:
+            k = _key(_round_action(prop[1]))
+            if k not in uniq or prop[0] > uniq[k][0]:
+                uniq[k] = prop
+        return sorted(uniq.values(), key=lambda q: (-q[0], q[2]))[:WALL_SECTIONS_MAX]
 
     # -------------------------------------------------------- refine
     def _slack(self, g: float) -> float:
         """How much voxel gain an exact (hint) value may cost against a voxel-fitted one."""
         return max(self.tie_tol, min(self.twin_slack * abs(g), 0.5 * self.eps))
 
+    @_wc.in_phase("refine")
     def refine(self, ev: GainEvaluator, a: Action, g: float, pitch: float, H: HintIndex | None = None,
                ctx: _Ctx | None = None):
         mf = ctx.mf if ctx is not None else 0.0
@@ -2462,8 +2158,8 @@ class GreedyResidualPolicy:
                 key = _key(act)
                 if ("cyl" in meta and meta["cyl"] in done_cyl) or key in seen or key in obs.banned or not _valid(act):
                     continue  # a cylinder already in the program has nothing left to give
-                if _too_small(act, ctx.mf):
-                    continue
+                if _too_small(act, ctx.mf) and not meta.get("wall_section"):
+                    continue  # decision 0026; a wall read from the mesh (both faces on its planes) is exempt
                 seen.add(key)
                 hints.append((prior, act, fid, rid, dict(meta, hint=True)))
         return raw, hints, seen
@@ -2888,6 +2584,9 @@ class GreedyResidualPolicy:
                   and c.meta.get("changed", 1) > 0 and c.score >= -ctx.vox_tol]
         hint_c.sort(key=lambda c: -c.score)
         pool += hint_c[:3]
+        # M4: the best two thin walls read from the mesh's section are judged exactly too (their
+        # voxel gain is a poor guide: they are thinner than two voxels)
+        pool += [c for c in hint_c[3:] if c.meta.get("section") and "wall" in c.meta][:2]
         out = []
         lead = None
         for i, c in enumerate(pool):
@@ -2955,6 +2654,9 @@ class GreedyResidualPolicy:
                 verified[0] = best
         else:
             best = None
+        if self.revolve and not inner and ctx.J is not None:  # revolve proposals (M4, contract K25)
+            from .revolve_proposals import offer as _revolve_offer  # revolve
+            best, verified = _revolve_offer(self, obs, ctx, best, verified)  # revolve
         if best is not None and not inner and self.cavity_lookahead and len(obs.program) < self.lookahead_ops:
             best, verified = self._cavity_lookahead(obs, ev, best, verified, H, ctx)
         if best is None:
@@ -3068,7 +2770,7 @@ class GreedyResidualPolicy:
                     return None
                 lo.append(float(obs.origin[a] + nz[0] * obs.pitch))
                 hi.append(float(obs.origin[a] + (nz[-1] + 1) * obs.pitch))
-        if any(h - l < ctx.mf for l, h in zip(lo, hi)):
+        if any(h - lo_ < ctx.mf for lo_, h in zip(lo, hi)):
             return None
         prof = {"type": "rect", "cx": (lo[0] + hi[0]) / 2, "cy": (lo[1] + hi[1]) / 2, "w": hi[0] - lo[0],
                 "h": hi[1] - lo[1]}
@@ -3076,10 +2778,12 @@ class GreedyResidualPolicy:
         return a if _valid(a) and _key(a) not in obs.banned else None
 
     def _apply(self, obs, action: Action):
+        _wc.add(obs.current.size)  # the grid copy of a hypothetical step
         if action.op == "fillet":
             return obs.executor.execute(list(obs.program) + [action])
         return obs.executor.apply(obs.current, action)
 
+    @_wc.in_phase("lookahead")
     def _rollout(self, obs, first: Candidate, H, ctx: _Ctx | None = None,
                  exact: bool = False) -> tuple[float, int, list]:
         """Apply ``first`` then follow the greedy policy for ``depth - 1`` more steps (judged
@@ -3095,7 +2799,7 @@ class GreedyResidualPolicy:
         grid = self._apply(obs, first.action)
         prog = list(obs.program) + [first.action]
         length = 1
-        o = _make_obs(obs, prog, grid)
+        o = _make_obs(obs, prog, grid, self.voxel_states)
         for _ in range(self.depth - 1):
             best, _, _, _, _ = self._greedy(o, H, None, inner=True, inner_exact=exact)
             if best is None:
@@ -3103,7 +2807,7 @@ class GreedyResidualPolicy:
             grid = self._apply(o, best.action)
             prog.append(best.action)
             length += 1
-            o = _make_obs(o, prog, grid)
+            o = _make_obs(o, prog, grid, self.voxel_states)
         return o.iou, length, prog
 
     def _expired(self) -> bool:
@@ -3113,35 +2817,49 @@ class GreedyResidualPolicy:
         """One decision. With a ``deadline`` (contract K16: an absolute ``time.perf_counter()``
         value) the time is checked when the decision starts and before every exact judgement;
         once it has passed, the policy stops: the decision is ``stop`` and its info (and the stop's
-        meta) carry ``budget_exhausted: True``."""
+        meta) carry ``budget_exhausted: True`` and ``budget_by: "clock"``.
+
+        With ``max_judgements`` (contract K16, M4) the exact judgements this policy has asked for
+        since it was created are counted (``judgements``); once the count reaches the limit, the
+        decision in progress ends and every later one is ``stop`` with ``budget_by: "work"``. The
+        count depends only on the path of the search, so the stop does not depend on the clock."""
+        _wc.tick("decisions")
         if self._expired():
-            return self._budget_stop(obs)
+            return self._budget_stop(obs, by="clock")
         ctx = self._context(obs)
         J = ctx.J
+        c0 = J.calls if J is not None else 0
         if J is not None:
             J.deadline = self.deadline
+            if self.max_judgements is not None:
+                if self.judgements >= self.max_judgements:
+                    return self._budget_stop(obs, ctx, by="work")
+                J.limit = c0 + self.max_judgements - self.judgements
         try:
             return self._decide(obs, ctx)
-        except _Expired:
-            return self._budget_stop(obs, ctx)
+        except _Expired as e:
+            return self._budget_stop(obs, ctx, by=e.by)
         finally:
             if J is not None:
+                self.judgements += J.calls - c0
                 J.deadline = None
+                J.limit = None
 
-    def _budget_stop(self, obs, ctx: _Ctx | None = None) -> Decision:
+    def _budget_stop(self, obs, ctx: _Ctx | None = None, by: str = "clock") -> Decision:
         if ctx is None:
             ctx = self._context(obs)
-        meta = {"reason": "time budget exhausted", "budget_exhausted": True, "eps": self.eps,
+        reason = "work limit reached" if by == "work" else "time budget exhausted"
+        meta = {"reason": reason, "budget_exhausted": True, "budget_by": by, "eps": self.eps,
                 "threshold": float(ctx.thr), "min_feature": float(ctx.mf), "stage": "stop"}
         best = Candidate(Action("stop", {}), 0.0, 1.0, meta)
         tgt, cur, origin, pitch = obs.target, obs.current, obs.origin, obs.pitch
         info = _LazyInfo({"min_feature": float(ctx.mf), "threshold": float(ctx.thr), "exact": ctx.J is not None,
-                          "ref_mm": float(ctx.ref), "stage": "stop", "budget_exhausted": True},
+                          "ref_mm": float(ctx.ref), "stage": "stop", "budget_exhausted": True, "budget_by": by},
                          lambda: unexplained_regions(tgt, cur, origin, pitch))
         meta["unexplained"] = info["unexplained"]
         self.last_info = info
         self.last_stats = {"executor_calls": 0, "proposals": 0, "hints": ctx.H is not None, "exact": ctx.J is not None,
-                           "exact_calls": 0, "verify_chunks": 0, "budget_exhausted": True}
+                           "exact_calls": 0, "verify_chunks": 0, "budget_exhausted": True, "budget_by": by}
         dec = Decision(best, [best], [], [], {"observe": 0.0, "decide": 0.0}, label=action_label(best.action))
         dec.info = info
         return dec

@@ -7,6 +7,14 @@ Rejection rules (resample with the same RNG stream when violated):
 - thin walls: fewer than 0.5% of the solid's voxels may be one voxel thick along an axis
   (a voxel whose two neighbours along x, y or z are both empty). A small allowance is needed
   because a voxelised circle has single-voxel rows at its extremes.
+
+``generate_revolve(seed, family)`` (M4, contract K22) is the same family with exactly one
+``revolve`` appended, by the family: a countersink on a hole (``plate_holes``; ``l_bracket`` on a
+wall hole along Y, else on a base hole; ``stepped_block`` when it has a top hole), a conical cap
+(``plate_slot_rounded``; ``stepped_block`` without a top hole), a chamfer on the round boss's top
+edge (``flange``, on the disc when there is no boss; ``block_pocket_boss`` with a round boss) or a
+drilled blind hole with a conical tip along X (``block_pocket_boss`` with a square boss). It has
+its own random stream: ``generate(seed, family)`` of the six families is unchanged.
 """
 from __future__ import annotations
 
@@ -20,7 +28,7 @@ from .executor import VoxelExecutor, grid_frame, resolve_fillets
 from .ops import PLANE_AXES, REGISTRY
 from .profiles import profile_bounds
 
-__all__ = ["FAMILIES", "Sample", "generate", "program_bounds", "build_target", "check_sample"]
+__all__ = ["FAMILIES", "Sample", "generate", "generate_revolve", "program_bounds", "build_target", "check_sample"]
 
 FAMILIES = ["plate_holes", "plate_slot_rounded", "l_bracket", "stepped_block", "flange", "block_pocket_boss"]
 MIN_CHANGE = 20
@@ -220,17 +228,24 @@ _BUILDERS = {
 # ---------------------------------------------------------------- build and check
 
 def program_bounds(program) -> tuple[np.ndarray, np.ndarray]:
-    """Bounding box of the union of the program's add extrudes (cuts can only shrink it)."""
+    """Bounding box of the union of the program's add extrudes and revolves (cuts can only shrink
+    it)."""
     lo = np.full(3, np.inf)
     hi = np.full(3, -np.inf)
     for a in resolve_fillets(program):
+        if a is not None and a.op == "revolve" and a.params["mode"] == "add":
+            from .mesh_kernel import _revolve_box
+
+            rlo, rhi = _revolve_box(a.params)
+            lo, hi = np.minimum(lo, rlo), np.maximum(hi, rhi)
+            continue
         if a is None or a.op != "extrude" or a.params["mode"] != "add":
             continue
         ua, va, na = PLANE_AXES[a.params["plane"]]
         umin, vmin, umax, vmax = profile_bounds(a.params["profile"])
-        for ax, l, h in ((ua, umin, umax), (va, vmin, vmax), (na, a.params["z0"], a.params["z1"])):
-            lo[ax] = min(lo[ax], float(l))
-            hi[ax] = max(hi[ax], float(h))
+        for ax, a_lo, a_hi in ((ua, umin, umax), (va, vmin, vmax), (na, a.params["z0"], a.params["z1"])):
+            lo[ax] = min(lo[ax], float(a_lo))
+            hi[ax] = max(hi[ax], float(a_hi))
     if not np.all(np.isfinite(lo)):
         raise ValueError("program has no add extrude")
     return lo, hi
@@ -289,3 +304,132 @@ def generate(seed: int, family: str | None = None, res: int = 64) -> Sample:
             target = np.array(grids[-1], dtype=bool)
             return Sample(program, target, origin, pitch, family, int(seed), grids)
     raise RuntimeError(f"could not generate a valid {family} sample for seed {seed}: {last}")
+
+
+# ---------------------------------------------------------------- one revolve per part (M4)
+
+def _rev(axis: str, cx, cy, pts, mode: str) -> Action:
+    return Action("revolve", {"axis": axis, "cx": _q(cx), "cy": _q(cy),
+                              "profile": [[_q(max(r, 0.0), 0.25), _q(h, 0.25)] for r, h in pts], "mode": mode})
+
+
+def _countersink(axis: str, cx, cy, r, face, d, outward: float) -> Action:
+    """A 90-degree countersink tool on a hole of radius ``r`` whose face is at ``face`` along the
+    axis: a cone with its apex on the axis, ``d`` deep below the face (``outward`` = +1 when the
+    material lies below the face along the axis, -1 when it lies above), grown past the face."""
+    e = max(1.0, 0.25 * d)
+    s = float(outward)
+    apex = face - s * (d + r)
+    return _rev(axis, cx, cy, [[0.0, apex], [r + d + e, face + s * e], [0.0, face + s * e]], "cut")
+
+
+def _cap(cx, cy, z, r1, r2, hc) -> Action:
+    """A conical cap (frustum) standing on the face at ``z``."""
+    return _rev("Z", cx, cy, [[0.0, z], [r1, z], [r2, z + hc], [0.0, z + hc]], "add")
+
+
+def _chamfer(cx, cy, r, ztop, c) -> Action:
+    """A 45-degree chamfer of size ``c`` on the top outer edge (radius ``r``, height ``ztop``) of a
+    round feature along Z: a triangle whose slanted side is the chamfer, grown past the material."""
+    e = max(1.0, 0.5 * c)
+    return _rev("Z", cx, cy, [[r - c - e, ztop + e], [r + e, ztop - c - e], [r + e, ztop + e]], "cut")
+
+
+def _revolve_feature(family: str, prog: list, rng) -> Action:
+    if family == "plate_holes":
+        ext = prog[0].params
+        T = float(ext["z1"])
+        W, H = float(ext["profile"]["w"]), float(ext["profile"]["h"])
+        h = prog[1 + int(rng.integers(0, len(prog) - 1))].params
+        r = float(h["r"])
+        room = min(W / 2 - abs(float(h["cx"])), H / 2 - abs(float(h["cy"]))) - r - 0.08 * W
+        d = min(T * rng.uniform(0.35, 0.6), room)
+        return _countersink("Z", h["cx"], h["cy"], r, T, d, 1.0)
+    if family == "plate_slot_rounded":
+        ext = prog[0].params
+        T, W, H = float(ext["z1"]), float(ext["profile"]["w"]), float(ext["profile"]["h"])
+        pt = W / 60
+        sy = float(prog[2].params["profile"]["cy"])
+        sh = float(prog[2].params["profile"]["h"])
+        r1 = pt * rng.uniform(4.0, 6.0)
+        side = -1.0 if sy > 0 else 1.0
+        yc = side * (H / 2 - r1 - 3 * pt)
+        if side * (yc - sy) < sh / 2 + r1 + 2 * pt:
+            raise ValueError("no room for the cap beside the slot")
+        return _cap(rng.uniform(-0.15, 0.15) * W, yc, T, r1, r1 * rng.uniform(0.25, 0.6), pt * rng.uniform(4.0, 8.0))
+    if family == "l_bracket":
+        walls = [a for a in prog if a.op == "hole" and a.params["plane"] == "XZ"]
+        pts = prog[0].params["profile"]["points"]
+        tb, tw = float(pts[2][1]), float(pts[3][0])
+        if walls:
+            h = walls[int(rng.integers(0, len(walls)))].params
+            d = tw * rng.uniform(0.3, 0.5)
+            return _countersink("Y", h["cx"], h["cy"], float(h["r"]), 0.0, d, -1.0)
+        h = [a for a in prog if a.op == "hole"][0].params
+        d = tb * rng.uniform(0.3, 0.5)
+        return _countersink("Z", h["cx"], h["cy"], float(h["r"]), tb, d, 1.0)
+    if family == "stepped_block":
+        top = [a for a in prog if a.op == "extrude"][-1].params
+        z = float(top["z1"])
+        holes = [a for a in prog if a.op == "hole"]
+        pr = top["profile"]
+        small = min(float(pr["w"]), float(pr["h"]))
+        pt = float(prog[0].params["profile"]["w"]) / 60
+        if holes:
+            r = float(holes[0].params["r"])
+            d = min((z - float(top["z0"])) * rng.uniform(0.3, 0.5), small / 2 - r - 1.5 * pt)
+            return _countersink("Z", pr["cx"], pr["cy"], r, z, d, 1.0)
+        r1 = small * rng.uniform(0.25, 0.4)
+        return _cap(pr["cx"], pr["cy"], z, r1, r1 * rng.uniform(0.2, 0.5), pt * rng.uniform(4.0, 8.0))
+    if family == "flange":
+        disc = prog[0].params
+        R, T = float(disc["profile"]["r"]), float(disc["z1"])
+        pt = 2 * R / 60
+        if prog[1].op == "extrude":
+            boss = prog[1].params
+            rh, top = float(boss["profile"]["r"]), float(boss["z1"])
+            rb = float(prog[2].params["r"])
+            c = min(boss["z1"] - boss["z0"], rh - rb) * rng.uniform(0.3, 0.45)
+            return _chamfer(0.0, 0.0, rh, top, max(c, 2.0 * pt))
+        return _chamfer(0.0, 0.0, R, T, max(T * rng.uniform(0.3, 0.45), 2.0 * pt))
+    if family == "block_pocket_boss":
+        blk = prog[0].params
+        W, D, H = float(blk["profile"]["w"]), float(blk["profile"]["h"]), float(blk["z1"])
+        pt = W / 60
+        boss = prog[-1].params
+        if boss["profile"]["type"] == "circle":
+            r, top = float(boss["profile"]["r"]), float(boss["z1"])
+            c = min(boss["z1"] - boss["z0"], r) * rng.uniform(0.3, 0.45)
+            return _chamfer(boss["profile"]["cx"], boss["profile"]["cy"], r, top, max(c, 2.0 * pt))
+        r = min(H / 2, D / 2) * rng.uniform(0.25, 0.45)
+        depth = W * rng.uniform(0.15, 0.25)
+        x = W / 2
+        e = 1.0
+        return _rev("X", 0.0, H / 2, [[0.0, x - depth - 0.6 * r], [r, x - depth], [r, x + e], [0.0, x + e]], "cut")
+    raise ValueError(f"no revolve feature for {family!r}")
+
+
+def generate_revolve(seed: int, family: str | None = None, res: int = 64) -> Sample:
+    """A part of ``family`` with exactly one revolve appended (see the module docstring); the same
+    rules as :func:`generate`, with a random stream of its own."""
+    if family is None:
+        family = FAMILIES[int(seed) % len(FAMILIES)]
+    if family not in _BUILDERS:
+        raise ValueError(f"unknown family {family!r}; choose from {FAMILIES}")
+    rng = np.random.default_rng([int(seed), FAMILIES.index(family), int(res), 7919])
+    last = None
+    for _ in range(MAX_TRIES):
+        program = _BUILDERS[family](rng)
+        try:
+            program = program + [_revolve_feature(family, program, rng)]
+            for a in program:
+                REGISTRY.validate(a)
+            grids, origin, pitch, _ex = build_target(program, res=res)
+        except ValueError as e:
+            last = str(e)
+            continue
+        last = check_sample(program, grids)
+        if last is None:
+            target = np.array(grids[-1], dtype=bool)
+            return Sample(program, target, origin, pitch, family, int(seed), grids)
+    raise RuntimeError(f"could not generate a valid {family} revolve sample for seed {seed}: {last}")

@@ -34,6 +34,13 @@ Per row:
 
 Headline per variant: success, clean success, exact, median operations (with the median of
 ``ops_vs_ideal``), median time.
+
+M4 adds the variant ``revolve`` (``meshgen.REVOLVE_VARIANT``: each part has exactly one revolve
+in its ground truth; not in the default variants, so a default run is the seven of M3). Its rows
+carry ``revolve_one_op``: the ground truth's revolve was found as one revolve of the output
+(``featurematch.revolve_match``: same axis, its cone surface on the found profile within
+``max(0.25 mm, 2%)``), and ``revolves`` (revolves in the output); every row carries ``revolves``.
+The summary counts ``revolve_one_op`` and ``with_revolve`` (outputs that contain a revolve).
 """
 from __future__ import annotations
 
@@ -127,6 +134,7 @@ def score_row(fam: str, seed: int, variant: str, run_dir: str, wrow: dict, surfa
             program = program.get("program", [])
         program = program or []
         row["program_ops"] = sum(1 for a in program if a.get("op") != "stop")
+        row["revolves"] = sum(1 for a in program if a.get("op") == "revolve")
         row["ops_vs_ideal"] = row["program_ops"] - row["gt_ops"]
         s_iou, _src = self_reported_iou(summary)
         row["self_iou"] = s_iou
@@ -171,6 +179,12 @@ def score_row(fam: str, seed: int, variant: str, run_dir: str, wrow: dict, surfa
             row["feature_precision"] = fm["precision"]
             row["features_gt"] = fm["n_gt"]
             row["features_missed"] = [f["kind"] for f in fm["missed"]]
+            if any(a.op == "revolve" for a in smp.program):
+                from cadflash.track_a.featurematch import revolve_match
+
+                rm = revolve_match(smp.program, program, gt_to_result=R @ smp.rotation)
+                row["revolve_one_op"] = bool(rm["one_op"])
+                row["revolve_match"] = rm
             # cleanliness, in the result's frame
             target_in = smp.mesh if variant not in CLEANLINESS_ON_GT else gt
             target = trimesh.Trimesh(vertices=np.asarray(target_in.vertices) @ np.asarray(R).T,
@@ -241,6 +255,8 @@ def summarize(rows: list[dict]) -> dict:
         "self_report_max_error": max(errs) if errs else None,
         "converged_below_success": sum(1 for r in rows if r.get("status") == "converged" and not r["success"]),
         "crashed": sum(1 for r in rows if r.get("status") in ("crashed", "failed") or r.get("score_error")),
+        "with_revolve": sum(1 for r in rows if (r.get("revolves") or 0) > 0),
+        "revolve_one_op": sum(1 for r in rows if r.get("revolve_one_op")),
     }
 
 
@@ -258,7 +274,7 @@ def print_tables(rows, variants, families) -> None:
         return "-" if x is None else format(x, spec)
 
     hdr = (f"{'variant':<8} {'family':<19} {'ok':>5} {'clean':>5} {'exact':>5} {'IoU med':>8} {'recall':>6} "
-           f"{'ops':>5} {'+ideal':>6} {'ms med':>7}")
+           f"{'ops':>5} {'+ideal':>6} {'ms med':>7} {'rev1op':>6}")
     print(hdr)
     print("-" * len(hdr))
     for v in variants:
@@ -269,7 +285,8 @@ def print_tables(rows, variants, families) -> None:
             s = summarize(rs)
             print(f"{v:<8} {fam:<19} {s['success']:>2}/{s['n']:<2} {s['clean_success']:>2}/{s['n']:<2} "
                   f"{s['exact']:>2}/{s['n']:<2} {f(s['median_primary_iou'], '8.4f')} {f(s['mean_feature_recall'], '6.2f')} "
-                  f"{f(s['median_ops'], '5.0f')} {f(s['median_ops_vs_ideal'], '+6.0f')} {f(s['median_time_ms'], '7.0f')}")
+                  f"{f(s['median_ops'], '5.0f')} {f(s['median_ops_vs_ideal'], '+6.0f')} {f(s['median_time_ms'], '7.0f')} "
+                  f"{(str(s['revolve_one_op']) + '/' + str(s['n'])) if v == 'revolve' else '-':>6}")
 
 
 # ---------------------------------------------------------------- main
@@ -277,15 +294,17 @@ def print_tables(rows, variants, families) -> None:
 def main_v2(argv=None) -> int:
     from bench_mesh import git_commit, machine_string
     from bench_real import run_worker
+    from cadflash.track_a import meshgen
     from cadflash.track_a.generator import FAMILIES
     from cadflash.track_a.meshgen import VARIANTS
 
+    choices = list(getattr(meshgen, "VARIANTS_M4", VARIANTS))  # M4: plus "revolve" (not a default)
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--benchmark", default="v2", choices=["v1", "v2"])
     ap.add_argument("--src", default=None, help="source tree under test (default: this repository's src)")
     ap.add_argument("--seeds", type=int, default=8)
     ap.add_argument("--seed-start", type=int, default=0)
-    ap.add_argument("--variants", nargs="+", default=list(VARIANTS), choices=list(VARIANTS))
+    ap.add_argument("--variants", nargs="+", default=list(VARIANTS), choices=choices)
     ap.add_argument("--families", nargs="+", default=list(FAMILIES), choices=list(FAMILIES))
     ap.add_argument("--json", default=None)
     ap.add_argument("--out", default=str(ROOT / "cadflash_out" / "bench" / BENCHMARK))
@@ -379,7 +398,9 @@ def main_v2(argv=None) -> int:
         s = summary[v]
         print(f"  {v}: self-report off by > {SELF_REPORT_TOL} on {s['self_report_over_tol']}/{s['n']}; "
               f"'converged' but not a success: {s['converged_below_success']}; IoU >= 0.999: {s['iou_ge_0999']}/{s['n']}; "
-              f"feature recall {s['mean_feature_recall']}")
+              f"feature recall {s['mean_feature_recall']}; outputs with a revolve: {s['with_revolve']}/{s['n']}")
+        if v == "revolve":
+            print(f"  {v}: the revolve found as one operation {s['revolve_one_op']}/{s['n']}")
     for v in args.variants:
         print(headline(v, summary[v]))
     print(headline("overall", overall))

@@ -312,7 +312,7 @@ def test_honesty_line_program_and_metric_through_the_run(show, reel):
     assert len(after["program"]) == reel["final"]["ops"] and after["ops"] == reel["final"]["ops"]
     assert after["status"] == "converged"
     mid = show.hud_at(S["cleanup"]["t0"] + 0.4)   # the removed step is being struck
-    assert [l["state"] for l in mid["program"]].count("struck") == len(reel["final"]["removed"])
+    assert [line["state"] for line in mid["program"]].count("struck") == len(reel["final"]["removed"])
     end = show.hud_at(S["end"]["t0"] + 0.4)
     assert end["endcard"]["command"] == "cadflash convert part.stl"
     assert end["endcard"]["lines"][0] == "no LLM, no cloud, laptop CPU"

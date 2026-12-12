@@ -61,11 +61,18 @@ Cost. Exact booleans cost milliseconds each, so the pass spends them only where 
   ``model.stl`` reads back (``_Guard.written_bodies``), and a result with more bodies than its input
   falls back to the program before the order stage, else to the input.
 
-Time. ``time_budget_ms`` (default ``"auto"``: :func:`auto_time_budget_ms`, a base plus a share per
-operation and per defect estimated on the operations, at most ``TIME_BUDGET_MS``; drop, order and
-tidy together get at most ``COSMETIC_SHARE`` of it) and ``deadline`` (an absolute ``time.perf_counter()``
-value) bound the pass: no evaluation is started that would end after either, and past the
-caller's deadline the pass returns the best program so far with ``log["deadline"] = True``.
+Work (M4, contract K21). The pass is bounded by counted work, never by elapsed time, so the same
+input gives the same program on a fast and on a slow machine: ``max_evals`` (default ``"auto"``:
+:func:`auto_eval_budget`, a base plus a share per operation and per defect estimated on the
+operations, at most ``EVAL_BUDGET_MAX``) counts the guard's work (``_Guard.work``: exact or voxel
+evaluations, body counts, effects, bounds and written read-backs, cached answers free). Each stage
+may spend a share of what is left (``STAGE_SHARE``; drop, order and tidy together at most
+``COSMETIC_SHARE``); the bodies stage gets ``BODY_STAGE_EVALS`` more once it sees an extra body.
+The clock is only the outer limit: ``deadline`` (an absolute ``time.perf_counter()`` value, the
+run's deadline, contract K18) and ``time_budget_ms`` (a limit of the pass's own, default none):
+no evaluation is started that would end after either, and when one of them acts the log says so
+(``log["deadline"] = True`` for the caller's deadline, ``log["by"] = "clock"``). ``log["by"]`` is
+``"work"`` when only the count stopped a stage.
 
 Kernel safety. Every exact boolean runs on validated operands (``mesh_kernel.solid_ok`` and
 ``checked_volume`` when the kernel provides them, a local check otherwise): an empty, missing or
@@ -89,7 +96,7 @@ from .ops import NORMAL_TO_PLANE, PLANE_AXES, REGISTRY, action_label
 from .profiles import profile_bounds
 
 __all__ = ["cleanup_program", "default_min_feature", "LOSSLESS_TOL", "TIDY_TOL", "GRID", "MAX_DROP_EVALS",
-           "STAGES", "program_valid", "solid_ok", "auto_time_budget_ms", "SUCCESS_IOU"]
+           "STAGES", "program_valid", "solid_ok", "auto_eval_budget", "SUCCESS_IOU"]
 
 LOSSLESS_TOL = 1e-4  # total IoU loss allowed for stages merge, drop, order, tidy
 WRITE_MARGIN = 1e-5  # IoU kept in reserve for the difference between the guard and the scored, written result
@@ -98,10 +105,14 @@ TIDY_TOL = 0.02  # mm: equal radii/depths, tidy numbers
 GRID = 0.5  # mm: tidy numbers snap to multiples of this
 MAX_DROP_EVALS = 40  # exact evaluations in the drop stage
 MAX_TIDY_EVALS = 12
-TIME_BUDGET_MS = 1150.0  # upper end of the automatic time budget (a pass may overrun it by one evaluation)
-AUTO_BUDGET_BASE_MS = 60.0  # automatic time budget: this plus ...
-AUTO_BUDGET_PER_OP_MS = 5.0  # ... this per operation plus ...
-AUTO_BUDGET_PER_DIRT_MS = 150.0  # ... this per defect seen on the operations (near faces, slivers), at most TIME_BUDGET_MS
+# the pass's own budget in units of guard work (``_Guard.work``), not in milliseconds (M4, K21)
+# (calibrated on the 23 dev files of real_v0 in M4: one unit cost 10 to 80 ms there, median about
+# 35 ms on the reference laptop under load [E]; the M3 time budget was 60 ms + 5 ms per operation +
+# 150 ms per defect, at most 1150 ms; small generated parts get a floor of a few evaluations)
+EVAL_BUDGET_MAX = 24  # upper end of the automatic budget
+EVAL_BUDGET_BASE = 8  # automatic budget: this plus ...
+EVAL_BUDGET_PER_OP = 0.5  # ... this per operation plus ...
+EVAL_BUDGET_PER_DIRT = 5  # ... this per defect seen on the operations (near faces, slivers), at most EVAL_BUDGET_MAX
 UNIFY_EVALS_PER_OP = 1.0  # exact evaluations of the unify stage per operation (at least UNIFY_MIN_EVALS)
 UNIFY_MIN_EVALS = 4
 LOCAL_MAX_SHARE = 0.25  # local evaluation only for change boxes up to this share of the part's box
@@ -109,7 +120,7 @@ UNIFY_BATCH_DEPTH = 3
 OVERLAP_MIN_TRIES = 4  # moves of _unify_overlaps tried at least (else half the program's length)
 OVERLAP_DEPTH = 1.05  # of min_feature: how deep a face is moved into another addition (_unify_overlaps)
 MICRO_GAP = 2e-3  # mm: faces this close are unified first, in one batch (rounding of the search's numbers)  # levels of halving when a batch of unifications is refused
-BODY_STAGE_MS = 300.0  # time the bodies stage may take once it sees an extra body
+BODY_STAGE_EVALS = 6  # guard work the bodies stage may spend once it sees an extra body
 MAX_BODY_UNDO = 4  # body counts spent undoing the last changes of a stage that added a body
 BODY_MAX_TRIALS = 24  # exact evaluations of the bodies stage
 SCREEN_TOL = 6e-4  # voxel IoU loss under which an exact evaluation is worth trying
@@ -119,21 +130,22 @@ TINY_FRAC = 2e-4  # decision 0025: own effect below 0.02% of the part volume
 SCREEN_MAX_RES = 96
 STAGES = ("merge", "bodies", "unify", "drop", "small", "order", "tidy")
 COSMETIC_STAGES = ("drop", "order", "tidy")  # shorter or tidier programs, no dirt removed on real results
-STAGES_TIME_SHARE = 0.8  # of the pass's time for the stages; the rest is for the final checks
-COSMETIC_SHARE = 0.3  # of the pass's time, at most, for the cosmetic stages together
+STAGES_WORK_SHARE = 0.8  # of the pass's work for the stages (the final checks are not bounded by it)
+COSMETIC_SHARE = 0.3  # of the pass's work, at most, for the cosmetic stages together
 DIRT_STAGES = ("unify", "bodies", "small")  # share the simplify budget; the others are lossless
-STAGE_SHARE = {"merge": 0.15, "bodies": 0.4, "unify": 0.7, "drop": 0.35, "small": 0.5}  # of the time left
+STAGE_SHARE = {"merge": 0.15, "bodies": 0.4, "unify": 0.7, "drop": 0.35, "small": 0.5}  # of the work left
 DIRT_CHECKED = ("unify", "tidy")  # stages that move faces: they may not add slivers or near-coincident faces
 COINCIDENT_EPS = 1e-6  # mm: faces closer than this are one face
 _INF = math.inf
 
 
-def auto_time_budget_ms(n_ops: int, dirt: int = 0) -> float:
-    """The automatic time budget of the pass for a program of ``n_ops`` operations with ``dirt``
-    defects estimated on its operations (``_proxy_dirt``): a clean program gets little time, a
-    dirty one the time to remove its dirt."""
-    return float(min(TIME_BUDGET_MS, AUTO_BUDGET_BASE_MS + AUTO_BUDGET_PER_OP_MS * max(0, int(n_ops))
-                     + AUTO_BUDGET_PER_DIRT_MS * max(0, int(dirt))))
+def auto_eval_budget(n_ops: int, dirt: int = 0) -> int:
+    """The automatic work budget of the pass (units of ``_Guard.work``) for a program of ``n_ops``
+    operations with ``dirt`` defects estimated on its operations (``_proxy_dirt``): a clean program
+    gets little work, a dirty one the work to remove its dirt. A count, so the pass does the same
+    on any machine."""
+    w = EVAL_BUDGET_BASE + EVAL_BUDGET_PER_OP * max(0, int(n_ops)) + EVAL_BUDGET_PER_DIRT * max(0, int(dirt))
+    return int(min(EVAL_BUDGET_MAX, math.floor(w + 1e-9)))
 
 
 # ====================================================================== kernel safety
@@ -337,6 +349,10 @@ def _is_cut(a: Action) -> bool:
 def _box(a: Action) -> tuple[np.ndarray, np.ndarray]:
     """World bounding box of an extrude/hole prism; through-all holes are infinite along the axis."""
     p = a.params
+    if a.op == "revolve":  # revolve (M4, contract K22): the box of its solid
+        from .mesh_kernel import _revolve_box  # revolve
+
+        return _revolve_box(p)  # revolve
     ua, va, na = PLANE_AXES[p["plane"]]
     if a.op == "extrude":
         umin, vmin, umax, vmax = profile_bounds(p["profile"])
@@ -368,7 +384,7 @@ def _change_box(old_items, new_items) -> tuple[np.ndarray, np.ndarray] | None:
         return None  # the order changed
     lo, hi = np.full(3, _INF), np.full(3, -_INF)
     any_change = False
-    for i in set(old_eff) | set(new_eff):
+    for i in sorted(set(old_eff) | set(new_eff)):  # stated order (M4, K21): item ids
         a, b = old_eff.get(i), new_eff.get(i)
         if a is not None and b is not None and _akey(a) == _akey(b):
             continue
@@ -534,6 +550,7 @@ class _Guard:
 
     def __init__(self, target_mesh, voxel_ctx, judge=None):
         self.evals = 0
+        self.work = 0  # evaluations, body counts, effects, bounds, read-backs: the pass's counted work
         self.eval_ms = 0.0
         self._judge = judge if (judge is not None and getattr(judge, "ok", False)) else None
         self._target = None
@@ -651,6 +668,7 @@ class _Guard:
             return hit
         t = time.perf_counter()
         self.evals += 1
+        self.work += 1
         if self.mode == "exact":
             judge = self._maybe_judge()
             if judge is not None:
@@ -763,6 +781,7 @@ class _Guard:
 
     def effect(self, prog_a: list[Action], prog_b: list[Action]) -> tuple[float, list | None]:
         """Volume (mm^3) of the symmetric difference of two programs' solids and its bounding box."""
+        self.work += 1
         if self.mode == "exact":
             sa, sb = self.solid(prog_a), self.solid(prog_b)
             _checked(lambda: 0.0, sa, sb, what="effect of a removal")
@@ -803,6 +822,7 @@ class _Guard:
     def components(self, program: list[Action]) -> list:
         """Connected bodies of a program's solid (exact mode), largest first; pieces of no volume
         (zero-thickness shells the booleans leave) are not counted."""
+        self.work += 1
         s = self.solid(program)
         if s is None or not _local_solid_ok(s):
             raise _KernelSkip("program solid is " + ("missing" if s is None else "invalid") + "; bodies not counted")
@@ -825,6 +845,7 @@ class _Guard:
         hit = self._iou_cache.get(key)
         if hit is not None:
             return hit
+        self.work += 1
         try:
             from .export import _exact_solid_mesh
         except ImportError:  # pragma: no cover - an older exporter
@@ -873,6 +894,7 @@ class _Guard:
         fn = getattr(mk, "action_to_manifold", None)
         if fn is None:
             return None
+        self.work += 1
         d = 0.0
         for a, b in zip(old_actions, new_actions):
             if a is not None and b is not None and _akey(a) == _akey(b):
@@ -912,6 +934,7 @@ class _Guard:
 
     def extra_pieces(self, program: list[Action]) -> list[tuple]:
         """Connected pieces of (program solid minus target): ``(lo, hi, volume)`` (exact mode)."""
+        self.work += 1
         s, t = self.solid(program), self.target_solid()
         _checked(lambda: 0.0, s, t, what="pieces outside the target")
         diff = s - t
@@ -1108,12 +1131,13 @@ class _State:
         self.small_loss = 0.0  # net loss (upper bound) of the dirt stages (unify, bodies, small)
         self.next_id = 0
         self.unproven = False
-        self.deadline = None  # perf_counter time after which no evaluation is started
-        self.hard_deadline = None  # the caller's deadline (or the pass's own budget)
-        self.timed_out = False  # True once the stage's time is spent (logged once per stage)
+        self.limit = None  # guard work (``_Guard.work``) at which the current stage stops
+        self.pass_limit = None  # the pass's whole work budget (the bodies stage may extend to it)
+        self.clock_limit = None  # perf_counter time of the pass's own time limit (``time_budget_ms``)
+        self.hard_deadline = None  # the caller's deadline (contract K18)
+        self.timed_out = False  # True once the stage's work (or time) is spent (logged once per stage)
         self.stage = None
         self._dirt_cache = None  # (items, proxy dirt of those items)
-        self.pass_end = None  # latest end of the pass: its start plus TIME_BUDGET_MS, or the caller's deadline
         self.bodies_of = None  # (items, bodies) counted at the end of the last stage that changed the solid
         self.change_snaps: list = []  # state before each change of the current stage (see :meth:`snap`)
         self.input_items = items  # the items of the input program
@@ -1274,21 +1298,45 @@ class _State:
         return self.try_change(new_items, stage, ops, note, small=True)
 
     def past_hard_deadline(self) -> bool:
-        return self.hard_deadline is not None and time.perf_counter() >= self.hard_deadline
+        """The caller's deadline has passed (outer limit, contract K18; reported as a clock stop)."""
+        if self.hard_deadline is not None and time.perf_counter() >= self.hard_deadline:
+            self.clock_stop(deadline=True)
+            return True
+        return False
+
+    def clock_stop(self, deadline: bool) -> None:
+        """Record that the clock stopped something: ``by = "clock"`` (and ``deadline`` when it was
+        the caller's deadline rather than the pass's own ``time_budget_ms``)."""
+        self.log["by"] = "clock"
+        if deadline:
+            self.log["deadline"] = True
 
     def out_of_time(self) -> bool:
-        """True once the time budget is spent, or would be by one more evaluation of the average
-        cost: no new evaluations are started (logged once)."""
-        if self.deadline is None:
-            return False
+        """True once the stage's counted work is spent (one more unit would pass ``limit``), or, as
+        the outer limit, once the caller's deadline or the pass's own time limit would be passed
+        by one more evaluation of the average cost: no new evaluations are started (logged once
+        per stage)."""
         g = self.guard
-        expected = (g.eval_ms / g.evals) / 1000.0 if g.evals else 0.0  # an evaluation started now ends then
-        if time.perf_counter() + expected < self.deadline:
+        by = None
+        if self.hard_deadline is not None or self.clock_limit is not None:  # outer limits (K18)
+            now = time.perf_counter() + ((g.eval_ms / g.evals) / 1000.0 if g.evals else 0.0)
+            if self.hard_deadline is not None and now >= self.hard_deadline:
+                by = "deadline"
+            elif self.clock_limit is not None and now >= self.clock_limit:
+                by = "clock"
+        if by is None and self.limit is not None and g.work + 1 > self.limit + 1e-9:
+            by = "work"
+        if by is None:
             return False
+        if by == "work":
+            self.log["by"] = self.log.get("by") or "work"
+        else:
+            self.clock_stop(deadline=by == "deadline")
         if not self.timed_out:
             self.timed_out = True
+            what = "work budget" if by == "work" else "time budget"
             self.log["changes"].append({"stage": "budget", "ops": [], "iou_before": None, "iou_after": None,
-                                        "note": f"time budget reached in stage {self.stage}: no further "
+                                        "note": f"{what} reached in stage {self.stage}: no further "
                                                 "candidates evaluated in it"})
         return True
 
@@ -1682,7 +1730,7 @@ def _stage_drop(st: _State) -> None:
     # Long programs (where the loop chased small gains) get exact evaluations for every operation
     # with a modest estimated effect: on thin parts the coarse screen cannot tell.
     tol = LONG_SCREEN_TOL if len(st.items) >= LONG_PROGRAM else SCREEN_TOL
-    for _, iid in sorted((l, iid) for iid, l in losses.items() if l <= tol):
+    for _, iid in sorted((loss, iid) for iid, loss in losses.items() if loss <= tol):
         if evals >= MAX_DROP_EVALS or st.out_of_time():
             break
         if iid not in {i for i, _ in st.items}:
@@ -1703,7 +1751,7 @@ def _stage_drop(st: _State) -> None:
         a = dict(st.items)[i]
         return _box(eff[int(a.params["step"])] if a.op == "fillet" else eff[i])
 
-    cand = sorted((l, iid) for iid, l in losses.items() if iid in present and l <= 0.05)[:10]
+    cand = sorted((loss, iid) for iid, loss in losses.items() if iid in present and loss <= 0.05)[:10]
     pairs = []
     for x in range(len(cand)):
         for y in range(x + 1, len(cand)):
@@ -2544,9 +2592,9 @@ def _stage_bodies(st: _State) -> None:
     if g.mode != "exact" or not st.items:
         return
     n_t = g.target_bodies()
-    if st.deadline is not None and st.pass_end is not None:
-        # extra bodies are not in the estimate the time budget was made from: once one is seen, the
-        # stage may take BODY_STAGE_MS (within the pass's upper limit and the caller's deadline)
+    if st.limit is not None and st.pass_limit is not None:
+        # extra bodies are not in the estimate the work budget was made from: once one is seen, the
+        # stage may spend BODY_STAGE_EVALS more (within the pass's whole budget)
         try:
             n_now = len(g.components(st.program()))
             st.bodies_of = (st.items, n_now)
@@ -2554,7 +2602,7 @@ def _stage_bodies(st: _State) -> None:
         except _KernelSkip:
             extra = False
         if extra:
-            st.deadline = max(st.deadline, min(st.pass_end, time.perf_counter() + BODY_STAGE_MS / 1000.0))
+            st.limit = max(st.limit, min(st.pass_limit, g.work + BODY_STAGE_EVALS))
             st.timed_out = False
     if st.bodies_of is not None and _same_items(st.bodies_of[0], st.items) and st.bodies_of[1] is not None \
             and st.bodies_of[1] <= n_t:
@@ -2830,7 +2878,8 @@ _STAGE_FUNCS = (("merge", _stage_merge), ("bodies", _stage_bodies), ("unify", _s
 
 def cleanup_program(program, target_mesh, *, min_feature: float | None = None, simplify_budget: float = 1e-3,
                     hints: dict | None = None, preferred: dict | None = None, voxel_ctx=None, judge=None,
-                    stages=STAGES, time_budget_ms: float | str | None = "auto", deadline: float | None = None):
+                    stages=STAGES, max_evals: int | str | None = "auto", deadline: float | None = None,
+                    time_budget_ms: float | None = None):
     """Clean a finished program under an accuracy guard (decision 0026, contract K4).
 
     ``program``: list of :class:`Action` (or action dicts); ``target_mesh``: the target in the
@@ -2841,23 +2890,28 @@ def cleanup_program(program, target_mesh, *, min_feature: float | None = None, s
     "fillet_r": [...], "length": [...]}``; ``voxel_ctx``: ``(target_grid, origin, pitch)``, used for
     the voxel screen and, when the target is not a valid manifold, for the guard; ``judge``: an
     optional ``mesh_kernel.ExactJudge`` of the same target to share its caches; ``stages``: the
-    stages to run (default all of ``STAGES``); ``time_budget_ms``: no new candidate is evaluated
-    after this many milliseconds (``"auto"``: :func:`auto_time_budget_ms` of the program's length;
-    ``None``: no limit of its own); ``deadline``: an absolute ``time.perf_counter()`` value (the
-    run's deadline, contract K18): nothing is started that would end after it, and once it is
-    reached the best program so far is returned with ``log["deadline"] = True``.
+    stages to run (default all of ``STAGES``); ``max_evals``: the pass's work budget in units of
+    guard work (``"auto"``: :func:`auto_eval_budget` of the program's length and dirt; ``None``: no
+    limit of its own); ``deadline``: an absolute ``time.perf_counter()`` value (the run's deadline,
+    contract K18): nothing is started that would end after it, and once it is reached the best
+    program so far is returned with ``log["deadline"] = True``; ``time_budget_ms``: an outer time
+    limit of the pass's own (default none; like the deadline, but the final checks still run).
 
     Returns ``(program, log)``; ``log`` has ``changes``, ``removed_small``, ``iou_before``,
     ``iou_after``, ``ops_before``, ``ops_after``, ``program_before``, ``guard`` (``"exact"`` or
-    ``"voxel"``), ``ms``, ``evals``, ``min_feature``, ``budget_ms`` (the pass's own time budget),
-    ``deadline`` (True when the caller's deadline stopped the pass), ``stage_ms`` (time per stage),
+    ``"voxel"``), ``ms``, ``evals``, ``work`` (guard work spent), ``min_feature``, ``budget_evals``
+    (the pass's work budget), ``budget_ms`` (its own time limit, if any), ``deadline`` (True when
+    the caller's deadline stopped the pass), ``by`` (``"work"`` when only the work budget stopped a
+    stage, ``"clock"`` when a time limit did, else ``None``), ``stage_ms`` (time per stage),
+    ``stage_work`` (work per stage),
     ``bodies_before``/``bodies_after`` (connected bodies of the solid, when counted) and
     ``target_bodies``. Never raises.
     """
     t0 = time.perf_counter()
     log: dict[str, Any] = {"changes": [], "removed_small": [], "iou_before": None, "iou_after": None,
                            "ops_before": 0, "ops_after": 0, "program_before": [], "guard": None, "ms": 0.0,
-                           "evals": 0, "min_feature": None, "budget_ms": None, "deadline": False, "stage_ms": {},
+                           "evals": 0, "work": 0, "min_feature": None, "budget_evals": None, "budget_ms": None,
+                           "deadline": False, "by": None, "stage_ms": {}, "stage_work": {},
                            "bodies_before": None, "bodies_after": None, "target_bodies": None}
     try:
         prog_in = [_as_action(a) for a in program]
@@ -2869,29 +2923,39 @@ def cleanup_program(program, target_mesh, *, min_feature: float | None = None, s
     log["ops_before"] = log["ops_after"] = len(prog_in)
     log["program_before"] = [a.to_dict() for a in prog_in]
     out = list(prog_in)
+    try:  # revolve (M4, plan V item 4): a rectangular revolve becomes a hole or a round extrusion
+        from .revolve_proposals import rect_revolve_rewrite  # revolve
+
+        prog_in, revolve_notes = rect_revolve_rewrite(prog_in)  # revolve
+        log["changes"].extend(revolve_notes)  # revolve
+        out = list(prog_in)  # revolve
+    except Exception:  # noqa: BLE001 - revolve: the rule never loses the program
+        prog_in = [_as_action(a) for a in program]  # revolve: the program as it was given
     try:
         hard = None if deadline is None else float(deadline)
         if hard is not None and not math.isfinite(hard):
             hard = None
     except (TypeError, ValueError):
         hard = None
-    if time_budget_ms == "auto":
-        own_ms: float | None = auto_time_budget_ms(sum(1 for a in prog_in if a.op != "stop"),
-                                                   _input_dirt(prog_in, target_mesh, voxel_ctx, min_feature))
+    if max_evals == "auto":
+        own_w: int | None = auto_eval_budget(sum(1 for a in prog_in if a.op != "stop"),
+                                             _input_dirt(prog_in, target_mesh, voxel_ctx, min_feature))
     else:
-        own_ms = None if time_budget_ms is None else max(0.0, float(time_budget_ms))
+        own_w = None if max_evals is None else max(0, int(max_evals))
+    log["budget_evals"] = own_w
+    own_ms = None if time_budget_ms is None else max(0.0, float(time_budget_ms))
     log["budget_ms"] = own_ms
-    own = None if own_ms is None else t0 + own_ms / 1000.0
-    limit = own if hard is None else (hard if own is None else min(own, hard))
-    if hard is not None and time.perf_counter() >= hard:
+    clock_limit = None if own_ms is None else t0 + own_ms / 1000.0
+    if hard is not None and time.perf_counter() >= hard:  # outer limit (K18)
         log["deadline"] = True
+        log["by"] = "clock"
         log["changes"].append({"stage": "budget", "ops": [], "iou_before": None, "iou_after": None,
                                "note": "deadline already reached: program returned unchanged"})
     else:
         _MEMO.clear()
         try:
             out = _run(prog_in, target_mesh, log, min_feature, simplify_budget, hints, preferred, voxel_ctx, judge,
-                       stages, limit, hard)
+                       stages, own_w, hard, clock_limit)
         except Exception as e:  # noqa: BLE001 - the pass never loses the program
             log["changes"].append({"stage": "pass", "ops": [], "iou_before": None, "iou_after": None,
                                    "note": f"clean-up failed ({type(e).__name__}: {e}); program returned unchanged"})
@@ -2900,8 +2964,9 @@ def cleanup_program(program, target_mesh, *, min_feature: float | None = None, s
             _MEMO.clear()
     if program_valid(out) is not None:
         out = list(prog_in)
-    if hard is not None and time.perf_counter() >= hard:
+    if hard is not None and time.perf_counter() >= hard:  # the deadline passed during the pass: it may have acted
         log["deadline"] = True
+        log["by"] = "clock"
     log.pop("_input_program", None)
     log["ops_after"] = len(out)
     log["ms"] = (time.perf_counter() - t0) * 1000.0
@@ -2956,7 +3021,8 @@ def _written_check(st: _State, out: list[Action], prog_in: list[Action], log: di
         return out
     if hard_deadline is not None:
         expected = 2.0 * (g.eval_ms / g.evals) / 1000.0 if g.evals else 0.0  # about two evaluations
-        if time.perf_counter() + expected >= hard_deadline:
+        if time.perf_counter() + expected >= hard_deadline:  # outer limit (K18)
+            st.clock_stop(deadline=True)
             log["changes"].append({"stage": "budget", "ops": [], "iou_before": None, "iou_after": None,
                                    "note": "written result not checked: the time budget is used up"})
             return out
@@ -2984,7 +3050,8 @@ def _written_check(st: _State, out: list[Action], prog_in: list[Action], log: di
     for name, items in reversed(list(snapshots)):
         if name not in ("small", "drop", "unify", "bodies"):
             continue
-        if hard_deadline is not None and time.perf_counter() >= hard_deadline:
+        if hard_deadline is not None and time.perf_counter() >= hard_deadline:  # outer limit (K18)
+            st.clock_stop(deadline=True)
             break
         try:
             prog = _emit(items)
@@ -3008,8 +3075,8 @@ def _written_check(st: _State, out: list[Action], prog_in: list[Action], log: di
     return list(prog_in)
 
 
-def _run(prog_in, target_mesh, log, min_feature, budget, hints, preferred, voxel_ctx, judge, stages, deadline=None,
-         hard_deadline=None):
+def _run(prog_in, target_mesh, log, min_feature, budget, hints, preferred, voxel_ctx, judge, stages, work_budget=None,
+         hard_deadline=None, clock_limit=None):
     log["_input_program"] = prog_in
     bad = program_valid(prog_in)
     if bad is not None:
@@ -3027,38 +3094,36 @@ def _run(prog_in, target_mesh, log, min_feature, budget, hints, preferred, voxel
 
     st = _State(_to_items(prog_in), guard, screen, min_feature, max(0.0, float(budget)), hints, preferred, log)
     st.next_id = len(prog_in)
-    st.deadline = deadline
     st.hard_deadline = hard_deadline
-    if deadline is not None:
-        st.pass_end = time.perf_counter() + TIME_BUDGET_MS / 1000.0
-        if hard_deadline is not None:
-            st.pass_end = min(st.pass_end, hard_deadline)
+    st.clock_limit = clock_limit
+    if work_budget is not None:
+        st.pass_limit = max(float(work_budget), float(EVAL_BUDGET_MAX))
     st.target_mesh = target_mesh
     if judge is not None and getattr(judge, "ok", False):
         st.ensure_base()
     snapshots = [(None, list(st.items))]
     n_bodies = None  # bodies of st.items, when counted
-    run_t0 = time.perf_counter()
-    cosmetic_end = None  # drop, order and tidy share COSMETIC_SHARE of the pass's time
-    # the stages end early enough to leave the final checks (one evaluation, one count) their time
-    stage_end = None if deadline is None else run_t0 + STAGES_TIME_SHARE * max(0.0, deadline - run_t0)
+    cosmetic_end = None  # drop, order and tidy share COSMETIC_SHARE of the pass's work
+    # the stages share STAGES_WORK_SHARE of the work budget (a count: the same on every machine)
+    stage_end = None if work_budget is None else STAGES_WORK_SHARE * float(work_budget)
     for name, fn in _STAGE_FUNCS:
         if name not in stages:
             continue
-        if hard_deadline is not None and time.perf_counter() >= hard_deadline:
+        if st.past_hard_deadline():  # outer limit (K18)
             log["changes"].append({"stage": "budget", "ops": [], "iou_before": None, "iou_after": None,
                                    "note": f"deadline reached before stage {name}: later stages not run"})
             break
         ts = time.perf_counter()
+        ws = guard.work
         before = (list(st.items), st.cur, st.lossless_loss, st.small_loss, len(log["changes"]),
                   len(log["removed_small"]), st.unproven)
-        if stage_end is not None:  # each stage may spend a share of what is left, so later stages get time
-            st.deadline = min(stage_end, ts + STAGE_SHARE.get(name, 1.0) * max(0.0, stage_end - ts))
+        if stage_end is not None:  # each stage may spend a share of what is left, so later stages get work
+            st.limit = min(stage_end, ws + STAGE_SHARE.get(name, 1.0) * max(0.0, stage_end - ws))
             if name in COSMETIC_STAGES:
                 if cosmetic_end is None:
-                    cosmetic_end = ts + COSMETIC_SHARE * max(0.0, stage_end - run_t0)
-                st.deadline = min(st.deadline, cosmetic_end)
-            st.timed_out = False
+                    cosmetic_end = ws + COSMETIC_SHARE * stage_end
+                st.limit = min(st.limit, cosmetic_end)
+        st.timed_out = False
         st.stage = name
         st.geom_changed = False
         st.change_snaps = []
@@ -3087,6 +3152,7 @@ def _run(prog_in, target_mesh, log, min_feature, budget, hints, preferred, voxel
             log["changes"].append({"stage": name, "ops": [], "iou_before": None, "iou_after": None,
                                    "note": f"stage skipped ({type(e).__name__}: {e})"})
         log["stage_ms"][name] = round((time.perf_counter() - ts) * 1000.0, 2)
+        log["stage_work"][name] = guard.work - ws
         snapshots.append((name, list(st.items)))
     if log["bodies_before"] is None and guard.mode == "exact" and "bodies" in stages:
         log["bodies_before"] = n_bodies
@@ -3097,12 +3163,13 @@ def _run(prog_in, target_mesh, log, min_feature, budget, hints, preferred, voxel
         log["target_bodies"] = None
     out = st.program()
     if st.base is not None:  # something was evaluated: check the final program once more
-        if not _final_check(st, guard, out, snapshots, prog_in, log, deadline):
+        if not _final_check(st, guard, out, snapshots, prog_in, log, hard_deadline):
             out = st.final_program
     elif st.unproven:
         log["iou_before"] = log["iou_after"] = None
-    out = _written_check(st, out, prog_in, log, deadline, snapshots)
+    out = _written_check(st, out, prog_in, log, hard_deadline, snapshots)
     log["evals"] = guard.evals
+    log["work"] = guard.work
     return out
 
 
@@ -3132,7 +3199,8 @@ def _final_check(st, guard, out, snapshots, prog_in, log, hard_deadline) -> bool
     changes having been checked or bounded one by one) when the pass's time is used up."""
     if hard_deadline is not None:
         expected = (guard.eval_ms / guard.evals) / 1000.0 if guard.evals else 0.0
-        if time.perf_counter() + expected >= hard_deadline:
+        if time.perf_counter() + expected >= hard_deadline:  # outer limit (K18)
+            st.clock_stop(deadline=True)
             log["changes"].append({"stage": "budget", "ops": [], "iou_before": None, "iou_after": None,
                                    "note": "final check not run: the time budget is used up (every change was "
                                            "evaluated or bounded when it was made)"})

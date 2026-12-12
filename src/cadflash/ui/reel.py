@@ -41,6 +41,8 @@ HEAT_WINDOW = 7  # voxels per side of the neighbourhood (plan 5.2)
 HEAT_FULL = 0.5  # error share that maps to 255
 SWEEP_SHARE = 0.6  # default sweep: value0 .. value0 + 0.6 * (max - value0)
 FLUSH_TOL_MM = 1e-3  # a replayed cut this close to the material's bounding box is moved onto it
+SKIN_MAX_MM2 = 1.0  # inward-facing area on a bounding-box face that a state may have beyond the final mesh
+GHOST_KINDS = ("extrude", "hole", "revolve")  # kinds whose tool solid the exact kernel builds
 MAX_SWEEP_TRIES = 4  # parameters tried per kind when sweeps="auto"
 _B64_KEYS = frozenset({"vertices", "faces", "data", "missing", "extra", "heat", "heat0"})
 _NAME_RE = re.compile(r"^[a-z0-9_]+$")
@@ -453,7 +455,7 @@ class _Heat:
 
 def _mode(a: dict) -> str:
     op = a.get("op")
-    if op == "extrude":
+    if op in ("extrude", "revolve"):
         return "add" if (a.get("params") or {}).get("mode") == "add" else "cut"
     if op == "hole":
         return "cut"
@@ -490,7 +492,8 @@ class _Ghosts:
         return self.cache[k]
 
     def _build(self, a: dict) -> dict | None:
-        if a.get("op") not in ("extrude", "hole"):
+        # a kind the kernel does not know yet raises inside the try below: no ghost, no message
+        if a.get("op") not in GHOST_KINDS:
             return None
         try:
             from ..core.dsl import Action
@@ -521,6 +524,7 @@ class _States:
         self.m = mk._require()
         self.eff: list = []  # effective actions (None for fillets and reverted ones)
         self.states: list = []  # state after eff[i]
+        self.skipped: dict[str, str] = {}  # kind -> why the kernel could not apply it (state kept)
 
     def _base(self, i: int):
         return self.states[i - 1] if i > 0 else (self.m.Manifold(), None)
@@ -528,7 +532,15 @@ class _States:
     def _step(self, state, a):
         if a is None:
             return state
-        return self.mk._apply_action(state, self._flush(a, state[1]), self.mk.DEFAULT_SEGMENTS)
+        try:
+            return self.mk._apply_action(state, self._flush(a, state[1]), self.mk.DEFAULT_SEGMENTS)
+        except Exception as e:
+            if a.op in ("extrude", "hole"):
+                raise
+            # a kind this kernel cannot build (a revolve before package V's kernel): the state
+            # before it is shown, and the reel says so under warnings
+            self.skipped.setdefault(a.op, f"{type(e).__name__}: {e}")
+            return state
 
     @staticmethod
     def _flush(a, extent, tol: float = FLUSH_TOL_MM):
@@ -624,6 +636,8 @@ def _numbers(x) -> list | None:
 def _signature(a: dict) -> tuple:
     p = a.get("params") or {}
     prof = p.get("profile") or {}
+    if not isinstance(prof, dict):  # a revolve's profile is a list of (r, h) points
+        prof = {"type": "points", "points": prof}
     keys = tuple(sorted(p)) + tuple(sorted(prof))
     return (a.get("op"), p.get("plane"), p.get("mode"), prof.get("type"), len(prof.get("points") or []),
             p.get("z0") is None, keys if a.get("op") != "fillet" else ())
@@ -1020,6 +1034,9 @@ def _build_mesh(run: Path, events: list[dict], opts: dict) -> dict:
         step_actions.append(None if reverted else action)
         iou_prev, last_heat = iou, h
 
+    for kind, why in states.skipped.items():
+        warnings.append(f"the exact kernel cannot build {kind!r} ({why}); those steps show the solid before them")
+
     # final
     program = _read_json(run / "program.json")
     if not isinstance(program, list):
@@ -1239,6 +1256,44 @@ def _check_finite(obj, path):
             _check_finite(v, f"{path}[{i}]")
 
 
+def inward_box_area(v: np.ndarray, f: np.ndarray, axis: int, side: int, at: float,
+                    tol: float = FLUSH_TOL_MM) -> float:
+    """Area (mm2) of the triangles that lie in the plane ``x[axis] = at`` (all three corners within
+    ``tol``) and face into the box: towards -axis on its upper face (``side`` 1), +axis on its lower
+    face (``side`` 0). On a face of a closed solid's bounding box such triangles are one side of a
+    sheet of no thickness: a skin over an opening (decision 0054 item 1)."""
+    if not len(f):
+        return 0.0
+    t = v[f].astype(np.float64)
+    on = np.all(np.abs(t[:, :, axis] - at) <= tol, axis=1)
+    if not on.any():
+        return 0.0
+    t = t[on]
+    n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+    inward = n[:, axis] < 0 if side == 1 else n[:, axis] > 0
+    return float(0.5 * np.linalg.norm(n[inward], axis=1).sum())
+
+
+def _check_skins(steps, final_mesh):
+    """No state of a mesh reel may carry more than SKIN_MAX_MM2 of inward-facing triangles on a face
+    of its own bounding box beyond what the final mesh has in that plane (decision 0054 item 10)."""
+    fv, ff = decode_mesh(final_mesh)
+    for i, s in enumerate(steps):
+        v, f = decode_mesh(s["state"])
+        if not len(f):
+            continue
+        lo, hi = v.min(axis=0).astype(np.float64), v.max(axis=0).astype(np.float64)
+        for axis in range(3):
+            for side, at in ((0, float(lo[axis])), (1, float(hi[axis]))):
+                area = inward_box_area(v, f, axis, side, at)
+                if area <= SKIN_MAX_MM2:
+                    continue
+                extra = area - inward_box_area(fv, ff, axis, side, at)
+                _check(extra <= SKIN_MAX_MM2, f"steps[{i}].state",
+                       f"{extra:.1f} mm2 of inward-facing triangles on the {'-+'[side]}{'xyz'[axis]} face of its "
+                       f"bounding box ({at:g} mm) that the final mesh does not have: a skin over an opening")
+
+
 def validate_reel(reel) -> None:
     """Check a reel against schema version 1 (plan-demo section 5). Raises ``ValueError`` whose
     message starts with the path of the offending field, e.g. ``reel.steps[3].heat: ...``."""
@@ -1375,6 +1430,7 @@ def validate_reel(reel) -> None:
     cnt = _need(fin, "counts", "final")
     _int_at(cnt, "params", "final.counts", 0)
     _int_at(cnt, "shared", "final.counts", 0)
+    _check_skins(steps, fin["mesh"])
     ed = _need(reel, "edit", "")
     sw = _list_at(ed, "sweeps", "edit")
     _check(len(sw) <= 2, "edit.sweeps", "must hold at most 2 sweeps")

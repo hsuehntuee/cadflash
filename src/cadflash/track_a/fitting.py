@@ -127,13 +127,17 @@ def trace_boundary(comp: np.ndarray) -> np.ndarray:
     # unit edges with the interior on the left; start corner and direction per edge
     starts, dirs = [], []
     i, j = np.nonzero(inner & ~p[1:-1, :-2])  # bottom (v-1 outside): (i, j) -> (i+1, j), +u
-    starts.append(np.stack([i, j], 1)); dirs.append(np.zeros(len(i), np.int64))
+    starts.append(np.stack([i, j], 1))
+    dirs.append(np.zeros(len(i), np.int64))
     i, j = np.nonzero(inner & ~p[2:, 1:-1])  # right (u+1 outside): (i+1, j) -> (i+1, j+1), +v
-    starts.append(np.stack([i + 1, j], 1)); dirs.append(np.ones(len(i), np.int64))
+    starts.append(np.stack([i + 1, j], 1))
+    dirs.append(np.ones(len(i), np.int64))
     i, j = np.nonzero(inner & ~p[1:-1, 2:])  # top (v+1 outside): (i+1, j+1) -> (i, j+1), -u
-    starts.append(np.stack([i + 1, j + 1], 1)); dirs.append(np.full(len(i), 2, np.int64))
+    starts.append(np.stack([i + 1, j + 1], 1))
+    dirs.append(np.full(len(i), 2, np.int64))
     i, j = np.nonzero(inner & ~p[:-2, 1:-1])  # left (u-1 outside): (i, j+1) -> (i, j), -v
-    starts.append(np.stack([i, j + 1], 1)); dirs.append(np.full(len(i), 3, np.int64))
+    starts.append(np.stack([i, j + 1], 1))
+    dirs.append(np.full(len(i), 3, np.int64))
     S = np.concatenate(starts)
     D = np.concatenate(dirs)
     if len(S) == 0:
@@ -167,7 +171,12 @@ def trace_boundary(comp: np.ndarray) -> np.ndarray:
 
 
 def douglas_peucker_closed(pts: np.ndarray, tol: float) -> np.ndarray:
-    """Indices of the vertices kept by Douglas-Peucker on a closed loop."""
+    """Indices of the vertices kept by Douglas-Peucker on a closed loop.
+
+    M4 (package S): every segment is split on its own, so the segments open at one depth are
+    measured together in one numpy pass (same distances element by element, the first maximum of
+    each segment, ``math.hypot`` for the chord length): the kept set is the one of the segment by
+    segment version (tests/track_a/test_speed_m4.py keeps that version as the reference)."""
     n = len(pts)
     if n <= 3:
         return np.arange(n)
@@ -175,26 +184,38 @@ def douglas_peucker_closed(pts: np.ndarray, tol: float) -> np.ndarray:
     a = 0
     b = int(np.argmax(np.sum((P - P[0]) ** 2, axis=1)))
     keep = {a, b}
-    stack = [(a, b), (b, a + n)]
-    while stack:
-        s, e = stack.pop()
-        if e - s < 2:
-            continue
-        idx = np.arange(s + 1, e) % n
-        A, B = P[s % n], P[e % n]
-        d = B - A
-        L = math.hypot(d[0], d[1])
-        Q = P[idx] - A
-        if L == 0:
-            dist = np.hypot(Q[:, 0], Q[:, 1])
-        else:
-            dist = np.abs(Q[:, 0] * d[1] - Q[:, 1] * d[0]) / L
-        k = int(np.argmax(dist))
-        if dist[k] > tol:
-            m = s + 1 + k
-            keep.add(m % n)
-            stack.append((s, m))
-            stack.append((m, e))
+    segs = [(a, b), (b, a + n)]
+    while segs:
+        segs = [(s, e) for s, e in segs if e - s >= 2]
+        if not segs:
+            break
+        S = np.array([s for s, _ in segs], dtype=np.int64)
+        lens = np.array([e - s - 1 for s, e in segs], dtype=np.int64)
+        starts = np.cumsum(lens) - lens
+        sid = np.repeat(np.arange(len(segs)), lens)
+        idx = (np.arange(int(lens.sum())) - starts[sid] + S[sid] + 1) % n
+        A = P[S % n]
+        d = P[np.array([e for _, e in segs], dtype=np.int64) % n] - A
+        L = np.array([math.hypot(x, y) for x, y in d])
+        Q = P[idx] - A[sid]
+        ds, Ls = d[sid], L[sid]
+        flat = Ls == 0
+        dist = np.abs(Q[:, 0] * ds[:, 1] - Q[:, 1] * ds[:, 0]) / np.where(flat, 1.0, Ls)
+        if flat.any():
+            dist[flat] = np.hypot(Q[flat, 0], Q[flat, 1])
+        mx = np.maximum.reduceat(dist, starts)
+        first = np.full(len(segs), -1, dtype=np.int64)
+        at = np.flatnonzero(dist == mx[sid])
+        u, i0 = np.unique(sid[at], return_index=True)
+        first[u] = at[i0] - starts[u]
+        nxt = []
+        for q, (s, e) in enumerate(segs):
+            if mx[q] > tol:  # a NaN maximum splits nothing, as np.argmax on the segment did
+                m = s + 1 + int(first[q])
+                keep.add(m % n)
+                nxt.append((s, m))
+                nxt.append((m, e))
+        segs = nxt
     return np.array(sorted(keep), dtype=np.int64)
 
 
@@ -256,7 +277,9 @@ def _refit_edges(mids: np.ndarray, keep: np.ndarray, snap_deg: float) -> np.ndar
             r = (q + 1) % len(segs)
             if abs(lines[q][1][0] * lines[r][1][1] - lines[q][1][1] * lines[r][1][0]) < sin_merge:
                 s, e = segs[q][0], segs[r][1]
-                if r == 0:  # wrap: segment q runs into the first segment
+                # After a wrap merge the first segment can itself straddle index zero.
+                # Unwrap by endpoint order, including a second merge with its successor.
+                if e <= s:
                     e += n
                 seg = [s, e]
                 if e - s >= n:

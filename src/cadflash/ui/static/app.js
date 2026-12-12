@@ -457,6 +457,7 @@ const OP_ICONS = {
   extrude: '<path d="M4 15l8 4 8-4M4 15V9l8-4 8 4v6M12 19v-6M4 9l8 4 8-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>',
   hole: '<ellipse cx="12" cy="7" rx="6" ry="2.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M6 7v9c0 1.4 2.7 2.6 6 2.6s6-1.2 6-2.6V7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-dasharray="2 2"/>',
   fillet: '<path d="M5 19V11a6 6 0 0 1 6-6h8" fill="none" stroke="currentColor" stroke-width="1.6"/>',
+  revolve: '<path d="M12 3v18" stroke="currentColor" stroke-width="1.2" stroke-dasharray="2 2"/><path d="M12 5l6 10H6z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><ellipse cx="12" cy="15" rx="6" ry="2.4" fill="none" stroke="currentColor" stroke-width="1.6"/>',
   line: '<path d="M5 18L19 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="5" cy="18" r="1.8" fill="currentColor"/><circle cx="19" cy="6" r="1.8" fill="currentColor"/>',
   arc: '<path d="M5 18A12 12 0 0 1 18 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
   circle: '<circle cx="12" cy="12" r="7" fill="none" stroke="currentColor" stroke-width="1.8"/>',
@@ -797,7 +798,10 @@ function setupProgram() {
     };
     const entries = Object.entries(p).sort(([ka, va], [kb, vb]) => (typeof va === "string" ? 0 : ka === "profile" ? 1 : 2) - (typeof vb === "string" ? 0 : kb === "profile" ? 1 : 2));
     for (const [k, v] of entries) {
-      if (k === "profile" && v && typeof v === "object") {
+      if (k === "profile" && Array.isArray(v)) {  // a revolve: the (r, h) points
+        bits.push(`<span class="s">profile</span>`);
+        v.forEach((q, j) => { field(`r${j}`, q[0], `profile.${j}.0`); field(`h${j}`, q[1], `profile.${j}.1`); });
+      } else if (k === "profile" && v && typeof v === "object") {
         bits.push(`<span class="s">${esc(v.type || "profile")}</span>`);
         for (const [pk, pv] of Object.entries(v)) if (pk !== "type" && pk !== "points") field(pk, pv, `profile.${pk}`);
         if (Array.isArray(v.points)) bits.push(`<span class="k">${v.points.length} points</span>`);

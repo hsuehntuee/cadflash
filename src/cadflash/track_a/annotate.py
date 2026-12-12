@@ -67,6 +67,13 @@ def part_box(program) -> tuple[np.ndarray, np.ndarray] | None:
     """World bounding box of the additions (``None`` without any)."""
     los, his = [], []
     for a in resolve_fillets(_actions(program)):
+        if a is not None and a.op == "revolve" and a.params["mode"] == "add":
+            from .mesh_kernel import _revolve_box
+
+            lo, hi = _revolve_box(a.params)
+            los.append(lo)
+            his.append(hi)
+            continue
         if a is None or a.op != "extrude" or a.params["mode"] != "add":
             continue
         ua, va, na = PLANE_AXES[a.params["plane"]]

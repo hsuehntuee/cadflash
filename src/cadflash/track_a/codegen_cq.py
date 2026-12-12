@@ -139,6 +139,23 @@ def cut(result, solid):
     return result if result is None else result.cut(solid)
 '''
 
+# written only into scripts of programs that have a revolve (M4, contract K22)
+_REVOLVE_HELPER = '''
+
+def revolve(axis, cx, cy, profile):
+    """Turn the closed (r, h) polyline a full turn about the axis ("X", "Y" or "Z") through (cx, cy):
+    r is the distance from the axis, h the position along it. (cx, cy) are (x, y) for Z, (x, z) for Y
+    and (y, z) for X."""
+    u, v, n = {"Z": (0, 1, 2), "Y": (0, 2, 1), "X": (1, 2, 0)}[axis]
+    e = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    origin = [0.0, 0.0, 0.0]
+    origin[u], origin[v] = cx, cy
+    x_dir, y_dir = cq.Vector(*e[u]), cq.Vector(*e[n])
+    plane = cq.Plane(origin=tuple(origin), xDir=x_dir, normal=x_dir.cross(y_dir))
+    points = [(float(r), float(h)) for r, h in profile]
+    return cq.Workplane(plane).polyline(points).close().revolve(360.0, (0, 0, 0), (0, 1, 0))
+'''
+
 
 def _num(x) -> str:
     x = round(float(x), 4)
@@ -165,6 +182,9 @@ def _thru(program: list[Action], factor: float = 2.0) -> float:
             if isinstance(v, (int, float)):
                 ext = max(ext, abs(float(v)))
         prof = p.get("profile")
+        if a.op == "revolve":  # revolve: axis position plus the profile's radius and heights
+            ext = max([ext] + [abs(float(q[1])) for q in prof] + [abs(float(p[k])) + max(float(q[0]) for q in prof)
+                                                                for k in ("cx", "cy")])
         if isinstance(prof, dict):
             for k in ("cx", "cy", "w", "h", "r"):
                 v = prof.get(k)
@@ -183,9 +203,10 @@ def _rounding_ok(points, r: float) -> bool:
 
 def feature_names(program: list[Action]) -> dict[int, str]:
     """Program index -> feature name shared by the code generators: the first add extrude is
-    ``base``, later ones ``boss1, boss2, ...``; cut extrudes ``cut1, ...``; holes ``hole1, ...``."""
+    ``base``, later ones ``boss1, boss2, ...``; cut extrudes ``cut1, ...``; holes ``hole1, ...``;
+    revolves ``revolve1, ...``."""
     names: dict[int, str] = {}
-    n_add = n_cut = n_hole = 0
+    n_add = n_cut = n_hole = n_revolve = 0
     for i, a in enumerate(program):
         if a.op == "extrude":
             if a.params["mode"] == "add":
@@ -197,6 +218,9 @@ def feature_names(program: list[Action]) -> dict[int, str]:
         elif a.op == "hole":
             n_hole += 1
             names[i] = f"hole{n_hole}"
+        elif a.op == "revolve":
+            n_revolve += 1
+            names[i] = f"revolve{n_revolve}"
     return names
 
 
@@ -235,6 +259,10 @@ class ParamExprs:
                 reserved.add(name)
                 reserved |= {f"{name}_{k}" for k in ("z0", "z1", "cx", "cy", "w", "h", "rot", "r", "d", "points",
                                                      "corner_r")}
+                if name.startswith("revolve"):  # revolve: its profile list
+                    reserved.add(f"{name}_profile")
+            if any(a.op == "revolve" for a in program):  # the revolve helper of the scripts
+                reserved |= {"revolve", "revolve_on", "revolve_2d"}
         seen = set()
         for prm in table.get("params") or []:
             name = prm.get("name") if isinstance(prm, dict) else None
@@ -392,6 +420,20 @@ def program_to_cadquery(program: list[Action], version: str = "", params: dict |
             body.append(f"{name} = circle(\"{p['plane']}\", {z0}, {z1}, {name}_cx, {name}_cy, {name}_d / 2)")
             body.append(f"result = cut(result, {name})")
             body.append("")
+        elif a.op == "revolve":
+            name = names[i]
+            p = a.params
+            lines_p.append(f"# {name}: {p['mode']} revolve about {p['axis']} (program step {i})")
+            for k in ("cx", "cy"):
+                lines_p.append(f"{name}_{k} = {px.expr(i, (k,), p[k])}")
+            pts = ", ".join(f"({px.expr(i, ('profile', j, 0), r)}, {px.expr(i, ('profile', j, 1), h)})"
+                            for j, (r, h) in enumerate(p["profile"]))
+            lines_p.append(f"{name}_profile = [{pts}]  # (r, h): radius from the axis, position along it")
+            body.append(f"# {name}: {p['mode']} the profile {name}_profile turned about {p['axis']} at "
+                        f"({name}_cx, {name}_cy)")
+            body.append(f"{name} = revolve(\"{p['axis']}\", {name}_cx, {name}_cy, {name}_profile)")
+            body.append(f"result = {'add' if p['mode'] == 'add' else 'cut'}(result, {name})")
+            body.append("")
         elif a.op == "fillet":
             s = int(a.params["step"])
             body.append(f"# program step {i}: fillet r={_num(a.params['r'])} on the profile corners of "
@@ -412,7 +454,7 @@ def program_to_cadquery(program: list[Action], version: str = "", params: dict |
         lines.append("# ---------------------------------------------------------------- parameters (mm)")
         lines.append(f"THRU = {_num(_thru(program))}  # half-length used for through-all holes")
     lines += lines_p
-    lines.append(_HELPERS)
+    lines.append(_HELPERS + (_REVOLVE_HELPER if any(a.op == "revolve" for a in program) else ""))
     lines.append("# ---------------------------------------------------------------- features")
     lines.append("result = None")
     lines.append("")

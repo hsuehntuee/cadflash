@@ -124,7 +124,7 @@ def test_summary_k9_keys_on_a_single_body(files, tmp_path):
     _run(files / "bracket.stl", out)
     s = _summary(out)
     assert K9_BODIES <= set(s["bodies"]) and s["bodies"]["n"] == 1
-    assert s["budget"] == {"seconds": 20.0, "exhausted": False, "stage": None}
+    assert s["budget"] == {"seconds": 20.0, "exhausted": False, "stage": None, "by": None}
     assert s["config"]["time_budget"] == 20.0
     for k in ("readback_ms", "finish_ms", "export_ms", "total_ms"):
         assert isinstance(s["timings"][k], float), k
@@ -188,7 +188,7 @@ def test_no_budget_means_no_cut(files, tmp_path):
     out = tmp_path / "nob"
     r = _run(files / "box.stl", out, time_budget=0)
     s = _summary(out)
-    assert s["budget"] == {"seconds": 0.0, "exhausted": False, "stage": None} and r["status"] == "converged"
+    assert s["budget"] == {"seconds": 0.0, "exhausted": False, "stage": None, "by": None} and r["status"] == "converged"
 
 
 def test_recorder_stops_at_the_deadline():
@@ -248,9 +248,11 @@ def test_finish_degrades_snap_first_then_cleanup(files, tmp_path):
     now = time.perf_counter()
     # enough for the clean-up but not for the snap as well
     env.complete_finish(tmp_path / "a", deadline=now + E.FINISH_RESERVE_S + 0.5 * E.CLEANUP_RESERVE_S)
-    assert env.finish_info["budget_cut"] == ["snap"]
+    cut = env.finish_info["budget_cut"]  # face landing (K23, when the module exists) goes before the clean-up
+    assert cut[0] == "snap" and "cleanup" not in cut and set(cut) <= {"snap", "face_land"}
     env.complete_finish(tmp_path / "b", deadline=now - 1.0)
-    assert env.finish_info["budget_cut"] == ["snap", "cleanup"]
+    cut = env.finish_info["budget_cut"]
+    assert cut[0] == "snap" and cut[-1] == "cleanup" and set(cut) <= {"snap", "face_land", "cleanup"}
     assert (tmp_path / "b" / "model.stl").exists() and (tmp_path / "b" / "program.json").exists()
 
 
@@ -299,7 +301,7 @@ def test_finish_stages_run_once_on_the_kept_pass(files, tmp_path, monkeypatch):
     monkeypatch.setattr(X, "export_program", counting)
     monkeypatch.setattr(A, "_thinnest_wall", lambda prep: (None, "none"))
     out = tmp_path / "once"
-    _run(files / "bracket.stl", out, pass_budget_ms=600_000)
+    _run(files / "bracket.stl", out, pass_work=1e12)
     s = _summary(out)
     assert len(s["passes"]) == 2 and s["passes"][1]["kept"]
     assert len(exports) == 1  # M2 exported every pass

@@ -18,8 +18,15 @@ Plane mapping: a sketch point (u, v) at normal position n maps to world coordina
 explicitly; for XZ, whose (u, v, n) frame is left-handed, the extrusion is built along -n so the
 transform stays a proper rotation.
 
+Revolve (M4, contract K22): the (r, h) profile, oriented counter-clockwise, is turned a full turn
+by ``CrossSection.revolve`` with ``segments`` segments (the same vertex angles as a circle
+profile's ``segments``-gon, so a rectangle profile touching the axis is exactly a circle prism),
+then placed with the plane transform of the plane normal to its axis at ``(cx, cy)``. A cut
+revolve's profile edges that lie on the material's bounding box along the axis are grown outward
+as for a flush cut extrude.
+
 Through-all holes span the bounding box of everything added so far (the boxes of the add
-extrudes, so the booleans can stay lazy) plus a margin. A hole or cut before any material is a
+extrudes and revolves, so the booleans can stay lazy) plus a margin. A hole or cut before any material is a
 no-op, as in the voxel executor.
 
 :class:`ExactJudge` (contract K2) compares many programs with one target mesh and caches the
@@ -44,7 +51,7 @@ import numpy as np
 
 from ..core.dsl import Action
 from .executor import resolve_fillets
-from .ops import PLANE_AXES
+from .ops import PLANE_AXES, REVOLVE_PLANE
 
 __all__ = [
     "HAVE_MANIFOLD",
@@ -103,15 +110,33 @@ def _even_odd_rule(m):
     return None
 
 
+def _dist_info_version(m) -> str | None:
+    """The version in the name of the ``manifold3d-<version>.dist-info`` folder next to the
+    installed module (one directory listing; ``importlib.metadata`` costs about 0.16 s cold)."""
+    import os
+
+    try:
+        d = os.path.dirname(os.path.abspath(m.__file__))
+        for name in sorted(os.listdir(d)):
+            low = name.lower()
+            if low.startswith("manifold3d-") and low.endswith(".dist-info"):
+                return name[len("manifold3d-"):-len(".dist-info")]
+    except (AttributeError, TypeError, OSError):
+        return None
+    return None
+
+
 def _module_version(m) -> str | None:
     v = getattr(m, "__version__", None)
     if v is None and m is _INSTALLED and m is not None:
-        try:
-            from importlib.metadata import version
+        v = _dist_info_version(m)
+        if v is None:
+            try:
+                from importlib.metadata import version
 
-            v = version("manifold3d")
-        except Exception:  # noqa: BLE001 - no metadata: the attribute check decides alone
-            v = None
+                v = version("manifold3d")
+            except Exception:  # noqa: BLE001 - no metadata: the attribute check decides alone
+                v = None
     return None if v is None else str(v)
 
 
@@ -410,6 +435,72 @@ def _prism(profile: dict, plane: str, z0: float, z1: float, segments: int):
     return solid
 
 
+def _revolve_section(p: dict, extent=None, margin: float = 1.0):
+    """The cross-section of a revolve in its local (r, w) frame (w = s * h, see
+    :func:`_plane_transform`), counter-clockwise, and the plane's sign ``s``. With ``extent`` (the
+    material's box, a cut tool) profile edges on the box's faces along the axis get a strip of
+    width ``margin`` outside them (no material there: the result's volume is unchanged)."""
+    m = _require()
+    rule = _even_odd()
+    plane = REVOLVE_PLANE[p["axis"]]
+    _, s = _plane_transform(plane)
+    pts = _finite_contour(p["profile"]).copy()
+    if np.any(pts[:, 0] < 0):
+        raise ValueError("revolve: every radius r must be >= 0")
+    strips = []
+    if extent is not None:
+        lo, hi = np.asarray(extent[0], dtype=np.float64), np.asarray(extent[1], dtype=np.float64)
+        na = PLANE_AXES[plane][2]
+        if np.all(np.isfinite(lo)) and np.all(np.isfinite(hi)):
+            tol = 1e-7 * max(1.0, float(np.max(hi - lo)))
+            n = len(pts)
+            for k in range(n):
+                q0, q1 = pts[k], pts[(k + 1) % n]
+                for bound, sgn in ((lo[na], -1.0), (hi[na], 1.0)):
+                    if abs(q0[1] - bound) <= tol and abs(q1[1] - bound) <= tol and abs(q1[0] - q0[0]) > tol:
+                        r0, r1 = sorted((float(q0[0]), float(q1[0])))
+                        h0 = bound if sgn > 0 else bound - margin
+                        strips.append(np.array([[r0, h0], [r1, h0], [r1, h0 + margin], [r0, h0 + margin]]))
+    loops = []
+    for q in [pts] + strips:
+        q = np.stack([q[:, 0], s * q[:, 1]], axis=1)
+        if _signed_area(q) < 0:
+            q = q[::-1].copy()
+        loops.append(np.ascontiguousarray(q))
+    cs = m.CrossSection([loops[0]], rule)
+    for q in loops[1:]:
+        cs = cs + m.CrossSection([q], rule)
+    return cs, s
+
+
+def _revolve(p: dict, segments: int, extent=None):
+    """The solid of a revolve (contract K22), or ``None`` when it has no volume."""
+    cx, cy = float(p["cx"]), float(p["cy"])
+    if not (math.isfinite(cx) and math.isfinite(cy)):
+        raise ValueError("revolve: the axis position must be finite")
+    cs, _ = _revolve_section(p, extent)
+    if cs.is_empty():
+        return None
+    T, _ = _plane_transform(REVOLVE_PLANE[p["axis"]])
+    solid = cs.revolve(max(int(segments), 3)).translate((cx, cy, 0.0)).transform(T)
+    if not _operand_ok(solid, allow_empty=True):
+        raise ValueError("manifold3d built an invalid revolve for this profile")
+    return None if solid.is_empty() else solid
+
+
+def _revolve_box(p: dict) -> tuple[np.ndarray, np.ndarray]:
+    """World bounding box (lo, hi) of a revolve."""
+    from .profiles import revolve_extent
+
+    ua, va, na = PLANE_AXES[REVOLVE_PLANE[p["axis"]]]
+    rmax, hmin, hmax = revolve_extent(p["profile"])
+    lo, hi = np.empty(3), np.empty(3)
+    lo[ua], hi[ua] = float(p["cx"]) - rmax, float(p["cx"]) + rmax
+    lo[va], hi[va] = float(p["cy"]) - rmax, float(p["cy"]) + rmax
+    lo[na], hi[na] = hmin, hmax
+    return lo, hi
+
+
 def _bbox_range(solid, axis: int) -> tuple[float, float] | None:
     if solid is None or solid.is_empty():
         return None
@@ -418,11 +509,14 @@ def _bbox_range(solid, axis: int) -> tuple[float, float] | None:
 
 
 def action_to_manifold(action: Action, solid=None, segments: int = DEFAULT_SEGMENTS, *, extent=None):
-    """Solid of one extrude/hole action. A through-all hole spans ``extent`` (``(lo, hi)``, the
-    bounding box of everything added so far) along its axis plus a margin, or the bounding box of
-    ``solid`` (the part so far) when no extent is given. Returns ``None`` when the action has no
-    volume."""
+    """Solid of one extrude/hole/revolve action. A through-all hole spans ``extent`` (``(lo, hi)``,
+    the bounding box of everything added so far) along its axis plus a margin, or the bounding box
+    of ``solid`` (the part so far) when no extent is given. Returns ``None`` when the action has no
+    volume. A revolve's solid is its own (``extent`` is not used: the flush growth of a cut
+    revolve happens in :func:`program_to_manifold`)."""
     p = action.params
+    if action.op == "revolve":
+        return _revolve(p, segments)
     if action.op == "extrude":
         return _prism(p["profile"], p["plane"], float(p["z0"]), float(p["z1"]), segments)
     if action.op == "hole":
@@ -448,17 +542,20 @@ def _as_actions(program):
 
 
 def _grow_extent(extent, action):
-    """Bounding box (lo, hi) of the add extrudes so far, grown by ``action``'s prism."""
+    """Bounding box (lo, hi) of the add extrudes and revolves so far, grown by ``action``'s solid."""
     from .profiles import profile_bounds
 
-    p = action.params
-    ua, va, na = PLANE_AXES[p["plane"]]
-    umin, vmin, umax, vmax = profile_bounds(p["profile"])
     lo = np.full(3, np.inf) if extent is None else extent[0].copy()
     hi = np.full(3, -np.inf) if extent is None else extent[1].copy()
-    for ax, l, h in ((ua, umin, umax), (va, vmin, vmax), (na, float(p["z0"]), float(p["z1"]))):
-        lo[ax] = min(lo[ax], l)
-        hi[ax] = max(hi[ax], h)
+    p = action.params
+    if action.op == "revolve":
+        rlo, rhi = _revolve_box(p)
+        return np.minimum(lo, rlo), np.maximum(hi, rhi)
+    ua, va, na = PLANE_AXES[p["plane"]]
+    umin, vmin, umax, vmax = profile_bounds(p["profile"])
+    for ax, a_lo, a_hi in ((ua, umin, umax), (va, vmin, vmax), (na, float(p["z0"]), float(p["z1"]))):
+        lo[ax] = min(lo[ax], a_lo)
+        hi[ax] = max(hi[ax], a_hi)
     return lo, hi
 
 
@@ -466,16 +563,18 @@ def _apply_action(state, a, segments: int):
     """One step of the program: ``state = (solid, extent)``; ``extent`` is None before the first
     add (a hole or cut before any material is a no-op, as in the voxel executor)."""
     solid, extent = state
-    if a.op not in ("extrude", "hole"):
+    if a.op not in ("extrude", "hole", "revolve"):
         raise ValueError(f"unknown op {a.op!r}")
-    if a.op == "extrude" and a.params["mode"] == "add":
+    if a.op in ("extrude", "revolve") and a.params["mode"] == "add":
         part = action_to_manifold(a, solid, segments)
         if part is None:
             return state
         return solid + part, _grow_extent(extent, a)
     if extent is None:
         return state
-    if a.op == "extrude":
+    if a.op == "revolve":
+        part = _revolve(a.params, segments, extent=extent)
+    elif a.op == "extrude":
         part = _flush_cut_tool(a, extent, segments)
     else:
         part = action_to_manifold(a, solid, segments, extent=extent)
@@ -566,7 +665,12 @@ def program_to_trimesh(program, segments: int = DEFAULT_SEGMENTS):
 
 def mesh_to_manifold(mesh):
     """``trimesh.Trimesh`` -> ``manifold3d.Manifold``, or ``None`` when the mesh is empty or not a
-    valid oriented 2-manifold. Vertices are merged first (STL files repeat them per face)."""
+    valid oriented 2-manifold. Vertices are merged first (STL files repeat them per face).
+
+    M4 (package S): the result is kept per mesh object while the object lives
+    (``stl_io.conversions``), so a run converts its target once; a mesh of more than
+    ``stl_io.MERGE_MIN_FACES`` faces has its coplanar triangles merged when the merged solid is
+    the same solid (``stl_io.merged_solid``). The search's exact judge works below that size."""
     m = _require()
     if mesh is None:
         return None
@@ -574,6 +678,11 @@ def mesh_to_manifold(mesh):
         return mesh if _operand_ok(mesh, allow_empty=True) else None
     if len(mesh.faces) == 0:
         return None
+    from . import stl_io
+
+    hit = stl_io.conversions.get(mesh)
+    if hit is not None:
+        return hit[0]
     verts = np.ascontiguousarray(mesh.vertices, dtype=np.float64)
     faces = np.asarray(mesh.faces)
     # checked before the native call: finite coordinates, a (n, 3) index array in range
@@ -587,9 +696,13 @@ def mesh_to_manifold(mesh):
     try:
         solid = m.Manifold(m.Mesh64(vert_properties=np.ascontiguousarray(uniq), tri_verts=faces))
     except Exception:
-        return None
-    if solid.status() != m.Error.NoError or solid.is_empty():
-        return None
+        solid = None
+    if solid is not None and (solid.status() != m.Error.NoError or solid.is_empty()):
+        solid = None
+    if solid is not None:
+        merged = stl_io.merged_solid(m, solid, uniq, faces)
+        solid = solid if merged is None else merged
+    stl_io.conversions.put(mesh, solid)
     return solid
 
 
@@ -633,7 +746,7 @@ def _effective_keys(program):
     keys = []
     k = ""
     for a in eff:
-        if a.op not in ("extrude", "hole"):
+        if a.op not in ("extrude", "hole", "revolve"):
             raise ValueError(f"unknown op {a.op!r}")
         k = k + "\x1e" + a.key()
         keys.append(k)
@@ -835,13 +948,16 @@ class ExactJudge:
     # ------------------------------------------------------------ one operation
     def _step(self, state, a):
         """Apply one effective action to a state ``(solid, V, I, extent)``."""
-        C, V, I, extent = state
-        if a.op not in ("extrude", "hole"):
+        C, V, vin, extent = state
+        if a.op not in ("extrude", "hole", "revolve"):
             raise ValueError(f"unknown op {a.op!r}")
-        add = a.op == "extrude" and a.params["mode"] == "add"
+        add = a.op in ("extrude", "revolve") and a.params["mode"] == "add"
         if not add and extent is None:  # nothing to cut yet
             return state
-        part = action_to_manifold(a, None, self.segments, extent=extent)
+        if a.op == "revolve" and not add:
+            part = _revolve(a.params, self.segments, extent=extent)
+        else:
+            part = action_to_manifold(a, None, self.segments, extent=extent)
         if part is None:  # no volume: nothing changes (as in program_to_manifold)
             return state
         st = self.stats
@@ -855,7 +971,7 @@ class ExactJudge:
             dv = float(D.volume()) if not D.is_empty() else 0.0
             di = self._inside(D, dv)
             C2.num_tri()  # evaluate now: a cached state must not be a lazy boolean tree
-            return C2, V + dv, I + di, _grow_extent(extent, a)
+            return C2, V + dv, vin + di, _grow_extent(extent, a)
         if C.is_empty() or _disjoint(_bbox(C), _bbox(part)):
             return state
         st["solid_booleans"] += 1
@@ -869,7 +985,7 @@ class ExactJudge:
         st["cell_booleans"] += 1
         C2 = C - part
         C2.num_tri()
-        return C2, V - rv, I - ri, extent
+        return C2, V - rv, vin - ri, extent
 
     def _state(self, eff, keys):
         state, start = (_m3d.Manifold(), 0.0, 0.0, None), 0

@@ -35,10 +35,27 @@ SUCCESS_IOU = 0.97  # exact IoU at or above which a run is ``converged`` (decisi
 # longest the cosmetic snap may take in any case
 FINISH_RESERVE_S = 0.6
 CLEANUP_RESERVE_S = 0.6
-SNAP_MAX_S = 0.25
+# the snap is bounded by work, not by time (M4, contract K21): at most this many candidate values
+# scored on voxels, and at most this many scored exactly when the snap is redone under the exact guard
+SNAP_MAX_TRIES = 64  # (at most 33 were needed on the 23 dev files of real_v0 in M4)
+SNAP_MAX_EXACT = 4  # (each costs one exact solid of the program; M3 bounded the snap by 0.25 s instead)
+# exact judgements face landing (contract K23) may make, when it takes the limit: this base plus
+# this per operation, at most the maximum, and at most FACE_LAND_TRIANGLE_JUDGEMENTS divided by the
+# target's triangles (one judgement is a boolean against the target: about 0.6 s on a noisy part of
+# 19k triangles in M4 [measured under load]). A count: the stage's own default may be larger
+FACE_LAND_JUDGE_BASE, FACE_LAND_JUDGE_PER_OP, FACE_LAND_MAX_JUDGEMENTS = 16, 2, 48
+FACE_LAND_TRIANGLE_JUDGEMENTS = 40_000
 # prefix grids the voxel executor keeps: bounded in bytes, so a 160^3 run does not hold 400 MB
 EXECUTOR_CACHE_BYTES = 120e6
 EXECUTOR_CACHE_MIN, EXECUTOR_CACHE_MAX = 24, 96
+
+
+def face_land_allowance(n_ops: int, triangles: int) -> int:
+    """Exact judgements face landing may make (contract K23): ``FACE_LAND_JUDGE_BASE`` plus
+    ``FACE_LAND_JUDGE_PER_OP`` per operation, at most ``FACE_LAND_MAX_JUDGEMENTS`` and at most
+    ``FACE_LAND_TRIANGLE_JUDGEMENTS / triangles`` (at least 1). Counts only: the same on every machine."""
+    n = min(FACE_LAND_MAX_JUDGEMENTS, FACE_LAND_JUDGE_BASE + FACE_LAND_JUDGE_PER_OP * max(0, int(n_ops)))
+    return int(max(1, min(n, FACE_LAND_TRIANGLE_JUDGEMENTS // max(1, int(triangles)))))
 
 
 def _accepts(fn, name: str) -> bool:
@@ -66,6 +83,7 @@ class Observation:
     executor: VoxelExecutor | None = None
     iou: float = 0.0
     extra_info: dict = field(default_factory=dict)
+    union_voxels: int | None = None  # target | current, for this observation only
 
 
 def _round_params(params, q, rot_q: float = 0.5, pins: dict | None = None, path: tuple = ()):
@@ -86,6 +104,8 @@ def _round_params(params, q, rot_q: float = 0.5, pins: dict | None = None, path:
         key = path + (k,)
         if k in ("plane", "mode", "type", "step"):
             out[k] = v
+        elif k == "profile" and isinstance(v, (list, tuple)):  # a revolve profile [[r, h], ...] (M4, contract K22)
+            out[k] = [[num(c, key + (i, j)) for j, c in enumerate(pt)] for i, pt in enumerate(v)]  # revolve
         elif k == "profile":
             out[k] = _round_params(v, q, rot_q, pins, key)
         elif k == "points":
@@ -149,6 +169,16 @@ def hint_pins(action: Action, hints: dict | None, program=None, tol: float = PIN
             if ref.op == "extrude" and ref.params.get("plane") in PLANE_AXES:
                 pin(("r",), p["r"], cyl_vals(PLANE_AXES[ref.params["plane"]][2], "r"))
         return pins
+    if action.op == "revolve":  # revolve (M4): axis on hint cylinders, radii on their radii, heights on planes
+        from .ops import REVOLVE_PLANE  # revolve
+
+        na_revolve = PLANE_AXES[REVOLVE_PLANE[p["axis"]]][2]  # revolve
+        pin(("cx",), p["cx"], cyl_vals(na_revolve, "cu"))  # revolve
+        pin(("cy",), p["cy"], cyl_vals(na_revolve, "cv"))  # revolve
+        for j_revolve, (r_revolve, h_revolve) in enumerate(p["profile"]):  # revolve
+            pin(("profile", j_revolve, 0), r_revolve, cyl_vals(na_revolve, "r"))  # revolve
+            pin(("profile", j_revolve, 1), h_revolve, _hint_list(planes, na_revolve))  # revolve
+        return pins  # revolve
     plane = p.get("plane")
     if plane not in PLANE_AXES:
         return pins
@@ -261,7 +291,8 @@ def preferred_pins(action: Action, preferred: dict | None, pins: dict | None = N
 
 
 def snap_program(program, executor: VoxelExecutor, target, budget: float = 0.002, grids=(1.0, 0.5, 0.1),
-                 hints: dict | None = None, preferred: dict | None = None, score=None, deadline: float | None = None):
+                 hints: dict | None = None, preferred: dict | None = None, score=None, deadline: float | None = None,
+                 max_tries: int | None = None, stats: dict | None = None):
     """Round each action's numbers to the coarsest grid in ``grids`` (mm) such that the IoU
     against ``target`` never falls more than ``budget`` below the unsnapped program's IoU.
     Actions are snapped one at a time, in program order; an action that cannot be snapped
@@ -277,24 +308,33 @@ def snap_program(program, executor: VoxelExecutor, target, budget: float = 0.002
     ``score`` (a callable program -> IoU, e.g. ``ExactJudge.iou``) replaces the voxel IoU against
     ``target`` as the guard: at 128^3 a 0.3 mm move on a 1 mm wall is invisible in voxels.
 
-    ``deadline`` (absolute ``time.perf_counter()``): no action is tried after it; the rest keep
-    their values (the snap is cosmetic). A candidate equal to the action is taken without a score
-    (it cannot change the IoU)."""
+    ``max_tries`` (work, deterministic): at most this many candidate values are scored; once they
+    are used up the remaining actions keep their values (the snap is cosmetic). ``deadline``
+    (absolute ``time.perf_counter()``, the outer limit of contract K18): no action is tried after
+    it. ``stats`` (a dict) receives ``tries`` (candidates scored), ``by`` (``"work"`` or
+    ``"clock"`` when a limit stopped the snap, else ``None``). A candidate equal to the action is
+    taken without a score (it cannot change the IoU)."""
     window = None
     if score is None:
         window = _WindowScore(executor, target, program)
         score = window.score
     base = score(program)
     prog = list(program)
+    st = stats if stats is not None else {}
+    st["tries"], st["by"] = 0, None
     for i, a in enumerate(prog):
         if a.op == "stop":
             continue
-        if deadline is not None and time.perf_counter() > deadline:
+        if max_tries is not None and st["tries"] >= max_tries:
+            st["by"] = "work"
+            break
+        if deadline is not None and time.perf_counter() > deadline:  # outer limit (K18)
+            st["by"] = "clock"
             break
         pins = hint_pins(a, hints, prog) if hints else {}
         pref = preferred_pins(a, preferred, pins) if preferred else {}
         tries = []
-        for q in tuple(grids) + ((None,) if (pins or pref) else ()):
+        for q in tuple(grids if a.op != "revolve" else (0.1,)) + ((None,) if (pins or pref) else ()):  # revolve: 0.1 mm
             if pref:
                 tries.append((q, {**pref, **pins}))
             if q is not None or pins:
@@ -307,7 +347,11 @@ def snap_program(program, executor: VoxelExecutor, target, budget: float = 0.002
                 REGISTRY.validate(cand)
             except ValueError:
                 continue
+            if max_tries is not None and st["tries"] >= max_tries:
+                st["by"] = "work"
+                break
             trial = prog[:i] + [cand] + prog[i + 1 :]
+            st["tries"] += 1
             if score(trial) >= base - budget:
                 prog = trial
                 if window is not None:
@@ -367,7 +411,7 @@ class _WindowScore:
                 if x == y:
                     continue
                 for act in (x, y):
-                    if act is None or act.op not in ("extrude", "hole"):
+                    if act is None or act.op not in ("extrude", "hole", "revolve"):  # revolve: region too
                         continue
                     reg = self.ex.region(act)
                     if reg is None:
@@ -1106,11 +1150,12 @@ class MeshToCadEnv:
         cur = self.current
         missing = self.target & ~cur
         extra = cur & ~self.target
+        values = self._values(self._stack[-1])
         return Observation(
             target=self.target, current=cur, missing=missing, extra=extra,
             program=list(self._stack[-1]["program"]), step=self._steps, banned=set(self.banned),
             origin=self.origin, pitch=self.pitch, executor=self.executor,
-            iou=self._values(self._stack[-1])["iou"],
+            iou=values["iou"], union_voxels=self.n_target + values["extra_voxels"],
             extra_info={"mesh_hints": self.mesh_hints},
         )
 
@@ -1262,7 +1307,8 @@ class MeshToCadEnv:
 
         ``deadline`` (absolute ``time.perf_counter()``, decision 0039): the stages degrade in a fixed
         order instead of being cut in the middle: the cosmetic snap first (skipped unless
-        ``FINISH_RESERVE_S`` plus ``CLEANUP_RESERVE_S`` are left, and bounded by ``SNAP_MAX_S``), then
+        ``FINISH_RESERVE_S`` plus ``CLEANUP_RESERVE_S`` are left, and bounded by ``SNAP_MAX_TRIES``
+        counted tries), then face landing (``face_land_allowance`` judgements), then
         the clean-up (skipped unless ``FINISH_RESERVE_S`` is left, else given the deadline minus that
         reserve). The parameter table, the export and the acceptance always run.
         ``finish_info["budget_cut"]`` lists the stages that were cut."""
@@ -1294,12 +1340,15 @@ class MeshToCadEnv:
             fi["budget_cut"].append("snap")
             self._log("info", "snap skipped: the time budget is nearly used up")
         if snap_ok:
-            snap_deadline = t + SNAP_MAX_S
-            if deadline is not None:
-                snap_deadline = min(snap_deadline, deadline - rest_s - CLEANUP_RESERVE_S - boolean_s)
+            # the snap is bounded by counted tries (SNAP_MAX_TRIES voxel scores, SNAP_MAX_EXACT exact
+            # ones); the run's deadline is the outer limit and is reported when it acts
+            snap_deadline = None if deadline is None else deadline - rest_s - CLEANUP_RESERVE_S - boolean_s
             before = self._values(self._stack[-1])["iou"]
+            sst: dict = {}
             snapped = snap_program(prog, self.executor, self.target, hints=self.mesh_hints,
-                                   preferred=opts.get("preferred"), deadline=snap_deadline)
+                                   preferred=opts.get("preferred"), deadline=snap_deadline,
+                                   max_tries=opts.get("snap_max_tries", SNAP_MAX_TRIES), stats=sst)
+            fi["snap"] = {"tries": sst.get("tries", 0), "by": sst.get("by")}
             # the voxel guard cannot see sub-voxel moves: when the mesh is known, the exact judge
             # checks the result, and the snap is redone under the exact guard if it lost more
             # than its budget or took a converged program below SUCCESS_IOU (rounding is cosmetic:
@@ -1316,18 +1365,24 @@ class MeshToCadEnv:
                     budget = min(0.002, e_raw - SUCCESS_IOU) if e_raw >= SUCCESS_IOU else 0.002
                     if e_snap >= e_raw - budget:
                         fi["snap_guard"] = "voxel (exact check passed)"
-                    elif time.perf_counter() >= snap_deadline:  # no time to redo: rounding is cosmetic
-                        snapped = prog
+                    elif snap_deadline is not None and time.perf_counter() >= snap_deadline:  # outer limit
+                        snapped = prog  # no time to redo: rounding is cosmetic
                         fi["snap_guard"] = "exact (reverted: no time to redo)"
+                        fi["snap"]["by"] = "clock"
                         self._log("info", f"voxel-guarded snap lost exact IoU {e_raw:.4f} -> {e_snap:.4f}; "
                                           f"kept the loop's values")
                     else:
                         # plain booleans with the cached target solid (memoised per program): an
                         # ExactJudge is built for many related calls and costs more than this redo
                         score = check
+                        est: dict = {}
                         redo = snap_program(prog, self.executor, self.target, budget=budget,
                                             hints=self.mesh_hints, preferred=opts.get("preferred"), score=score,
-                                            deadline=snap_deadline)
+                                            deadline=snap_deadline,
+                                            max_tries=opts.get("snap_max_exact", SNAP_MAX_EXACT), stats=est)
+                        fi["snap"]["exact_tries"] = est.get("tries", 0)
+                        if est.get("by") and fi["snap"]["by"] != "clock":
+                            fi["snap"]["by"] = est["by"]
                         e_redo = score(redo)
                         self._log("info", f"voxel-guarded snap lost exact IoU {e_raw:.4f} -> {e_snap:.4f}; "
                                           f"snapped again under the exact guard (budget {budget:.4f}): "
@@ -1336,6 +1391,8 @@ class MeshToCadEnv:
                         fi["snap_guard"] = "exact"
                 except Exception as e:  # the judge is optional
                     self._log("warning", f"exact snap check skipped ({type(e).__name__}: {e})")
+            if fi["snap"]["by"] == "clock":
+                fi["budget_cut"].append("snap")
             self._push(snapped)
             after = self._values(self._stack[-1])["iou"]
             pinned = " (values on mesh hints pinned to 0.01 mm)" if self.mesh_hints else ""
@@ -1353,6 +1410,42 @@ class MeshToCadEnv:
         if min_feature is None:
             min_feature = default_min_feature(bounds)
         fi["min_feature"] = float(min_feature)
+        # ---- faces onto mesh planes (M4 package W, contract K23). The module is optional: without
+        # ``track_a/face_land.py`` nothing happens here. The exact guard is inside ``land_faces``;
+        # an error is logged and the program is kept.
+        if opts.get("face_land", True) and raw and mesh is not None:
+            try:
+                from .face_land import land_faces
+            except ImportError:
+                land_faces = None
+            if land_faces is not None and left() <= rest_s + CLEANUP_RESERVE_S:  # outer limit (K18)
+                fi["budget_cut"].append("face_land")
+                self._log("info", "face landing skipped: the time budget is nearly used up")
+            elif land_faces is not None:
+                try:
+                    lkw: dict = {}
+                    if deadline is not None and _accepts(land_faces, "deadline"):
+                        lkw["deadline"] = deadline - rest_s - CLEANUP_RESERVE_S
+                    if _accepts(land_faces, "max_judgements"):  # counted allowance (K23, K21)
+                        lkw["max_judgements"] = int(opts.get("face_land_max_judgements", face_land_allowance(
+                            len(raw), len(mesh.faces))))
+                    tl = time.perf_counter()
+                    landed, llog = land_faces(raw, mesh, hints=self.mesh_hints, min_feature=float(min_feature),
+                                              **lkw)
+                    tm["face_land_ms"] = (time.perf_counter() - tl) * 1000.0
+                    landed = [a if isinstance(a, Action) else Action.from_dict(a) for a in landed]
+                    for a in landed:
+                        REGISTRY.validate(a)
+                    if landed != raw:
+                        self._push(landed)
+                        raw = landed
+                    fi["face_land"] = jsonable_tree(llog)
+                    if isinstance(llog, dict) and (llog.get("deadline") or "clock" in (
+                            llog.get("stopped"), llog.get("budget_by"), llog.get("by"))):
+                        fi["budget_cut"].append("face_land")  # the clock stopped it (reported, K18)
+                except Exception as e:  # the stage never loses the program
+                    fi["face_land_error"] = f"{type(e).__name__}: {e}"
+                    self._log("warning", f"face landing skipped ({type(e).__name__}: {e})")
         cleanup_ok = left() > rest_s
         if opts.get("cleanup") and raw and not cleanup_ok:
             fi["budget_cut"].append("cleanup")
@@ -1366,17 +1459,13 @@ class MeshToCadEnv:
                 fi["cleanup_note"] = "simplify module not available"
             if cleanup_program is not None:
                 try:
+                    # the clean-up stops on its own counted work (``max_evals``, M4); the run's
+                    # deadline is its outer limit (contract K18)
                     ckw: dict = {}
                     if deadline is not None:
-                        cdl = deadline - rest_s
-                        if _accepts(cleanup_program, "deadline"):  # contract K18 (package E)
-                            ckw["deadline"] = cdl
-                        elif _accepts(cleanup_program, "time_budget_ms"):
-                            from . import simplify as _simplify
-
-                            own = getattr(_simplify, "TIME_BUDGET_MS", None)
-                            rest = max(0.0, (cdl - time.perf_counter()) * 1000.0)
-                            ckw["time_budget_ms"] = rest if own is None else min(float(own), rest)
+                        ckw["deadline"] = deadline - rest_s
+                    if opts.get("cleanup_max_evals", "auto") != "auto" and _accepts(cleanup_program, "max_evals"):
+                        ckw["max_evals"] = opts["cleanup_max_evals"]
                     new, clog = cleanup_program(raw, mesh, min_feature=float(min_feature),
                                                 simplify_budget=float(opts.get("simplify_budget", 1e-3)),
                                                 hints=self.mesh_hints, preferred=opts.get("preferred"),
@@ -1387,6 +1476,8 @@ class MeshToCadEnv:
                     if new != raw:
                         self._push(new)
                     fi["cleanup"] = jsonable_tree(clog)
+                    if (clog or {}).get("deadline") or (clog or {}).get("by") == "clock":
+                        fi["budget_cut"].append("cleanup")  # the clock stopped it (reported, K18)
                     ia_ = (clog or {}).get("iou_after")
                     if ((clog or {}).get("guard") == "exact" and isinstance(ia_, (int, float)) and new != raw
                             and not (clog or {}).get("deadline")):

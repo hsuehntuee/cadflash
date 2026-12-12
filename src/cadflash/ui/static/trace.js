@@ -110,6 +110,11 @@ export function actionLabel(a) {
   }
   if (a.op === "hole") return `hole r=${f1(p.r)} on ${p.plane} ` + (typeof p.z0 === "number" ? `[${f1(p.z0)}..${f1(p.z1)}]` : "thru");
   if (a.op === "fillet") return `fillet step ${p.step} r=${f1(p.r)}`;
+  if (a.op === "revolve" && Array.isArray(p.profile)) {
+    const rs = p.profile.map((q) => q[0]), hs = p.profile.map((q) => q[1]);
+    return `${p.mode === "cut" ? "cut" : "add"} revolve ${p.profile.length}pts r<=${f1(Math.max(...rs))} about ${p.axis} ` +
+      `at (${f1(p.cx)}, ${f1(p.cy)}) [${f1(Math.min(...hs))}..${f1(Math.max(...hs))}]`;
+  }
   if (a.op === "circle") return `circle r=${f1(p.r)}`;
   if (a.op === "line") return `line ${f1(Math.hypot((p.x2 ?? 0) - (p.x1 ?? 0), (p.y2 ?? 0) - (p.y1 ?? 0)))} mm`;
   if (a.op === "arc") return `arc r=${f1(p.r)}`;
@@ -131,6 +136,11 @@ export function keyParams(a) {
     add("z", `${f1(p.z0)}..${f1(p.z1)}`);
   } else if (a.op === "hole") {
     add("plane", p.plane); add("r", p.r); add("c", `${f1(p.cx)},${f1(p.cy)}`);
+  } else if (a.op === "revolve") {
+    const pr = Array.isArray(p.profile) ? p.profile : [];
+    add("axis", p.axis); add("c", `${f1(p.cx)},${f1(p.cy)}`);
+    if (pr.length) add("r", Math.max(...pr.map((q) => q[0])));
+    add("pts", pr.length);
   } else if (a.op === "circle") {
     add("r", p.r); add("c", `${f1(p.cx)},${f1(p.cy)}`);
   } else if (a.op === "arc") {

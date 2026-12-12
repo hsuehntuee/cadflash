@@ -111,6 +111,22 @@ def _fibonacci_dirs(n: int) -> np.ndarray:
     return np.stack([r * np.cos(a), r * np.sin(a), z], axis=1)
 
 
+def _first_extremes(proj: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """``(proj.argmax(axis=0), proj.argmin(axis=0))``, the first row on ties, from the column
+    maxima and minima and one equality test per matrix (M4): numpy's argmax along the first axis
+    of a row-major matrix is several times slower than a reduction along it."""
+    out = []
+    for m in (proj.max(axis=0), proj.min(axis=0)):
+        if not np.all(np.isfinite(m)):  # NaN: argmax's own rule
+            return proj.argmax(axis=0), proj.argmin(axis=0)
+        rows, cols = np.nonzero(proj == m)  # row-major order: the first hit of a column is its first row
+        u, i = np.unique(cols, return_index=True)
+        first = np.empty(proj.shape[1], dtype=np.intp)
+        first[u] = rows[i]
+        out.append(first)
+    return out[0], out[1]
+
+
 def _extreme_points(v: np.ndarray, n_dirs: int = 512) -> np.ndarray:
     """The vertices that are extreme along any of ``n_dirs`` directions: a subset of the convex
     hull's vertices that carries its shape (for the box search below)."""
@@ -119,10 +135,10 @@ def _extreme_points(v: np.ndarray, n_dirs: int = 512) -> np.ndarray:
     idx = []
     for k in range(0, len(c), 65536):  # bounded memory: 65536 x 512 floats per block
         proj = c[k:k + 65536] @ d.T
-        idx.append(np.stack([proj.argmax(axis=0), proj.argmin(axis=0)]) + k)
+        idx.append(np.stack(_first_extremes(proj)) + k)
     cand = np.unique(np.concatenate([i.ravel() for i in idx]))
     proj = c[cand] @ d.T
-    keep = np.unique(np.concatenate([proj.argmax(axis=0), proj.argmin(axis=0)]))
+    keep = np.unique(np.concatenate(_first_extremes(proj)))
     return v[cand[keep]]
 
 

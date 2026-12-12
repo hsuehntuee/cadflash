@@ -78,6 +78,25 @@ module polygon_2d(points, corner_r = 0) {
 }
 """
 
+# written only into files of programs that have a revolve (M4, contract K22)
+_REVOLVE_HELPERS = """
+// Turn the closed (r, h) polygon a full turn about the axis through (cx, cy): r is the distance from
+// the axis, h the position along it. (cx, cy) are (x, y) for Z, (x, z) for Y and (y, z) for X.
+module revolve_on_Z(cx, cy) {
+    translate([cx, cy, 0]) rotate_extrude() children();
+}
+module revolve_on_Y(cx, cy) {
+    multmatrix([[1, 0, 0, cx], [0, 0, 1, 0], [0, -1, 0, cy], [0, 0, 0, 1]]) rotate_extrude() children();
+}
+module revolve_on_X(cx, cy) {
+    multmatrix([[0, 0, 1, 0], [1, 0, 0, cx], [0, 1, 0, cy], [0, 0, 0, 1]]) rotate_extrude() children();
+}
+// The profile in the local (x, y) = (r, h) of rotate_extrude.
+module revolve_2d(profile) {
+    polygon(profile);
+}
+"""
+
 
 def _inner_area_ok(points, r: float) -> bool:
     """Whether corner_r = r rounds the polygon (else cadflash keeps it sharp)."""
@@ -120,7 +139,30 @@ def program_to_openscad(program: list[Action], version: str = "", fn: int = 96, 
             continue
         name = names[i]
         p = e.params
-        plane = p["plane"]
+        plane = p.get("plane")
+        if a.op == "revolve":
+            mode = p["mode"]
+            params.append(f"// {name}: {mode} revolve about {p['axis']} (program step {i})")
+            params.append(f"{name}_cx = {px.expr(i, ('cx',), p['cx'])};")
+            params.append(f"{name}_cy = {px.expr(i, ('cy',), p['cy'])};")
+            prof_txt = ", ".join(f"[{px.expr(i, ('profile', j, 0), r)}, {px.expr(i, ('profile', j, 1), h)}]"
+                                 for j, (r, h) in enumerate(p["profile"]))
+            params.append(f"{name}_profile = [{prof_txt}];  // (r, h): radius from the axis, position along it")
+            op = "union" if mode == "add" else "difference"
+            feats.append(f"// feature {name} (program step {i}): {mode} revolve about {p['axis']}")
+            feats.append(f"module feature_{name}() {{")
+            feats.append(f"    revolve_on_{p['axis']}({name}_cx, {name}_cy) revolve_2d({name}_profile);")
+            feats.append("}")
+            feats.append("")
+            cur = f"upto_{i}"
+            if prev is None:
+                body = (f"feature_{name}();" if op == "union"
+                        else f"/* nothing to cut yet: feature_{name} has no effect */")
+            else:
+                body = f"{op}() {{ {prev}(); feature_{name}(); }}"
+            chain.append(f"module {cur}() {{ {body} }}  // step {i}: {op} {name}")
+            prev = cur
+            continue
         if a.op == "extrude":
             prof = p["profile"]
             t = prof["type"]
@@ -192,7 +234,7 @@ def program_to_openscad(program: list[Action], version: str = "", fn: int = 96, 
               f"$fn = {int(fn)};",
               f"THRU = {_num(_thru(program, factor=8.0 if px else 2.0))};  // half-length used for through-all holes"]
     lines += params
-    lines.append(_HELPERS)
+    lines.append(_HELPERS + (_REVOLVE_HELPERS if any(a.op == "revolve" for a in program) else ""))
     lines.append("// ---------------------------------------------------------------- features")
     lines += feats
     lines.append("// ---------------------------------------------------------------- program order")

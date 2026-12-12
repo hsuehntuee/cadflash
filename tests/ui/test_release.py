@@ -50,7 +50,7 @@ def test_bounds_ruff_rules_and_version():
     tomllib = pytest.importorskip("tomllib")
     data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
     proj = data["project"]
-    assert proj["version"] == "0.3.0.dev0"
+    assert proj["version"] == "0.3.0a1"
     import cadflash
 
     assert cadflash.__version__ == proj["version"]

@@ -24,7 +24,50 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "tests" / "ui"))
 
-from record_hero import BROWSER_ARGS, start_server  # noqa: E402
+BROWSER_ARGS = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+
+
+def free_port() -> int:
+    import socket
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def start_server(trace: Path, out_dir: Path):
+    """The viewer server on a free local port, in a thread of this process."""
+    import threading
+    import time
+
+    import uvicorn
+
+    from cadflash.ui.server import create_app
+
+    port = free_port()
+    srv = uvicorn.Server(uvicorn.Config(create_app(trace, out_dir=out_dir), host="127.0.0.1", port=port,
+                                        log_level="warning"))
+    th = threading.Thread(target=srv.run, daemon=True)
+    th.start()
+    t = time.time()
+    while not srv.started:
+        if time.time() - t > 20:
+            raise RuntimeError("viewer server did not start")
+        time.sleep(0.02)
+    return srv, th, f"http://127.0.0.1:{port}/"
+
+
+def launch(pw):
+    """Headless Chrome (Edge as a fallback) from the browsers already installed."""
+    errors = []
+    for channel in ("chrome", "msedge"):
+        try:
+            return pw.chromium.launch(channel=channel, headless=True, args=BROWSER_ARGS)
+        except Exception as e:
+            errors.append(f"{channel}: {e}")
+    raise SystemExit("cannot launch Chrome or Edge:\n" + "\n".join(errors))
 
 
 def main(argv=None) -> int:
@@ -109,8 +152,6 @@ def _server_process(trace: Path, work: Path):
     import subprocess
     import urllib.request
 
-    from record_hero import free_port
-
     port = free_port()
     env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
     proc = subprocess.Popen([sys.executable, "-m", "cadflash", "ui", str(trace), "--port", str(port), "--no-browser",
@@ -133,8 +174,6 @@ def _server_process(trace: Path, work: Path):
 def measure_edit(n: int, param: str, work: Path, separate: bool = True) -> dict:
     from playwright.sync_api import sync_playwright
     from paramparts import flange_program, flange_table, write_flange_run
-
-    from record_hero import launch
 
     trace = write_flange_run(work / "run", summary=None)
     table = {p["name"]: p for p in flange_table()["params"]}[param]

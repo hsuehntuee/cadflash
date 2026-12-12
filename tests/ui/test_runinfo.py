@@ -153,6 +153,7 @@ out.one = m.bodiesInfo({ n: 1, converted: 1, mode: "whole", dropped_small: 0 });
 out.status = ["partial", "converged", "weird"].map(m.statusClass);
 out.kinds = m.KIND_ORDER;
 out.roles = m.KIND_ORDER.map((k) => m.REGION_KINDS[k].role);
+out.skin = m.residualRegions({ regions: [{ kind: "offset_skin", sign: "missing", volume_mm3: 1.5 }] });
 console.log(JSON.stringify(out));
 """
 
@@ -181,6 +182,12 @@ def test_runinfo_regions_keep_order_and_map_unknown_kinds(runinfo):
     assert runinfo["totals"][0] == "prismatic"  # largest share first
     assert len(set(runinfo["roles"])) == 7  # one colour per kind
     assert runinfo["kinds"] == ["prismatic", "cone", "curved", "small_features", "thin_wall", "extra_body", "unknown"]
+
+
+def test_runinfo_shows_offset_skin_as_small_features(runinfo):
+    # K15: a consumer that does not know the M4 kind shows it as its legacy kind
+    (r,) = runinfo["skin"]
+    assert r["kind"] == "small_features" and r["given"] == "offset_skin" and r["volume"] == 1.5
 
 
 def test_runinfo_bodies_budget_and_status(runinfo):

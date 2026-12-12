@@ -11,6 +11,9 @@ which casts its rays through the same offset points (``voxelize._NUDGE3``), and 
 program scores worse than a wrong one. With the same sample points on both sides, an exact
 program reproduces the voxelised mesh voxel for voxel (up to tessellation), and every boundary
 case is decided half-open in the +x, +y, +z direction.
+
+A revolve (M4, contract K22) uses the same sample points: a sample is inside when its distance to
+the axis and its coordinate along the axis lie in the (r, h) profile (``profiles.inside_revolve``).
 """
 from __future__ import annotations
 
@@ -22,8 +25,8 @@ from collections import OrderedDict, defaultdict
 import numpy as np
 
 from ..core.dsl import Action
-from .ops import PLANE_AXES
-from .profiles import inside, profile_bounds
+from .ops import PLANE_AXES, REVOLVE_PLANE
+from .profiles import inside, inside_revolve, profile_bounds, revolve_extent
 
 __all__ = ["VoxelExecutor", "resolve_fillets", "grid_frame", "SAMPLE_OFFSET"]
 
@@ -94,11 +97,50 @@ class VoxelExecutor:
         i1 = min(n - 1, math.floor(b + 1e-9))
         return i0, i1
 
+    def _revolve_region(self, action: Action, window=None):
+        """``(slices, mask)`` of a revolve (contract K22) in grid indices, or inside ``window``
+        (three ``(start, stop)`` index pairs) with slices relative to the window; ``None`` when
+        it covers no sample point."""
+        p = action.params
+        ua, va, na = PLANE_AXES[REVOLVE_PLANE[p["axis"]]]
+        cx, cy = float(p["cx"]), float(p["cy"])
+        rmax, hmin, hmax = revolve_extent(p["profile"])
+        i0, i1 = self._irange(ua, cx - rmax, cx + rmax)
+        j0, j1 = self._irange(va, cy - rmax, cy + rmax)
+        k0, k1 = self._irange(na, hmin, hmax)
+        off = [0, 0, 0]
+        if window is not None:
+            w = window
+            i0, i1 = max(i0, w[ua][0]), min(i1, w[ua][1] - 1)
+            j0, j1 = max(j0, w[va][0]), min(j1, w[va][1] - 1)
+            k0, k1 = max(k0, w[na][0]), min(k1, w[na][1] - 1)
+            off = [w[0][0], w[1][0], w[2][0]]
+        if i1 < i0 or j1 < j0 or k1 < k0:
+            return None
+        du = self.centres[ua][i0:i1 + 1, None] - cx
+        dv = self.centres[va][None, j0:j1 + 1] - cy
+        rad = np.sqrt(du * du + dv * dv)
+        near = rad <= rmax
+        if not near.any():
+            return None
+        hs = self.centres[na][k0:k1 + 1]
+        sub = np.zeros((i1 - i0 + 1, j1 - j0 + 1, k1 - k0 + 1), dtype=bool)
+        sub[near] = inside_revolve(rad[near][:, None], hs[None, :], p["profile"])
+        if not sub.any():
+            return None
+        sl = [None, None, None]
+        sl[ua] = slice(i0 - off[ua], i1 + 1 - off[ua])
+        sl[va] = slice(j0 - off[va], j1 + 1 - off[va])
+        sl[na] = slice(k0 - off[na], k1 + 1 - off[na])
+        return tuple(sl), np.transpose(sub, np.argsort((ua, va, na)))
+
     def region(self, action: Action):
-        """Solid of an extrude/hole action, restricted to its bounding box.
+        """Solid of an extrude/hole/revolve action, restricted to its bounding box.
 
         Returns ``(slices, mask)`` where ``grid[slices]`` has the shape of ``mask``,
         or ``None`` when the solid covers no voxel centre."""
+        if action.op == "revolve":
+            return self._revolve_region(action)
         p = action.params
         ua, va, na = PLANE_AXES[p["plane"]]
         if action.op == "extrude":
@@ -130,11 +172,11 @@ class VoxelExecutor:
         program context; use :meth:`execute` for them."""
         t = time.perf_counter()
         out = np.array(grid, dtype=bool, copy=True)
-        if action.op in ("extrude", "hole"):
+        if action.op in ("extrude", "hole", "revolve"):
             reg = self.region(action)
             if reg is not None:
                 sl, sub = reg
-                if action.op == "extrude" and action.params["mode"] == "add":
+                if action.op in ("extrude", "revolve") and action.params["mode"] == "add":
                     out[sl] |= sub
                 else:
                     out[sl] &= ~sub
@@ -178,6 +220,14 @@ class VoxelExecutor:
         w = [(int(sl.start), int(sl.stop)) for sl in window]
         out = np.zeros(tuple(b - a for a, b in w), dtype=bool)
         for a in eff:
+            if a is not None and a.op == "revolve":
+                reg = self._revolve_region(a, w)
+                if reg is not None:
+                    if a.params["mode"] == "add":
+                        out[reg[0]] |= reg[1]
+                    else:
+                        out[reg[0]] &= ~reg[1]
+                continue
             if a is None or a.op not in ("extrude", "hole"):
                 continue
             p = a.params

@@ -59,7 +59,7 @@ def exact_iou(program, mesh) -> float:
 def test_dirty_plate_reduced_to_ideal():
     target = mk.program_to_trimesh(IDEAL)
     before = exact_iou(DIRTY, target)
-    out, log = cleanup_program(DIRTY, target, time_budget_ms=None)
+    out, log = cleanup_program(DIRTY, target, max_evals=None)
     assert LOG_KEYS <= set(log)
     assert log["guard"] == "exact"
     assert program_valid(out) is None
@@ -83,7 +83,7 @@ def test_dirty_plate_reduced_to_ideal():
 def test_lossless_stages_only_with_min_feature_zero():
     target = mk.program_to_trimesh(IDEAL)
     before = exact_iou(DIRTY, target)
-    out, log = cleanup_program(DIRTY, target, min_feature=0, time_budget_ms=None)
+    out, log = cleanup_program(DIRTY, target, min_feature=0, max_evals=None)
     assert log["removed_small"] == []
     assert len(out) == len(IDEAL) + 1  # the sliver stays
     assert exact_iou(out, target) >= before - LOSSLESS_TOL
@@ -92,7 +92,7 @@ def test_lossless_stages_only_with_min_feature_zero():
 def test_never_lowers_iou_more_than_the_guard_allows():
     # an operation that matters is never removed: the result keeps the accuracy
     target = mk.program_to_trimesh(IDEAL)
-    out, log = cleanup_program(IDEAL, target, time_budget_ms=None)
+    out, log = cleanup_program(IDEAL, target, max_evals=None)
     assert [a.to_dict() for a in out] == [a.to_dict() for a in IDEAL]
     assert log["changes"] == [] and log["removed_small"] == []
 
@@ -100,7 +100,7 @@ def test_never_lowers_iou_more_than_the_guard_allows():
 def test_input_as_dicts_and_stop_removed():
     target = mk.program_to_trimesh(IDEAL)
     prog = [a.to_dict() for a in IDEAL] + [{"op": "stop", "params": {}}]
-    out, log = cleanup_program(prog, target, time_budget_ms=None)
+    out, log = cleanup_program(prog, target, max_evals=None)
     assert all(isinstance(a, Action) for a in out)
     assert [a.op for a in out] == ["extrude", "hole", "hole"]
 
@@ -109,7 +109,7 @@ def test_fillet_steps_follow_their_extrude():
     plate = ext("XY", rect(0, 0, 40, 30), 0.0, 6.0)
     prog = [hole(0, 0, 2), plate, hole(10, 5, 3), Action("fillet", {"step": 1, "r": 4.0})]
     target = mk.program_to_trimesh(prog)
-    out, log = cleanup_program(prog, target, time_budget_ms=None)
+    out, log = cleanup_program(prog, target, max_evals=None)
     assert program_valid(out) is None
     fil = [a for a in out if a.op == "fillet"]
     assert len(fil) == 1
@@ -122,7 +122,7 @@ def test_fillet_steps_follow_their_extrude():
 def test_order_moves_additions_before_cuts():
     prog = [ext("XY", rect(0, 0, 40, 30), 0.0, 6.0), hole(-10, 0, 2), ext("XY", rect(10, 0, 8, 8), 6.0, 12.0)]
     target = mk.program_to_trimesh(prog)
-    out, log = cleanup_program(prog, target, time_budget_ms=None)
+    out, log = cleanup_program(prog, target, max_evals=None)
     assert [a.op for a in out] == ["extrude", "extrude", "hole"]
     assert exact_iou(out, target) == pytest.approx(exact_iou(prog, target), abs=1e-9)
 
@@ -131,20 +131,20 @@ def test_tidy_numbers_and_preferred():
     truth = [ext("XY", rect(0, 0, 40, 30), 0.0, 6.0), hole(5, 5, 2.49)]
     target = mk.program_to_trimesh(truth)
     prog = [ext("XY", rect(0.01, 0, 40.01, 30), 0.0, 6.0), hole(5, 5, 2.5)]
-    out, log = cleanup_program(prog, target, preferred={"diameter": [4.98]}, time_budget_ms=None)
+    out, log = cleanup_program(prog, target, preferred={"diameter": [4.98]}, max_evals=None)
     assert out[0].params["profile"]["cx"] == 0.0
     assert out[0].params["profile"]["w"] == 40.0
     assert out[1].params["r"] == pytest.approx(2.49)  # 4.98 is a preferred diameter
     assert exact_iou(out, target) > exact_iou(prog, target)
     # without the preference 2.5 is already a round value and stays
-    out, _ = cleanup_program(prog, target, time_budget_ms=None)
+    out, _ = cleanup_program(prog, target, max_evals=None)
     assert out[1].params["r"] == 2.5
 
 
 def test_tidy_never_trades_accuracy():
     prog = [ext("XY", rect(0.01, 0, 40.01, 30), 0.0, 6.0)]
     target = mk.program_to_trimesh(prog)
-    out, log = cleanup_program(prog, target, time_budget_ms=None)
+    out, log = cleanup_program(prog, target, max_evals=None)
     assert exact_iou(out, target) >= 1.0 - LOSSLESS_TOL
 
 
@@ -155,7 +155,7 @@ def test_open_target_uses_voxel_guard():
     open_mesh = trimesh.Trimesh(vertices=closed.vertices, faces=closed.faces[10:], process=False)
     assert mk.mesh_to_manifold(open_mesh) is None
     grid, origin, pitch = voxelize_mesh(closed, res=64)
-    out, log = cleanup_program(DIRTY, open_mesh, voxel_ctx=(grid, origin, pitch), time_budget_ms=None)
+    out, log = cleanup_program(DIRTY, open_mesh, voxel_ctx=(grid, origin, pitch), max_evals=None)
     assert log["guard"] == "voxel"
     assert program_valid(out) is None
     assert len(out) <= len(DIRTY)
@@ -188,7 +188,7 @@ def test_stage_failure_is_skipped_and_logged(monkeypatch):
     funcs = tuple((n, boom if n == "unify" else f) for n, f in simplify._STAGE_FUNCS)
     monkeypatch.setattr(simplify, "_STAGE_FUNCS", funcs)
     target = mk.program_to_trimesh(IDEAL)
-    out, log = cleanup_program(DIRTY, target, time_budget_ms=None)
+    out, log = cleanup_program(DIRTY, target, max_evals=None)
     assert program_valid(out) is None
     assert any(c["stage"] == "unify" and "skipped" in c["note"] for c in log["changes"])
 
@@ -236,7 +236,7 @@ def test_generated_families_guard(family, tmp_path):
         smp = make_mesh_sample(seed, family, "clean")
         program, target = _run_pipeline(smp.mesh, tmp_path / f"{family}-{seed}")
         assert program, f"{family}-{seed}: the pipeline returned no program"
-        out, log = cleanup_program(program, target, simplify_budget=budget, time_budget_ms=None)
+        out, log = cleanup_program(program, target, simplify_budget=budget, max_evals=None)
         assert program_valid(out) is None
         assert len(out) <= len(program)
         before, after = exact_iou(program, target), exact_iou(out, target)
@@ -270,7 +270,7 @@ def test_cross_drilled_block_probe(tmp_path):
         pytest.skip("cross_drilled_block is not in bench_ood.py")
     mesh = mk.manifold_to_trimesh(build())
     program, target = _run_pipeline(mesh, tmp_path / "xdrill")
-    out, log = cleanup_program(program, target, time_budget_ms=None)
+    out, log = cleanup_program(program, target, max_evals=None)
     assert program_valid(out) is None
     assert len(out) <= 5, [a.to_dict() for a in out]
     assert exact_iou(out, target) >= 0.995
@@ -306,7 +306,7 @@ def test_unify_never_makes_a_sliver():
     mf = 0.75
     d_in = simplify._proxy_dirt(simplify._to_items(prog), mf)
     assert d_in == 2  # the cut's faces are near the plate's and the block's face at x = 20
-    out, log = cleanup_program(prog, target, min_feature=mf, stages=("unify",), time_budget_ms=None)
+    out, log = cleanup_program(prog, target, min_feature=mf, stages=("unify",), max_evals=None)
     assert simplify._proxy_dirt(simplify._to_items(out), mf) <= d_in
     cut = [a for a in out if a.op == "extrude" and a.params["mode"] == "cut"]
     assert cut and cut[0].params["profile"]["w"] >= mf
