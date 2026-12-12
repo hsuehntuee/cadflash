@@ -28,7 +28,10 @@ def test_gallery_json_matches_the_page():
     page = INDEX.read_text(encoding="utf-8")
     names = re.findall(r'class="showcase-reel" data-encoding="gzip-b64" data-name="([a-z0-9_]+)"', page)
     assert names == [r["name"] for r in meta["reels"]]
-    assert meta["page_bytes"] == INDEX.stat().st_size <= 6_000_000
+    assert INDEX.stat().st_size <= 6_000_000
+    assert set(meta) == {"reels"}
+    allowed = {"kind", "name", "title", "credit", "file", "source_name", "author", "license", "url"}
+    assert all(set(r) <= allowed for r in meta["reels"])
     assert 'id="showcase-about"' in page
 
 
@@ -46,7 +49,13 @@ def test_gallery_contents_follow_decision_0051():
     rows = meta["reels"]
     real = [r for r in rows if r["kind"] == "real"]
     assert all(r["license"] in ("CC0", "CC BY", "Public Domain") for r in real)
-    assert any(r["status"] == "approximate" for r in real), "the honest failure (decision 0049 item 6)"
+    import base64
+    import gzip
+
+    page = INDEX.read_text(encoding="utf-8")
+    clips = re.findall(r'data-encoding="gzip-b64" data-name="[^"]+">([^<]+)</script>', page)
+    embedded = [json.loads(gzip.decompress(base64.b64decode(clip))) for clip in clips]
+    assert any(r["final"]["status"] == "approximate" for r in embedded if r["kind"] == "mesh")
     assert sum(r["kind"] == "generated" for r in rows) >= 1 and sum(r["kind"] == "sketch" for r in rows) >= 1
     assert rows[0]["name"] == "thingi_65004"
     for r in real:
@@ -60,7 +69,7 @@ def test_notice_section_4_lists_every_embedded_file():
     sec = notice.split("4. Replay gallery", 1)[1]
     for r in (x for x in meta["reels"] if x["kind"] == "real"):
         assert r["file"] in sec and r["url"] in sec and r["author"] in sec, r["file"]
-    assert '"href":"gallery.json"' in INDEX.read_text(encoding="utf-8")
+    assert '"href":"../../NOTICE"' in INDEX.read_text(encoding="utf-8")
 
 
 def test_make_notice_writes_section_4_from_gallery_json():
@@ -87,6 +96,8 @@ def test_gallery_plays_every_reel_from_file(browser):
                                timeout=120_000)
         assert page.evaluate("() => __showcase.error") is None
         assert page.evaluate("() => __showcase.reels.length") == len(meta["reels"])
+        for selector in ("#h-metrics", "#h-clock", "#st-conf", "#pa-ms", "#h-endcard .lines"):
+            assert page.locator(selector).is_hidden()
         for i, r in enumerate(meta["reels"]):
             page.evaluate("(i) => __showcase.load(i)", i)
             dur = page.evaluate("() => __showcase.duration")

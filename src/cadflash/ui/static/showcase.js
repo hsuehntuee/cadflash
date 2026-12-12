@@ -636,7 +636,9 @@ function showAbout(on) {
     const c = d.querySelector(".content");
     c.replaceChildren();
     if (a.heading) { const h = document.createElement("h2"); h.textContent = a.heading; c.appendChild(h); }
-    for (const l of [...(a.lines || []), MARGIN_NOTE]) { const p = document.createElement("p"); p.textContent = l; c.appendChild(p); }
+    const lines = [...(a.lines || [])];
+    if (!document.body.hasAttribute("data-public-demo")) lines.push(MARGIN_NOTE);
+    for (const l of lines) { const p = document.createElement("p"); p.textContent = l; c.appendChild(p); }
     for (const l of a.links || []) {
       const p = document.createElement("p"), x = document.createElement("a");
       x.textContent = l.text; x.href = l.href; x.rel = "noopener"; x.target = "_blank";

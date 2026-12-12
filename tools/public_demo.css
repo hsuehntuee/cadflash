@@ -1,0 +1,5 @@
+/* Public recordings and the replay gallery focus on the part and the edit. */
+#h-metrics, #h-counters, #h-note, #h-clock, #h-chips, #st-cands,
+#h-step .row:last-child, #pa-ms, #h-endcard .lines {
+  display: none !important;
+}

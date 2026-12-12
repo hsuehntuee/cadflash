@@ -11,7 +11,7 @@ builds the reel, starts the local server on a free port with that reel served at
 factor of 1.5, seeks frame by frame at 25 frames per second (``await __showcase.seek(k / 25)``),
 writes PNG frames, encodes MP4, WebM and GIF with the ffmpeg of ``imageio-ffmpeg``, writes the
 poster, runs the frame check (``tools/check_frames.py``), writes ``docs/media/hero.*`` and
-``docs/media/hero.json`` and prints the stills a person must look at.
+the local (git-ignored) ``docs/media/hero.json`` and prints the stills a person must look at.
 
 ``sketch``: runs ``cadflash demo b`` with the given seed, family and level into
 ``cadflash_out/demo/sketch``, builds the reel, writes a self-contained showcase page and records
@@ -78,8 +78,16 @@ GIF_TARGET = {"hero.gif": 6_000_000}
 # (measured minimum 0.047 at 480 px); in the hero's edit only the knob and one feature move outside the
 # holds (measured 0.044 to 0.15)
 THRESHOLDS = {"sketch": {"motion_mad": 0.03}, "mesh": {"motion_mad": 0.03}}
-# where the text of the design is (1280 x 720 px): the metric strip and the bottom line
-TEXT_REGIONS = {"metric_strip": [640, 6, 1276, 50], "bottom_line": [900, 682, 1276, 712]}
+SKETCH_PROGRESS = """
+#sc-timeline .head {
+    width: calc(18 * var(--u));
+    height: calc(18 * var(--u));
+    margin: calc(-9 * var(--u)) 0 0 calc(-9 * var(--u));
+    box-shadow: 0 0 0 calc(2 * var(--u)) #111723;
+}
+"""
+# Text that remains visible in the public recording.
+TEXT_REGIONS = {"brand": [12, 4, 120, 34], "credit": [16, 34, 310, 54]}
 # the two CC0 files copied into tests/data/real (NOTICE section 2), for runs without the manifest
 KNOWN_CREDITS = {
     "thingi_65004": {"title": "Arduino case", "credit": '"Arduino Cases" by variador, CC0', "license": "CC0",
@@ -274,6 +282,10 @@ def capture(url: str, frames_dir: Path, *, want_live: bool, max_seconds: float |
             page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
             page.on("pageerror", lambda e: errors.append(str(e)))
             page.goto(url)
+            page.add_style_tag(path=str(ROOT / "tools" / "public_demo.css"))
+            if not want_live:
+                # Keep progress visible at GIF scale while a thin sketch arc finishes.
+                page.add_style_tag(content=SKETCH_PROGRESS)
             page.wait_for_function("() => window.__showcase && (window.__showcase.ready || window.__showcase.error)",
                                    timeout=120_000)
             info = page.evaluate("() => ({ready: __showcase.ready, error: __showcase.error, live: __showcase.live, "

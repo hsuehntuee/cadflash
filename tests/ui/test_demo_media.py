@@ -1,5 +1,4 @@
-"""Demo media (plan-demo section 7, decisions 0049, 0050, 0052): the frame check, the recorder's
-helpers, docs/media/hero.json against the files and the README caption."""
+"""Check public demo files and the recorder’s local diagnostics."""
 from __future__ import annotations
 
 import json
@@ -158,34 +157,34 @@ def test_hero_json_has_the_provenance_of_decision_0049():
     assert h["frame_check"]["ok"] is True
     assert all(s["clock_first"] for s in h["clip"]["segments"] if s["id"] == "build")
     assert not DRIVE_PATH.search(HERO_JSON.read_text(encoding="utf-8"))
+    for entry in ("hero", "sketch"):
+        for name, m in data.get(entry, {}).get("media", {}).items():
+            assert (MEDIA / name).stat().st_size == m["bytes"], name
     if "sketch" in data:
         assert data["sketch"]["frame_check"]["ok"] is True
 
 
-def test_media_files_match_hero_json_and_budgets():
+def test_public_media_files_and_budgets():
     pytest.importorskip("PIL")
-    data = _hero()
     budgets = {"hero.gif": 8_000_000, "hero.mp4": 6_000_000, "hero.webm": 5_000_000, "hero.png": 600_000,
                "sketch.gif": 2_500_000, "sketch.mp4": 2_000_000}
-    for entry in ("hero", "sketch"):
-        for name, m in (data.get(entry) or {}).get("media", {}).items():
-            p = MEDIA / name
-            assert p.is_file(), name
-            assert p.stat().st_size == m["bytes"], name
-            assert m["bytes"] <= budgets[name], name
+    for name, limit in budgets.items():
+        assert 0 < (MEDIA / name).stat().st_size <= limit, name
     info = cf.media_info(MEDIA / "hero.gif")
-    assert info["width"] == data["hero"]["media"]["hero.gif"]["width"]
+    assert info["width"] > 0 and info["width"] * 9 == info["height"] * 16
     assert 14.0 <= info["seconds"] <= 18.0
     png = cf.media_info(MEDIA / "hero.png")
     assert (png["width"], png["height"]) == (1920, 1080)
 
 
 def test_readme_demos_and_quickstart():
+    import record_demo as rd
+
     text = README.read_text(encoding="utf-8")
     top = text.split("\n## ", 1)[0]
     assert "# cadflash" in top
     assert "docs/media/hero.gif" in top and "docs/media/hero.mp4" in top
-    assert _hero()["hero"]["input"]["credit"] in top
+    assert rd.credit_for("thingi_65004")["credit"] in top
     for link in ("docs/media/sketch.gif", "docs/media/sketch.mp4", "docs/gallery/index.html", "LICENSE", "NOTICE"):
         assert f"({link})" in text and (ROOT / link).is_file()
     for cmd in ("ui", "convert", "edit", "sketch2dxf", "demo a", "demo b", "share"):

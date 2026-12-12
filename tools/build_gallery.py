@@ -7,8 +7,8 @@ committed), builds one reel per run, and writes:
 
 - ``docs/gallery/index.html``: the showcase page with every reel embedded and a part picker;
   opens from ``file://``, references nothing outside itself;
-- ``docs/gallery/gallery.json``: inputs, commands, numbers and sizes per reel, so the page can be
-  rebuilt and checked.
+- ``docs/gallery/gallery.json``: titles and attribution for the gallery.
+- ``cadflash_out/gallery/run-details.json``: measurements kept locally.
 
 Real files are read in place from the benchmark folder (``CADFLASH_REAL_STL`` or
 ``../cadflash-data/real_stl``, with its ``MANIFEST.csv``). Only CC0, public-domain and CC BY files
@@ -93,10 +93,36 @@ def real_entry(stem: str, row: dict, title: str | None) -> dict:
             "credit": f'"{row["name"]}" by {row["author"]}, {lic}'}
 
 
+def publish_gallery(reels, rows, folder: Path, *, hosted=False) -> int:
+    """Keep the offline gallery self-contained and publish only the credits alongside it."""
+    from cadflash.ui.showcase import build_showcase_html
+
+    repo = "https://github.com/hsuehntuee/cadflash"
+    about = {
+        "heading": "cadflash demos",
+        "lines": ["Drag to orbit. Scrub the timeline to inspect a step.",
+                  "Run cadflash ui locally to edit your own parts."],
+        "links": [{"text": "Model credits", "href": repo + "/blob/main/NOTICE" if hosted else "../../NOTICE"},
+                  {"text": "Install cadflash", "href": repo + "#install" if hosted else "../../README.md#install"}],
+    }
+    page = build_showcase_html(reels, title="cadflash gallery", about=about)
+    css = Path(__file__).with_name("public_demo.css").read_text(encoding="utf-8")
+    page = page.replace("</head>", f"<style>{css}</style>\n</head>", 1)
+    page = page.replace("<body>", "<body data-public-demo>", 1)
+    folder.mkdir(parents=True, exist_ok=True)
+    data = page.encode("utf-8")
+    (folder / "index.html").write_bytes(data)
+    if not hosted:
+        fields = ("kind", "name", "title", "file", "source_name", "author", "license", "url", "credit")
+        credits = [{k: row[k] for k in fields if k in row} for row in rows]
+        (folder / "gallery.json").write_text(json.dumps({"reels": credits}, indent=1, ensure_ascii=False) + "\n",
+                                             encoding="utf-8", newline="\n")
+    return len(data)
+
+
 def build(reuse: bool) -> dict:
     from cadflash import __version__
     from cadflash.ui.reel import build_reel, embedded_size, read_reel, validate_reel
-    from cadflash.ui.showcase import write_showcase_html
     from record_demo import cpu_name, git_commit
 
     man, data_dir = manifest()
@@ -190,25 +216,7 @@ def build(reuse: bool) -> dict:
 
     date = _dt.date.today().isoformat()
     machine = f"{cpu_name()}, {platform.system()} {platform.release()}"
-    about = {
-        "heading": "cadflash demos",
-        "lines": [
-            "Drag to orbit. Scrub the timeline to inspect a step.",
-            "Run cadflash ui locally to edit your own parts."
-        ],
-        "links": [
-            {
-                "text": "Run details and credits",
-                "href": "gallery.json"
-            },
-            {
-                "text": "Install cadflash",
-                "href": "../../README.md#install"
-            }
-        ]
-    }
-    OUT.mkdir(parents=True, exist_ok=True)
-    size = write_showcase_html(reels, OUT / "index.html", title="cadflash gallery", about=about)
+    size = publish_gallery(reels, rows, OUT)
     log(f"index.html: {size:,} bytes, {len(reels)} reels")
     if size > BUDGET:
         raise SystemExit(f"docs/gallery/index.html is {size:,} bytes, over the {BUDGET:,} byte budget")
@@ -216,8 +224,7 @@ def build(reuse: bool) -> dict:
                      "tools/build_gallery.py; the run folders under cadflash_out/gallery/ are not committed.",
             "cadflash": __version__, "commit": git_commit(), "date": date, "machine": machine,
             "page_bytes": size, "reels": rows}
-    (OUT / "gallery.json").write_text(json.dumps(meta, indent=1, ensure_ascii=False) + "\n", encoding="utf-8",
-                                      newline="\n")
+    (WORK / "run-details.json").write_text(json.dumps(meta, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     return meta
 
 

@@ -12,3 +12,4 @@ build/
 /SPEC.md
 /docs/**/*.md
 /examples/README.md
+/docs/media/hero.json
