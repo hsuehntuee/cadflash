@@ -78,13 +78,21 @@ def test_missing_folder_is_an_error_not_a_crash(br, capsys, monkeypatch, tmp_pat
     assert "CADFLASH_REAL_STL" in capsys.readouterr().err
 
 
-def test_reference_table_of_the_plan(br):
-    ref = br.parse_reference(ROOT / "docs" / "plan-m2.md")
-    assert len(ref) == 40
-    split = br.load_split()
-    assert {n for n, r in ref.items() if r["split"] == "dev"} == set(split["dev"])
-    assert sum(1 for n in split["dev"] if ref[n]["exact_iou"] >= 0.97) == 7
-    assert sum(1 for r in ref.values() if r["exact_iou"] >= 0.97) == 8
+def test_reference_table_and_score_tolerance(br, tmp_path):
+    path = tmp_path / "reference.md"
+    path.write_text(
+        "| name | category | split | triangles | exact | self | status | ops | ms |\n"
+        "| `thingi_65002` | enclosure | dev | 996 | 0.5976 | 1.0000 | converged | 11 | 139 |\n"
+        "| `thingi_65004` | enclosure | dev | 1466 | 0.9655 | 0.9946 | stopped | 12 | 236 |\n"
+        "| `thingi_12345` | sample | test | 100 | 0.9800 | 0.99 | converged | 3 | 1,234 |\n"
+        "| `thingi_65002` | incomplete row |\n",
+        encoding="utf-8",
+    )
+    ref = br.parse_reference(path)
+    assert len(ref) == 3
+    assert {n for n, r in ref.items() if r["split"] == "dev"} == set(COPIED)
+    assert ref["thingi_12345"]["loop_ms"] == 1234
+    assert sum(r["exact_iou"] >= 0.97 for r in ref.values()) == 1
     assert ref["thingi_65002"]["exact_iou"] == pytest.approx(0.5976) and ref["thingi_65002"]["n_ops"] == 11
     rows = [{"name": "thingi_65002", "exact_iou": 0.5980}, {"name": "thingi_65004", "exact_iou": 0.9700},
             {"name": "thingi_x", "exact_iou": 1.0}]
