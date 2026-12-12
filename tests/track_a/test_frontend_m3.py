@@ -166,10 +166,15 @@ def _dense_part(path: Path) -> Path:
     return path
 
 
-def test_time_budget_exhausted_on_a_dense_part_still_writes_outputs(tmp_path):
+@pytest.mark.parametrize("expired", [False, True], ids=["normal", "expired"])
+def test_dense_part_time_budget_and_outputs(tmp_path, monkeypatch, expired):
     src = _dense_part(tmp_path / "dense.stl")
     A._preload()  # imports are outside the budget (total_ms starts after them)
     budget = 2.0
+    if expired:
+        # Simulate an already spent budget without relying on the speed of the runner.
+        real_budget = A._Budget
+        monkeypatch.setattr(A, "_Budget", lambda seconds, t0: real_budget(seconds, t0 - budget))
     out = tmp_path / "run"
     t = time.perf_counter()
     r = _run(src, out, time_budget=budget)
@@ -177,8 +182,14 @@ def test_time_budget_exhausted_on_a_dense_part_still_writes_outputs(tmp_path):
     for f in ("program.json", "model.stl", "summary.json", "trace.jsonl"):
         assert (out / f).exists(), f
     s = _summary(out)
-    assert s["budget"]["exhausted"] is True and isinstance(s["budget"]["stage"], str) and s["budget"]["stage"]
-    assert s["budget"]["seconds"] == budget and r["budget"]["exhausted"] is True
+    report = s["budget"]
+    assert report["seconds"] == budget and report == r["budget"]
+    if expired:
+        assert report["exhausted"] is True and report["by"] == "clock"
+    if report["exhausted"]:
+        assert isinstance(report["stage"], str) and report["stage"]
+    else:
+        assert report["stage"] is None and report["by"] is None
     assert wall <= 1.25 * budget + 1.0, wall
     assert s["status"] in ("converged", "approximate")  # a budget stop keeps the status its IoU gives
     validate_trace(read_trace(out / "trace.jsonl"))
