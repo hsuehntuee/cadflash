@@ -1,14 +1,29 @@
+<div align="center">
+
 # cadflash
 
-STL in. Editable CAD out. Watch every decision.
+### STL in. Editable CAD out. Watch every decision.
+
+[![ci](https://github.com/hsuehntuee/cadflash/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hsuehntuee/cadflash/actions/workflows/ci.yml)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+![python](https://img.shields.io/badge/python-3.10%2B-blue)
+![status](https://img.shields.io/badge/status-pre--release-orange)
+
+[**Replay gallery**](https://hsuehntuee.github.io/cadflash/) · [Install](#install) · [Try it](#try-it) · [Results](docs/results/m3-report.md) · [Video](docs/media/hero.mp4)
 
 [![cadflash rebuilding a real STL (an Arduino case) feature by feature, then editing its hole diameter and notch width live](docs/media/hero.gif)](docs/media/hero.mp4)
 
+<sub>
+
 `thingi_65004.stl` (1,466 triangles, "Arduino Cases" by variador, CC0), one run on a laptop CPU: 14 loop steps in 4.0 s, 12 operations after the clean-up, exact IoU 0.978, 5.1 s end to end without STEP. Playback is slowed; the clock in the clip is the real one.
 
-- **Writes** a CadQuery script with named parameters, STEP, OpenSCAD, an exact STL and `params.json`.
-- **Runs** on a laptop CPU: no LLM, no cloud, no model download.
-- **Honest numbers**: 24 of 40 real Thingi10K files come back at exact IoU 0.97 or more, median 2.9 s per file ([M3 report](docs/results/m3-report.md)); the rest come back `approximate` and say so.
+</sub>
+
+| ✏️ Editable output | 💻 Runs locally | 📏 Honest numbers |
+|:---:|:---:|:---:|
+| CadQuery script with named parameters, STEP, OpenSCAD, exact STL, `params.json` | A laptop CPU: no LLM, no cloud, no model download | 24 of 40 real Thingi10K files at exact IoU ≥ 0.97, median 2.9 s ([M3 report](docs/results/m3-report.md)); the rest say `approximate` |
+
+</div>
 
 ```bash
 pip install -e ".[mesh]"                  # from a clone of this repository; not on PyPI
@@ -16,11 +31,15 @@ cadflash convert part.stl -o out/         # program.json, params.json, model.py,
 cadflash ui out/trace.jsonl               # watch the run, drag a parameter, export again
 ```
 
-<img src="docs/media/sketch.gif" width="480" alt="cadflash tracing a generated sketch into lines, arcs and circles">
+<p align="center">
+  <img src="docs/media/sketch.gif" width="480" alt="cadflash tracing a generated sketch into lines, arcs and circles">
+</p>
 
-Track B: a photo or sketch of a flat part becomes a clean DXF (`cadflash sketch2dxf photo.png -o out/`); the clip is a generated sketch.
+<p align="center">
+  <sub><b>Track B:</b> a photo or sketch of a flat part becomes a clean DXF (<code>cadflash sketch2dxf photo.png -o out/</code>); the clip is a generated sketch.</sub>
+</p>
 
-[Replay gallery](docs/gallery/index.html) (recorded runs in one HTML file; open it after cloning, github.com shows its source) · [results](docs/results/m3-report.md) · [plan](docs/plan-next.md) · [video: MP4](docs/media/hero.mp4), [WebM](docs/media/hero.webm) · [provenance of the clips](docs/media/hero.json)
+[Replay gallery](https://hsuehntuee.github.io/cadflash/) ([source](docs/gallery/index.html)) · [results](docs/results/m3-report.md) · [plan](docs/plan-next.md) · [video: MP4](docs/media/hero.mp4), [WebM](docs/media/hero.webm) · [provenance of the clips](docs/media/hero.json)
 
 ## Status and limits
 
@@ -37,7 +56,7 @@ Track B: a photo or sketch of a flat part becomes a clean DXF (`cadflash sketch2
 > The accuracy the tool prints is the exact one and matched the benchmark on every part.
 > On the same 40 files the closest open tool we know, mesh2cad 0.40.0, reaches IoU 0.97 on 38
 > in a median of 52 s and writes a parametric script for 5; cadflash gives a feature list for
-> all 40. CI has not been green yet. The decisions come from a **non-learned search policy**.
+> all 40. The decisions come from a **non-learned search policy**.
 > Review and numbers: `docs/decisions/0043-m3-review.md`, `docs/results/m3-report.md`.
 > Next: `docs/plan-next.md`.
 
@@ -54,7 +73,7 @@ a laptop CPU, with no LLM and no cloud.
 ## Install
 
 ```bash
-git clone <this repo> && cd cadflash
+git clone https://github.com/hsuehntuee/cadflash.git && cd cadflash
 python -m venv .venv
 .venv/Scripts/python -m pip install -e .          # Windows; use .venv/bin/python on Linux/macOS
 # optional extras

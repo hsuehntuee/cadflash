@@ -188,9 +188,11 @@ def _top_section() -> str:
 def test_readme_top_section_opens_with_the_hero():
     top = _top_section()
     lines = [x for x in top.splitlines() if x.strip()]
-    assert lines[0] == "# cadflash"
-    assert lines[1] == "STL in. Editable CAD out. Watch every decision."
-    assert "docs/media/hero.gif" in lines[2] and "docs/media/hero.mp4" in lines[2]
+    assert lines[0] == '<div align="center">'
+    assert lines[1] == "# cadflash"
+    assert lines[2] == "### STL in. Editable CAD out. Watch every decision."
+    hero = next(x for x in lines if "docs/media/hero.gif" in x)
+    assert "docs/media/hero.mp4" in hero
     assert "Playback is slowed; the clock in the clip is the real one." in top
     assert "docs/media/sketch.gif" in top and "docs/gallery/index.html" in top
     assert "docs/results/m3-report.md" in top
